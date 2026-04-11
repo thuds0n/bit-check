@@ -2,123 +2,368 @@
 
 ## Goal
 
-Determine whether an audio file's claimed quality is genuine or whether it has been
-upconverted from a lower-quality lossy source (e.g. a 128 kbps MP3 re-encoded as 320 kbps
-or FLAC). Detection is based entirely on native spectral signal analysis — no dependency
-on the output of other tools.
+Determine whether an audio file's claimed quality is genuine or whether it has been upconverted from a lower-quality lossy source (e.g. a 128 kbps MP3 re-encoded as 320 kbps or FLAC). Detection is based entirely on native spectral signal analysis — no dependency on the output of other tools.
+
+---
 
 ## Core Physics
 
-All common lossy codecs (MP3, AAC, Opus) apply a low-pass filter during encoding whose
-cutoff frequency is determined by the target bitrate. This "spectral shelf" is a permanent
-artefact baked into the decoded PCM — re-encoding at a higher bitrate or into a lossless
-container cannot restore the removed high-frequency content.
+All common lossy codecs (MP3, AAC, Opus) apply a low-pass filter during encoding whose cutoff frequency is determined by the target bitrate. This "spectral shelf" is a permanent artefact baked into the decoded PCM — re-encoding at a higher bitrate or into a lossless container cannot restore the removed high-frequency content.
 
-| MP3 bitrate | Approx. cutoff | Cutoff ratio (44.1 kHz) |
-|-------------|---------------|--------------------------|
-| 64 kbps     | ~11 kHz       | 0.50                     |
-| 128 kbps    | ~16 kHz       | 0.73                     |
-| 160 kbps    | ~17 kHz       | 0.77                     |
-| 192 kbps    | ~19 kHz       | 0.86                     |
-| 224 kbps    | ~19.5 kHz     | 0.88                     |
-| 320 kbps    | ~20 kHz       | 0.91                     |
-| Lossless    | ~Nyquist      | ≥ 0.92                   |
+### MP3 (LAME) Cutoff Reference — 44.1 kHz
+
+| Bitrate | Approx. cutoff | Cutoff ratio | Hz range |
+|---------|---------------|--------------|----------|
+| 32 kbps | ~4 kHz | 0.18 | 3500–4500 Hz |
+| 64 kbps | ~11 kHz | 0.50 | 10500–11500 Hz |
+| 96 kbps | ~14 kHz | 0.63 | 13500–14500 Hz |
+| 128 kbps | ~16 kHz | 0.73 | 15500–16500 Hz |
+| 160 kbps | ~17.5 kHz | 0.79 | 17000–18000 Hz |
+| 192 kbps | ~19 kHz | 0.86 | 18500–19500 Hz |
+| 224 kbps | ~19.5 kHz | 0.88 | 19200–19800 Hz |
+| 256 kbps | ~20 kHz | 0.91 | 19800–20200 Hz |
+| 320 kbps | ~20.25 kHz | 0.92 | 20000–20500 Hz |
+| Lossless | ~Nyquist | ≥ 0.96 | — |
+
+All Hz ranges scale proportionally for other sample rates: `threshold × (sampleRate / 44100)`.
+
+### AAC-LC Cutoff Reference — 44.1 kHz
+
+| Bitrate | Approx. cutoff | Hz range |
+|---------|---------------|----------|
+| 64 kbps | ~13 kHz | 12500–13500 Hz |
+| 96 kbps | ~15 kHz | 14500–15500 Hz |
+| 128 kbps | ~16 kHz | 15500–17000 Hz |
+| 160 kbps | ~17.5 kHz | 17000–18000 Hz |
+| 192 kbps | ~19 kHz | 18500–19500 Hz |
+| 256 kbps | ~20 kHz | 19800–20500 Hz |
+
+### Opus Cutoff Reference — 44.1 kHz
+
+| Bitrate | Approx. cutoff | Hz range |
+|---------|---------------|----------|
+| 64 kbps | ~11 kHz | 10000–12000 Hz |
+| 96 kbps | ~13 kHz | 12000–14000 Hz |
+| 128 kbps | ~15.5 kHz | 14000–17000 Hz |
+| 160 kbps | ~18 kHz | 17000–19000 Hz |
+| 192 kbps | ~19.5 kHz | 19000–20500 Hz |
+
+---
 
 ## Signal Processing Pipeline
 
-1. Open file with AVAudioFile (native — supports MP3, FLAC, WAV, AAC, AIFF, ALAC).
-2. For tracks longer than 60 s, seek to the 20% mark before reading to skip silent intros.
-3. Read up to 30 seconds of mono Float32 PCM.
-4. Use 1-second windows (`windowLength = sampleRate`).
-5. For each window:
-   - Apply Hann window via `vDSP_hann_window`.
-   - Pack as split-complex and run `vDSP.FFT` (real FFT via half-complex trick).
-   - Compute magnitudes with `vDSP_zvabs`.
-6. Accumulate magnitudes across all windows, then average.
-7. Convert averaged magnitudes to log10 scale.
-8. Smooth with a moving average (`window = max(3, fftLength / 100)`).
-9. Estimate spectral cutoff index with gradient-based refinement (see below).
-
-## Cutoff Detection
-
-Codec-specific `thresholdDropDB` (log₁₀ units):
-
-- MP3: `1.55`
-- AAC: `1.40`
-- Opus: `1.25`
-- Lossless container: `1.55` (same as MP3 — we must detect MP3-like shelves inside FLAC/WAV)
-- Generic: `1.50`
-
-`estimateCutoffIndex` operates in two stages:
-
-1. **Primary**: find the last frequency bin where `spectrum ≥ peak − thresholdDrop`.
-   This is the outer boundary of where meaningful energy exists.
-
-2. **Gradient refinement**: within a ±12.5% search window around the primary estimate,
-   find the bin with the steepest local drop (computed over a 2%-of-spectrum gradient step).
-   A genuine MP3 low-pass shelf produces a sharp, localized drop; a gradual roll-off from
-   natural content does not. The gradient-derived knee is used only when the local drop
-   exceeds `0.5 × thresholdDrop`.
-
-## Bitrate Class Mapping
-
-Cutoff frequency (kHz) → bitrate bucket, by codec:
-
-- **MP3**: `≤11 → 64`, `12-14 → 128`, `15-16 → 160`, `17-18 → 192`, `19 → 224`, `20-21 → 320`
-- **AAC**: `≤13 → 96`, `14-17 → 128`, `18-20 → 192`, `21-22 → 256`
-- **Opus**: `≤11 → 96`, `12-16 → 128`, `17-20 → 192`
-
-### Lossless Container Logic (FLAC / WAV / AIFF / ALAC)
-
-This is the primary detection path for "fake lossless" files:
+### 1. Sample Loading
 
 ```
-cutoffRatio = cutoffHz / nyquistHz
-
-if cutoffRatio ≥ 0.92:
-    → "lossless"  (spectrum extends to near Nyquist — content is genuinely lossless)
+if file.duration > 60 s:
+    startFrame = file.length × 0.20   // skip silent intros
 else:
-    → apply MP3 bucket mapping to cutoffKHz
-    → status = "Fake lossless — upconverted from ~X kbps"
+    startFrame = 0
+
+framesToRead = min(availableFrames, sampleRate × 30)
+samples = mono Float32 PCM in [-1.0, 1.0]
 ```
 
-A 320 kbps MP3 upconverted to FLAC produces cutoffRatio ≈ 0.91, safely below the 0.92
-threshold. Genuine lossless audio at 44.1 kHz Nyquist = 22.05 kHz typically reaches
-cutoffRatio ≥ 0.97 for most music content.
+### 2. Welch's Method — Power Spectral Density
+
+```
+fftLength = 8192
+hopLength = fftLength × 0.50    // 50% overlap
+freqBins  = fftLength / 2       // 4096 bins
+maxSegments = (totalSamples - fftLength) / hopLength + 1
+segmentCount = min(maxSegments, 200)
+
+for each segment s in [0, segmentCount):
+    start = s × hopLength
+    windowed[i] = samples[start + i] × hannWindow[i]    for i in [0, fftLength)
+
+    // Real FFT: reinterpret float buffer as complex pairs
+    // windowed[0,1] → complex[0].re, complex[0].im  etc.
+    vDSP_ctoz(windowed as DSPComplex*, stride=2, &split, stride=1, freqBins)
+    vDSP.fft.forward(split)
+    vDSP_zvabs(split, &magnitudes)                      // |FFT[k]|
+
+    power[k] = magnitudes[k]²                          for k in [0, freqBins)
+    averagedPower += power
+
+averagedPower /= segmentCount
+
+spectrumDb[k] = 10 × log₁₀(max(averagedPower[k], 1e-24))
+smoothedDb    = movingAverage(spectrumDb, window = max(3, freqBins / 80))
+```
+
+**Why power averaging?** Averaging squared magnitudes (power) is mathematically correct (Welch's method). Averaging linear magnitudes before log conversion biases the estimate, as `E[log(x)] ≠ log(E[x])`.
+
+**Why 8192 FFT?** Gives ~5.4 Hz/bin frequency resolution at 44.1 kHz — sufficient to distinguish adjacent bitrate tiers (the narrowest gap between tiers is ~300 Hz at 224/256 kbps). Using sampleRate as FFT length (previous approach) wasted computation without improving resolution.
+
+---
+
+## Multi-Method Cutoff Detection
+
+Three independent methods are run in parallel, then fused by taking the **median**.
+
+### Method A: Gradient (Steepest Spectral Descent)
+
+```
+step = max(4, freqBins / 200)      // ~0.5% of spectrum per derivative step
+
+steepestDrop = 0
+kneeIndex = 0
+
+for i in [freqBins/20, freqBins × 19/20):   // search 5%–95% of spectrum
+    drop = smoothedDb[i] - smoothedDb[min(i + step, freqBins - 1)]
+    if drop > steepestDrop:
+        steepestDrop = drop
+        kneeIndex = i
+
+if steepestDrop < 3.0 dB:
+    cutoffA = (freqBins - 1) × frequencyResolution   // no clear shelf → near Nyquist
+else:
+    cutoffA = kneeIndex × frequencyResolution
+```
+
+The 3 dB minimum drop requirement prevents gradual natural high-frequency roll-off from being mistaken for a codec shelf.
+
+### Method B: Cumulative Energy Ratio
+
+```
+cumulative[i] = Σ averagedPower[0..i]
+totalEnergy   = cumulative[freqBins - 1]
+
+cutoffB = first k where cumulative[k] ≥ 0.995 × totalEnergy
+cutoffB = cutoffB × frequencyResolution
+```
+
+For lossy audio, 99.5% of energy lies below the shelf. For genuine lossless content, 99.5% energy extends close to Nyquist. The 0.995 threshold was chosen to sit comfortably between the two cases.
+
+### Method C: Noise Floor Scan
+
+```
+noiseSlice = smoothedDb[freqBins × 0.95 .. freqBins]
+noiseFloor = mean(noiseSlice)           // estimate noise from top 5% of bins
+margin     = 10.0 dB
+bandWidth  = max(4, freqBins / 50)      // ~500 Hz per band
+
+scan from top downward in bands of bandWidth:
+    bandMean = mean(smoothedDb[bandStart .. bandEnd])
+    if bandMean > noiseFloor + margin:
+        cutoffC = bandEnd × frequencyResolution
+        break
+```
+
+### Fusion
+
+```
+sortedCutoffs = sort([cutoffA, cutoffB, cutoffC])
+fusedCutoffHz = sortedCutoffs[1]                            // median
+
+cutoffSpread     = sortedCutoffs[2] - sortedCutoffs[0]      // Hz
+cutoffAgreement  = 1 - normalized(cutoffSpread, 0, 2000)    // 0..1
+cutoffRatio      = fusedCutoffHz / nyquistHz
+```
+
+High `cutoffAgreement` (all three methods agree) is strong evidence for a well-defined spectral shelf.
+
+---
+
+## Shelf Sharpness
+
+Measures how abruptly the spectrum drops at the fused cutoff.
+
+```
+fusedIndex = round(fusedCutoffHz / frequencyResolution)
+width      = max(4, freqBins / 100)   // ~50 Hz wide measurement window
+
+preBand  = smoothedDb[fusedIndex - width .. fusedIndex]
+postBand = smoothedDb[fusedIndex + 2 .. fusedIndex + 2 + width]
+
+preMean  = mean(preBand)
+postMean = mean(postBand)
+drop     = max(0, preMean - postMean)       // dB
+
+shelfSharpness = normalized(drop, minValue=0, maxValue=20)   // 0..1
+```
+
+A genuine MP3 shelf drops 15–30 dB across a few hundred Hz. Natural high-frequency roll-off drops gradually over several kHz.
+
+---
+
+## Sub-Band Energy Analysis
+
+Divides the spectrum into 8 logarithmically-spaced bands (at 44.1 kHz) and computes energy distributions.
+
+| Band | Frequency range | Label |
+|------|----------------|-------|
+| 1 | 20–200 Hz | sub-bass |
+| 2 | 200–500 Hz | bass |
+| 3 | 500–1500 Hz | low-mid |
+| 4 | 1500–4000 Hz | mid |
+| 5 | 4000–8000 Hz | upper-mid |
+| 6 | 8000–12000 Hz | presence |
+| 7 | 12000–16000 Hz | brilliance |
+| 8 | 16000–Nyquist Hz | air |
+
+```
+for each band b:
+    loIdx = round(band.lo / binHz)
+    hiIdx = round(band.hi / binHz)
+    bandEnergy[b] = Σ averagedPower[loIdx..hiIdx]
+
+// High-band energy ratio
+lowEnergy         = Σ bandEnergy[0..5]      // bands 1–6
+highEnergy        = Σ bandEnergy[6..7]      // bands 7–8
+highBandEnergyRatio = highEnergy / max(lowEnergy, 1e-12)
+```
+
+Typical values:
+- Genuine lossless: `highBandEnergyRatio > 0.01`
+- 320 kbps MP3: `highBandEnergyRatio ≈ 0.005–0.01`
+- 128 kbps MP3: `highBandEnergyRatio < 0.001`
+
+### Air Band Spectral Flatness (Wiener Entropy)
+
+Measures how noise-like the content is above 16 kHz. Genuine high-frequency audio content has higher flatness; synthesised or near-zero energy content has near-zero flatness.
+
+```
+airSlice = averagedPower[airLo .. freqBins]
+
+geometricMean  = exp(mean(log(airSlice)))
+arithmeticMean = mean(airSlice)
+
+airBandFlatness = geometricMean / max(arithmeticMean, 1e-24)   // 0..1
+```
+
+---
+
+## Lossless Discrimination
+
+Replaces the previous single `cutoffRatio ≥ 0.92` threshold with a weighted multi-feature score.
+
+```
+losslessScore =
+    0.25 × normalized(cutoffRatio, 0.90, 1.00)
+  + 0.20 × (1 − shelfSharpness)
+  + 0.20 × normalized(highBandEnergyRatio, 0.001, 0.02)
+  + 0.15 × normalized(airBandFlatness, 0.01, 0.50)
+  + 0.10 × (1 − cutoffAgreement)
+  + 0.10 × (1 − segmentStability)
+
+if losslessScore > 0.65  →  classify as lossless
+else                     →  classify as upconverted lossy (use Hz-precision bucket mapping)
+```
+
+**Why the additional features?** A 320 kbps MP3 has `cutoffRatio ≈ 0.91–0.92`, dangerously close to the old 0.92 threshold. It also has low `highBandEnergyRatio`, high `shelfSharpness`, and high `cutoffAgreement`. Genuine lossless content may occasionally roll off naturally below 0.95 (especially in bass-heavy or recorded-in-poor-room material) but will score high on flatness and low on sharpness. The combined score separates these cases cleanly.
+
+---
+
+## Hz-Precision Bitrate Classification
+
+Classification uses Gaussian-weighted scoring over Hz-precision threshold ranges scaled for any sample rate.
+
+```
+func classifyContinuous(cutoffHz, sampleRate):
+    scale = sampleRate / 44100.0
+
+    for each bucket (lo, hi, center, label) in codecBuckets:
+        lo_scaled     = lo × scale
+        hi_scaled     = hi × scale
+        center_scaled = center × scale
+        spread        = (hi_scaled - lo_scaled) × 0.55
+
+        if lo_scaled ≤ cutoffHz ≤ hi_scaled:
+            score = exp(-|cutoffHz - center_scaled| / spread)
+            score = clamp(score, 0.30, 0.99)
+        else if distance_to_range < spread × 2:
+            score = exp(-|cutoffHz - center_scaled| / spread) × 0.80
+        else:
+            skip
+
+    return (best matching label, best score)
+    if no match: return ("unknown", 0.35)
+```
+
+The Gaussian score naturally handles edge cases — a cutoff at 15800 Hz scores highly for both 128 kbps and 160 kbps buckets; the confidence model will reflect this ambiguity.
+
+---
+
+## Per-Segment Stability
+
+Stability measures how consistently the cutoff is detected across all overlapping segments, using the gradient method applied per-segment.
+
+```
+for each segment:
+    segmentCutoffRatios.append(gradientCutoff(segment) / nyquistHz)
+
+mean = average(segmentCutoffRatios)
+variance = average((ratio - mean)² for ratio in segmentCutoffRatios)
+stdDev = sqrt(variance)
+
+segmentStability = clamp(1 - (stdDev / 0.12), 0, 1)
+```
+
+A codec shelf at a fixed frequency → low stdDev → high stability. Natural content without a shelf → variable per-segment cutoffs → low stability.
+
+---
 
 ## Confidence Model
 
 ```
-evidenceConfidence =
-  clamp(0.05
-        + 0.38 × dropScore
-        + 0.30 × stability
-        + 0.20 × suppressionScore
-        + 0.07 × sampleSupport)
+highBandSuppression = 1 - normalized(highBandEnergyRatio, 0.001, 0.10)
+sampleSupport       = normalized(segmentCount, 6, 60)
 
-confidence =
-  clamp(0.70 × evidenceConfidence + 0.30 × classificationScore)
+evidenceConfidence =
+    clamp(
+        0.05
+      + 0.25 × shelfSharpness
+      + 0.20 × segmentStability
+      + 0.15 × highBandSuppression
+      + 0.15 × cutoffAgreement
+      + 0.10 × normalized(airBandFlatness, 0, 0.30)
+      + 0.05 × sampleSupport
+      + 0.05 × shelfSharpness     // double-weighted as primary discriminator
+    )
+
+confidence = clamp(0.65 × evidenceConfidence + 0.35 × classificationScore)
 ```
 
-Post-adjustments:
-- Penalty when both `dropScore < 0.03` and `stability < 0.10` (multiply × 0.45)
-- Penalty when `suppressionScore < 0.20` (multiply × 0.75)
-- Penalty for high-bitrate labels with weak evidence (multiply × 0.60)
-- Penalty when cutoff is nearly at Nyquist edge (`cutoffRatio > 0.995`, multiply × 0.90)
-- Cap `"unknown"` outputs at 55%
-- Cap uncertain lossless (`cutoffRatio < 0.95`) at 70%
-- Cap fake-lossless detections at 85% — we know the content is lossy but cannot recover
-  the exact original encoding parameters from the waveform alone
+### Post-Adjustment Penalties
+
+| Condition | Multiplier |
+|-----------|-----------|
+| `shelfSharpness < 0.05` AND `segmentStability < 0.10` | × 0.45 |
+| `highBandSuppression < 0.20` | × 0.75 |
+| `cutoffAgreement < 0.30` (three methods disagree strongly) | × 0.60 |
+| High-bitrate label (192/224/256/320) AND `evidenceConfidence < 0.30` | × 0.60 |
+| `cutoffRatio > 0.995` (ambiguous near-Nyquist) | × 0.90 |
+
+### Output Caps
+
+| Condition | Cap |
+|-----------|-----|
+| Label = "unknown" | 55% |
+| Label = "lossless" AND `cutoffRatio < 0.95` | 70% |
+| Fake lossless (lossless container, lossy content) | 85% |
+
+---
 
 ## Spectrogram Visual Guide
 
-On the spectrogram, a fake lossless file shows a horizontal "wall" — a sharp, flat line
-where all energy suddenly cuts off below Nyquist. Genuine lossless content extends with
-diminishing energy all the way to the top of the display (Nyquist frequency).
+On the spectrogram, a fake lossless file shows a horizontal "wall" — a sharp, flat line where all energy suddenly cuts off below Nyquist. Genuine lossless content extends with diminishing energy all the way to the top of the display (Nyquist frequency).
 
-| What you see                          | Interpretation                        |
-|---------------------------------------|---------------------------------------|
-| Sharp horizontal cutoff below Nyquist | Upconverted from lossy (fake)         |
-| Energy gradually fading to Nyquist    | Genuine lossless or very high bitrate |
-| Cutoff at ~16 kHz                     | Upconverted from ~128 kbps MP3        |
-| Cutoff at ~20 kHz                     | Upconverted from ~320 kbps MP3        |
+| What you see | Interpretation |
+|---|---|
+| Sharp horizontal cutoff below Nyquist | Upconverted from lossy (fake) |
+| Energy gradually fading to Nyquist | Genuine lossless or very high bitrate |
+| Cutoff at ~16 kHz | Upconverted from ~128 kbps MP3 |
+| Cutoff at ~20 kHz | Upconverted from ~320 kbps MP3 |
+| Three detection methods agree closely | High confidence shelf present |
+| Methods disagree by >2 kHz | Ambiguous — likely no clear shelf or borderline |
+
+---
+
+## Known Limitations
+
+- **HE-AAC / SBR**: Spectral Band Replication synthesises high-frequency energy from low-frequency content. This creates artificial content above the actual coding cutoff, causing the energy ratio method to over-estimate the cutoff. Detected as high-bitrate AAC when it may be low-bitrate HE-AAC. Future work: cross-correlation of low/high band envelopes to detect SBR symmetry.
+- **Very short files**: Files under ~8 seconds yield fewer than 6 Welch segments, reducing stability and suppression evidence. Confidence is appropriately reduced via `sampleSupport`.
+- **Non-44.1/48 kHz files**: All thresholds scale by `sampleRate / 44100`, but encoder behaviour at uncommon sample rates (e.g. 96 kHz) has not been empirically validated.
+- **VBR MP3**: Variable bitrate files show per-segment cutoff variation. The stability penalty reduces confidence appropriately, but the inferred bitrate reflects the average rather than the minimum.
