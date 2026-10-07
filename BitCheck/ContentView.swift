@@ -672,7 +672,7 @@ private nonisolated enum SpectrogramRenderer {
 
     private static func colourMap(_ value: Float) -> (r: UInt8, g: UInt8, b: UInt8) {
         let v = max(0.0, min(1.0, value))
-        // Spek palette: black (-120 dB) → dark purple → orange → yellow → white (0 dB)
+        // Heat palette: black (-120 dB) → dark purple → orange → yellow → white (0 dB)
         typealias Stop = (pos: Float, r: Float, g: Float, b: Float)
         let stops: [Stop] = [
             (0.000,   0,   0,   0),   // black

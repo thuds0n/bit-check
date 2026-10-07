@@ -59,7 +59,7 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 ### Spectrogram
 
 - Logarithmic and linear frequency views
-- Spek-inspired colour scale and dB legend
+- Heat-map colour scale and dB legend
 - Detected-cutoff overlay
 - Optional grid and dark background
 
