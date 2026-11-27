@@ -63,11 +63,13 @@ else:
     regions = 5 evenly distributed ranges whose combined length is frameBudget
 
 for each region:
-    seek to region.start
+    decode forward and discard frames until region.start
     decode every channel as PCM
     append each channel to its analysis buffer
     record the appended range as a region boundary
 ```
+
+Regions are reached by decoding forward with a locally tracked read position rather than by seeking. `AVAudioFile` raises an uncatchable Objective-C exception when its decoder cannot seek or report its position, which happens with FLAC streams that use very small fixed block sizes (for example direct FFmpeg MP3-to-FLAC transcodes). Forward decoding turns such files into ordinary read failures instead of terminating the application.
 
 Region boundaries are retained so an FFT window can never bridge two non-contiguous parts of the source. Analysing channels separately in the power domain preserves content that appears in only one channel and avoids phase cancellation from a premature mono mix.
 
@@ -431,9 +433,11 @@ On the spectrogram, a fake lossless file shows a horizontal "wall" — a sharp, 
 
 ## Known Limitations
 
-- **HE-AAC / SBR**: Spectral Band Replication synthesises high-frequency energy from low-frequency content. This creates artificial content above the actual coding cutoff, causing the energy ratio method to over-estimate the cutoff. Detected as high-bitrate AAC when it may be low-bitrate HE-AAC. Future work: cross-correlation of low/high band envelopes to detect SBR symmetry.
+- **HE-AAC / SBR**: Spectral Band Replication synthesises high-frequency energy from low-frequency content. This creates artificial content above the actual coding cutoff, causing the energy ratio method to over-estimate the cutoff. On the controlled corpus every Apple HE-AAC v1 64 kbps file reports a median cutoff near 20.4 kHz and maps to 256 kbps, and every HE-AAC v2 32 kbps file maps to 192 kbps. Future work: cross-correlation of low/high band envelopes to detect SBR symmetry.
+- **Genuine lossless on acoustic material**: Acoustic recordings often carry little energy near Nyquist. On the controlled corpus no genuine lossless training file reached the `likely_authentic` verdict; most were inconclusive and 12.4% were flagged as transcodes. The lossless decision needs evidence other than a near-Nyquist cutoff.
+- **Undecodable streams**: Apple's FLAC decoder cannot read streams with very small fixed block sizes. These files fail analysis with a read error rather than receiving a verdict.
 - **Very short files**: Files under ~8 seconds yield fewer than 6 Welch segments, reducing stability and suppression evidence. Confidence is appropriately reduced via `sampleSupport`.
 - **High-sample-rate files**: Absolute source-bandwidth mapping avoids the previous proportional-scaling error, but encoder behaviour and genuinely ultrasonic content at uncommon sample rates have not yet been empirically validated.
 - **VBR MP3**: Variable bitrate files show per-segment cutoff variation. Stability, percentile spread, and shelf persistence now preserve that behaviour, but the inferred tier still comes from the globally fused cutoff.
 - **Encoder-dependent bitrate tiers**: A runtime-generated Apple AAC encode labelled 128 kbps retained a cutoff around 18.7 kHz and currently maps to the provisional 192 kbps AAC bucket. Cutoff frequency alone is therefore insufficient for reliable source-bitrate claims across encoders.
-- **Corpus coverage**: The deterministic native runtime corpus covers AAC, ALAC, FLAC, and AAC-to-ALAC transcoding. Test-only external encoders add LAME MP3 and Opus CBR/VBR coverage when available; these tools are not linked, bundled, or required by the application. HE-AAC and broader encoder diversity remain pending.
+- **Corpus coverage**: The deterministic native runtime corpus covers AAC, ALAC, FLAC, and AAC-to-ALAC transcoding. Test-only external encoders add LAME MP3 and Opus CBR/VBR coverage when available; these tools are not linked, bundled, or required by the application. The controlled ground-truth corpus (`Tools/Corpus/`) adds LAME CBR/VBR, FFmpeg and Apple AAC-LC, Apple HE-AAC v1/v2, Opus, upsampled controls, and disguised transcodes generated from the EBU SQAM recordings. Those sources are 44.1 kHz/16-bit and dominated by solo acoustic material, so dense modern masters and native high-sample-rate sources remain under-represented.

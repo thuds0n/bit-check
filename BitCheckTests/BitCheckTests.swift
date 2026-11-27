@@ -248,6 +248,34 @@ struct BitCheckTests {
         }
     }
 
+    /// FFmpeg encodes a direct MP3-to-FLAC transcode with a tiny fixed block
+    /// size that Apple's decoder cannot seek in or decode. Touching
+    /// `AVAudioFile.framePosition` on such a file raises an Objective-C
+    /// exception that terminates the process, so analysis must report a
+    /// failure instead.
+    @Test func undecodableFLACBlockSizeFailsWithoutTerminating() throws {
+        guard let ffmpegURL = externalFFmpegURL() else { return }
+
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "bit-check-flac-blocksize-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = directory.appending(path: "broadband-source.wav")
+        let mp3 = directory.appending(path: "source.mp3")
+        let flac = directory.appending(path: "direct-transcode.flac")
+        try writeBroadbandSource(to: source, durationSeconds: 40)
+        try convertWithFFmpeg(ffmpegURL: ffmpegURL, source: source, destination: mp3,
+                              codecArguments: ["-c:a", "libmp3lame", "-b:a", "128k"])
+        try convertWithFFmpeg(ffmpegURL: ffmpegURL, source: mp3, destination: flac,
+                              codecArguments: ["-c:a", "flac"])
+
+        let result = NativeTrueBitrateAnalyzer.analyze(file: flac, includeTechnicalEvidence: true)
+        if !result.success {
+            #expect(result.verdict == nil)
+        }
+    }
+
     @Test func externalEncoderCorpusCoversMP3AndOpusModesWhenAvailable() throws {
         guard let ffmpegURL = externalFFmpegURL() else { return }
 
@@ -480,6 +508,27 @@ struct BitCheckTests {
         print("External corpus report: \(outputURL.path)")
     }
 
+    /// Opt-in evaluator for the controlled ground-truth corpus produced by
+    /// `Tools/Corpus/build_corpus.py`.
+    ///
+    /// Set `BITCHECK_CONTROLLED_CORPUS` to the corpus directory containing
+    /// `manifest.json`, and optionally `BITCHECK_CONTROLLED_OUTPUT` to a CSV
+    /// path the test host's sandbox can write (it defaults to the sandbox
+    /// temporary directory). Every file is analysed exactly as the application
+    /// does by default, including the full-stream pass. Ground truth comes only
+    /// from the manifest.
+    @Test func controlledCorpusEvaluation() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let corpusPath = environment["BITCHECK_CONTROLLED_CORPUS"], !corpusPath.isEmpty else {
+            return
+        }
+
+        let corpusURL = URL(fileURLWithPath: corpusPath, isDirectory: true)
+        let outputURL = URL(fileURLWithPath: environment["BITCHECK_CONTROLLED_OUTPUT"]
+            ?? FileManager.default.temporaryDirectory.appending(path: "bitcheck-controlled-corpus.csv").path)
+        try ControlledCorpusEvaluator.run(corpusURL: corpusURL, outputURL: outputURL)
+    }
+
     @MainActor
     private func result(for fileURL: URL) -> ValidationResult {
         ValidationResult(
@@ -705,6 +754,120 @@ struct BitCheckTests {
         case conversionFailed(source: String, destination: String, message: String)
         case externalConversionFailed(destination: String, message: String)
         case cannotEnumerate(String)
+    }
+}
+
+nonisolated private enum ControlledCorpusEvaluator {
+    /// Analyses every manifest entry concurrently and writes one CSV row per file.
+    static func run(corpusURL: URL, outputURL: URL) throws {
+        let manifestData = try Data(contentsOf: corpusURL.appending(path: "manifest.json"))
+        let manifest = try JSONDecoder().decode(ControlledCorpusManifest.self, from: manifestData)
+        let entries = manifest.files
+
+        let header = [
+            "id", "source_id", "split", "category", "variant", "codec", "encoder", "mode", "nominal_kbps",
+            "truth_class", "expected_verdict", "lossy_origin_codec", "lossy_origin_kbps",
+            "predicted_verdict", "predicted_source", "analysis_succeeded", "analysis_status",
+            "confidence_percent", "final_confidence", "reported_bitrate",
+            "cutoff_khz", "gradient_cutoff_khz", "energy_cutoff_khz", "noise_floor_cutoff_khz",
+            "cutoff_agreement", "cutoff_ratio", "drop_score", "stability", "suppression_score",
+            "temporal_cutoff_p10_khz", "temporal_cutoff_median_khz", "temporal_cutoff_p90_khz",
+            "temporal_shelf_persistence", "evidence_confidence", "classification_confidence",
+        ]
+
+        let lock = NSLock()
+        var rows = [[String]](repeating: [], count: entries.count)
+        var completed = 0
+        DispatchQueue.concurrentPerform(iterations: entries.count) { index in
+            let entry = entries[index]
+            let fileURL = corpusURL.appending(path: entry.path)
+            let result = NativeTrueBitrateAnalyzer.analyze(file: fileURL, includeTechnicalEvidence: true)
+            let features = result.features
+            let row: [String] = [
+                entry.id, entry.sourceID, entry.split, entry.category, entry.variant, entry.codec,
+                entry.encoder ?? "", entry.mode ?? "", entry.nominalKbps.map(String.init) ?? "",
+                entry.truthClass, entry.expectedVerdict, entry.lossyOriginCodec ?? "",
+                entry.lossyOriginKbps.map(String.init) ?? "",
+                verdictKey(result.verdict), result.actualBitrate,
+                result.success ? "true" : "false", result.analysisStatus, result.confidence,
+                features.map { String(format: "%.4f", $0.finalConfidence) } ?? "",
+                result.reportedBitrate,
+                features?.cutoffKHzText ?? "", features?.gradientCutoffKHzText ?? "",
+                features?.energyCutoffKHzText ?? "", features?.noiseFloorCutoffKHzText ?? "",
+                features?.cutoffAgreementText ?? "",
+                features.map { String(format: "%.4f", $0.cutoffRatio) } ?? "",
+                features?.dropScoreText ?? "", features?.stabilityText ?? "",
+                features?.suppressionScoreText ?? "",
+                features?.temporalCutoffP10KHzText ?? "", features?.temporalCutoffMedianKHzText ?? "",
+                features?.temporalCutoffP90KHzText ?? "", features?.temporalShelfPersistenceText ?? "",
+                features?.evidenceConfidenceText ?? "", features?.classificationConfidenceText ?? "",
+            ]
+            lock.lock()
+            rows[index] = row
+            completed += 1
+            if completed.isMultiple(of: 100) || completed == entries.count {
+                print("Evaluated controlled corpus file \(completed) of \(entries.count)")
+            }
+            lock.unlock()
+        }
+
+        let csv = ([header] + rows)
+            .map { $0.map(csvEscape).joined(separator: ",") }
+            .joined(separator: "\n") + "\n"
+        try csv.write(to: outputURL, atomically: true, encoding: .utf8)
+        print("Controlled corpus report: \(outputURL.path)")
+    }
+
+    static func verdictKey(_ verdict: AnalysisVerdict?) -> String {
+        switch verdict {
+        case .likelyAuthentic: return "likely_authentic"
+        case .likelyTranscoded: return "likely_transcoded"
+        case .lossyAsExpected: return "lossy_as_expected"
+        case .technicallyDefective: return "technically_defective"
+        case .inconclusive: return "inconclusive"
+        case nil: return "failed"
+        }
+    }
+
+    static func csvEscape(_ value: String) -> String {
+        "\"\(value.replacingOccurrences(of: "\"", with: "\"\""))\""
+    }
+}
+
+nonisolated private struct ControlledCorpusManifest: Decodable {
+    let schemaVersion: Int
+    let files: [Entry]
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case files
+    }
+
+    struct Entry: Decodable, Sendable {
+        let id: String
+        let path: String
+        let sourceID: String
+        let split: String
+        let category: String
+        let variant: String
+        let codec: String
+        let encoder: String?
+        let mode: String?
+        let nominalKbps: Int?
+        let truthClass: String
+        let expectedVerdict: String
+        let lossyOriginCodec: String?
+        let lossyOriginKbps: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case id, path, split, category, variant, codec, encoder, mode
+            case sourceID = "source_id"
+            case nominalKbps = "nominal_kbps"
+            case truthClass = "truth_class"
+            case expectedVerdict = "expected_verdict"
+            case lossyOriginCodec = "lossy_origin_codec"
+            case lossyOriginKbps = "lossy_origin_kbps"
+        }
     }
 }
 

@@ -1285,7 +1285,6 @@ nonisolated enum NativeTrueBitrateAnalyzer {
                 )
             }
 
-            audioFile.framePosition = 0
             var decodedFrames: AVAudioFramePosition = 0
             var clippedSamples: Int64 = 0
             var currentSilentFrames: AVAudioFramePosition = 0
@@ -1478,6 +1477,14 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         let maxStart = max(0, file.length - baseRegionLength)
         var channels = Array(repeating: [Float](), count: Int(format.channelCount))
         var regionRanges: [Range<Int>] = []
+        // Regions are reached by decoding forward, and the read position is
+        // tracked locally. Reading or assigning `framePosition` makes
+        // AVAudioFile raise an uncatchable Objective-C exception when the
+        // decoder cannot seek or tell (for example FLAC streams with very small
+        // fixed block sizes), which would terminate the app.
+        let skipCapacity: AVAudioFrameCount = 32_768
+        var skipBuffer: AVAudioPCMBuffer?
+        var position: AVAudioFramePosition = 0
 
         for regionIndex in 0..<regionCount {
             try Task.checkCancellation()
@@ -1491,13 +1498,24 @@ nonisolated enum NativeTrueBitrateAnalyzer {
                     (Double(maxStart) * Double(regionIndex) / Double(regionCount - 1)).rounded()
                 )
             }
-            file.framePosition = startFrame
+            while position < startFrame {
+                try Task.checkCancellation()
+                if skipBuffer == nil {
+                    skipBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: skipCapacity)
+                }
+                guard let skipBuffer else { throw AnalyzerError.bufferCreationFailed }
+                let skipFrames = AVAudioFrameCount(min(AVAudioFramePosition(skipCapacity), startFrame - position))
+                try file.read(into: skipBuffer, frameCount: skipFrames)
+                guard skipBuffer.frameLength > 0 else { break }
+                position += AVAudioFramePosition(skipBuffer.frameLength)
+            }
 
             let frameCount = AVAudioFrameCount(regionLength)
             guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
                 throw AnalyzerError.bufferCreationFailed
             }
             try file.read(into: buffer, frameCount: frameCount)
+            position += AVAudioFramePosition(buffer.frameLength)
             guard buffer.frameLength > 0 else { continue }
 
             let extractedChannels = try extractChannelData(from: buffer)
