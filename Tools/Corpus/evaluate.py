@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Score a controlled-corpus evaluation CSV against its manifest ground truth.
+
+Usage:
+    python3 -I Tools/Corpus/evaluate.py evaluation.csv [--split train|held_out|all]
+        [--include-test-signals] [--output report.md]
+
+The headline metrics exclude synthetic test signals (sine waves, gongs, pink
+noise) by default: they carry no high-frequency programme content, so no
+spectral method can distinguish their lossless and lossy forms.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import re
+from collections import Counter, defaultdict
+from pathlib import Path
+
+VERDICTS = ["likely_authentic", "likely_transcoded", "lossy_as_expected", "inconclusive", "technically_defective", "failed"]
+LOSSLESS_TRUTHS = ["genuine_lossless", "upsampled_lossless", "transcoded_lossless"]
+
+
+def kbps(text: str) -> int | None:
+    match = re.match(r"\s*(\d+)\s*kbps", text or "")
+    return int(match.group(1)) if match else None
+
+
+def pct(numerator: int, denominator: int) -> str:
+    return f"{100 * numerator / denominator:.1f}% ({numerator}/{denominator})" if denominator else "n/a"
+
+
+def table(headers: list[str], rows: list[list[str]]) -> str:
+    lines = ["| " + " | ".join(headers) + " |", "|" + "|".join("---" for _ in headers) + "|"]
+    lines += ["| " + " | ".join(str(cell) for cell in row) + " |" for row in rows]
+    return "\n".join(lines)
+
+
+def load(path: Path, split: str, include_test_signals: bool) -> list[dict]:
+    with path.open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    if split != "all":
+        rows = [row for row in rows if row["split"] == split]
+    if not include_test_signals:
+        rows = [row for row in rows if row["category"] != "test_signal"]
+    return rows
+
+
+def verdict_matrix(rows: list[dict]) -> str:
+    truths = ["genuine_lossless", "upsampled_lossless", "transcoded_lossless", "lossy", "reencoded_lossy"]
+    counts = Counter((row["truth_class"], row["predicted_verdict"]) for row in rows)
+    present = [verdict for verdict in VERDICTS if any(counts[(truth, verdict)] for truth in truths)]
+    body = []
+    for truth in truths:
+        total = sum(counts[(truth, verdict)] for verdict in VERDICTS)
+        if total:
+            body.append([truth, str(total)] + [str(counts[(truth, verdict)]) for verdict in present])
+    return table(["truth \\ predicted", "n"] + present, body)
+
+
+def lossless_container_metrics(rows: list[dict]) -> str:
+    genuine = [row for row in rows if row["truth_class"] in ("genuine_lossless", "upsampled_lossless")]
+    transcoded = [row for row in rows if row["truth_class"] == "transcoded_lossless"]
+    false_positive = sum(row["predicted_verdict"] == "likely_transcoded" for row in genuine)
+    authentic = sum(row["predicted_verdict"] == "likely_authentic" for row in genuine)
+    detected = sum(row["predicted_verdict"] == "likely_transcoded" for row in transcoded)
+    missed = sum(row["predicted_verdict"] == "likely_authentic" for row in transcoded)
+    flagged = false_positive + detected
+    lines = [
+        f"- Genuine files flagged as transcodes (false-positive rate): **{pct(false_positive, len(genuine))}**",
+        f"- Genuine files confirmed authentic: {pct(authentic, len(genuine))}",
+        f"- Transcodes detected (recall): **{pct(detected, len(transcoded))}**",
+        f"- Transcodes passed as authentic (missed): {pct(missed, len(transcoded))}",
+        f"- Precision of a 'transcoded' verdict: {pct(detected, flagged)}",
+    ]
+    return "\n".join(lines)
+
+
+def per_group(rows: list[dict], key, title: str) -> str:
+    groups: dict[str, list[dict]] = defaultdict(list)
+    for row in rows:
+        groups[key(row)].append(row)
+    body = []
+    for name in sorted(groups):
+        members = groups[name]
+        verdicts = Counter(row["predicted_verdict"] for row in members)
+        expected = sum(row["predicted_verdict"] == row["expected_verdict"] for row in members)
+        body.append([
+            name, str(len(members)), pct(expected, len(members)),
+            ", ".join(f"{verdict} {count}" for verdict, count in verdicts.most_common()),
+        ])
+    return table([title, "n", "expected verdict", "predicted verdicts"], body)
+
+
+def bitrate_accuracy(rows: list[dict]) -> str:
+    """Source-bitrate estimation for files with a known lossy origin."""
+    groups: dict[str, list[dict]] = defaultdict(list)
+    for row in rows:
+        if row["lossy_origin_kbps"]:
+            groups[f"{row['variant'].split('__')[0]}" if row["truth_class"] == "lossy" else row["variant"]].append(row)
+    body = []
+    for name in sorted(groups):
+        members = groups[name]
+        truth = int(members[0]["lossy_origin_kbps"])
+        predicted = [kbps(row["predicted_source"]) for row in members]
+        exact = sum(value == truth for value in predicted)
+        within = sum(value is not None and abs(value - truth) / truth <= 0.25 for value in predicted)
+        labels = Counter(row["predicted_source"] for row in members).most_common(3)
+        cutoffs = sorted(float(row["cutoff_khz"]) for row in members if row["cutoff_khz"])
+        median_cutoff = f"{cutoffs[len(cutoffs) // 2]:.2f}" if cutoffs else ""
+        body.append([
+            name, str(truth), str(len(members)), pct(exact, len(members)), pct(within, len(members)),
+            median_cutoff, ", ".join(f"{label} {count}" for label, count in labels),
+        ])
+    return table(["variant", "truth kbps", "n", "exact", "within ±25%", "median cutoff kHz", "top predictions"], body)
+
+
+def report(rows: list[dict], description: str) -> str:
+    sections = [
+        f"# Controlled corpus evaluation — {description}",
+        f"{len(rows)} files from {len({row['source_id'] for row in rows})} sources.",
+        "## Verdicts\n\n" + verdict_matrix(rows),
+        "## Lossless-container decisions\n\n" + lossless_container_metrics(
+            [row for row in rows if row["truth_class"] in LOSSLESS_TRUTHS]),
+        "## By variant\n\n" + per_group(rows, lambda row: row["variant"], "variant"),
+        "## Genuine lossless by content category\n\n" + per_group(
+            [row for row in rows if row["truth_class"] == "genuine_lossless"], lambda row: row["category"], "category"),
+        "## Source bitrate estimation\n\n" + bitrate_accuracy(rows),
+    ]
+    return "\n\n".join(sections) + "\n"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("csv", type=Path)
+    parser.add_argument("--split", choices=["train", "held_out", "all"], default="train")
+    parser.add_argument("--include-test-signals", action="store_true")
+    parser.add_argument("--output", type=Path)
+    arguments = parser.parse_args()
+
+    rows = load(arguments.csv, arguments.split, arguments.include_test_signals)
+    description = f"split={arguments.split}" + (", including test signals" if arguments.include_test_signals else "")
+    text = report(rows, description)
+    if arguments.output:
+        arguments.output.write_text(text, encoding="utf-8")
+    print(text)
+
+
+if __name__ == "__main__":
+    main()
