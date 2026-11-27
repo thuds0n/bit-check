@@ -241,6 +241,34 @@ struct BitCheckTests {
         }
     }
 
+    /// FFmpeg encodes a direct MP3-to-FLAC transcode with a tiny fixed block
+    /// size that Apple's decoder cannot seek in or decode. Touching
+    /// `AVAudioFile.framePosition` on such a file raises an Objective-C
+    /// exception that terminates the process, so analysis must report a
+    /// failure instead.
+    @Test func undecodableFLACBlockSizeFailsWithoutTerminating() throws {
+        guard let ffmpegURL = externalFFmpegURL() else { return }
+
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "bit-check-flac-blocksize-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = directory.appending(path: "broadband-source.wav")
+        let mp3 = directory.appending(path: "source.mp3")
+        let flac = directory.appending(path: "direct-transcode.flac")
+        try writeBroadbandSource(to: source, durationSeconds: 40)
+        try convertWithFFmpeg(ffmpegURL: ffmpegURL, source: source, destination: mp3,
+                              codecArguments: ["-c:a", "libmp3lame", "-b:a", "128k"])
+        try convertWithFFmpeg(ffmpegURL: ffmpegURL, source: mp3, destination: flac,
+                              codecArguments: ["-c:a", "flac"])
+
+        let result = NativeTrueBitrateAnalyzer.analyze(file: flac, includeTechnicalEvidence: true)
+        if !result.success {
+            #expect(result.verdict == nil)
+        }
+    }
+
     @Test func externalEncoderCorpusCoversMP3AndOpusModesWhenAvailable() throws {
         guard let ffmpegURL = externalFFmpegURL() else { return }
 

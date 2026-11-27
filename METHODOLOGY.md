@@ -63,11 +63,13 @@ else:
     regions = 5 evenly distributed ranges whose combined length is frameBudget
 
 for each region:
-    seek to region.start
+    decode forward and discard frames until region.start
     decode every channel as PCM
     append each channel to its analysis buffer
     record the appended range as a region boundary
 ```
+
+Regions are reached by decoding forward with a locally tracked read position rather than by seeking. `AVAudioFile` raises an uncatchable Objective-C exception when its decoder cannot seek or report its position, which happens with FLAC streams that use very small fixed block sizes (for example direct FFmpeg MP3-to-FLAC transcodes). Forward decoding turns such files into ordinary read failures instead of terminating the application.
 
 Region boundaries are retained so an FFT window can never bridge two non-contiguous parts of the source. Analysing channels separately in the power domain preserves content that appears in only one channel and avoids phase cancellation from a premature mono mix.
 
@@ -432,6 +434,7 @@ On the spectrogram, a fake lossless file shows a horizontal "wall" — a sharp, 
 ## Known Limitations
 
 - **HE-AAC / SBR**: Spectral Band Replication synthesises high-frequency energy from low-frequency content. This creates artificial content above the actual coding cutoff, causing the energy ratio method to over-estimate the cutoff. Detected as high-bitrate AAC when it may be low-bitrate HE-AAC. Future work: cross-correlation of low/high band envelopes to detect SBR symmetry.
+- **Undecodable streams**: Apple's FLAC decoder cannot read streams with very small fixed block sizes. These files fail analysis with a read error rather than receiving a verdict.
 - **Very short files**: Files under ~8 seconds yield fewer than 6 Welch segments, reducing stability and suppression evidence. Confidence is appropriately reduced via `sampleSupport`.
 - **High-sample-rate files**: Absolute source-bandwidth mapping avoids the previous proportional-scaling error, but encoder behaviour and genuinely ultrasonic content at uncommon sample rates have not yet been empirically validated.
 - **VBR MP3**: Variable bitrate files show per-segment cutoff variation. Stability, percentile spread, and shelf persistence now preserve that behaviour, but the inferred tier still comes from the globally fused cutoff.
