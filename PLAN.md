@@ -45,7 +45,8 @@ The work is deliberately staged. Repository accuracy, testability, correctness, 
 - Provisional codec-specific cutoff-to-bitrate mappings
 - Provisional weighted confidence model
 - Lossless-container decisions from bandwidth-edge evidence: floor-relative band edge, shelf depth, an abrupt-shelf test robust to decaying decoder residue, and resampler stop-band detection so upsampled masters are judged inside their source band
-- Encoded codec inspection separated from filename container extension
+- Encoded codec inspection separated from filename container extension, including the AAC profile (AAC-LC, HE-AAC v1, HE-AAC v2) read from the stream's layered format list
+- Signal-level Spectral Band Replication detection: QMF-grid-locked fine-structure correlation between high and low bands locates the SBR crossover, which replaces the cutoff for HE-AAC tier estimation in any container, so HE-AAC-to-lossless transcodes are caught with an HE-AAC source estimate
 - Five-region sampling for long tracks and all-channel power-domain analysis
 - Per-method cutoff evidence retained through classification and training export
 - Nearest-tier granular bitrate output for every valid cutoff, with continuous distance-weighted confidence instead of unlabelled gaps between reference ranges
@@ -78,6 +79,7 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 - Source-bitrate estimates fail for HE-AAC (all v1 64 kbps files map to 256 kbps on SQAM) and Opus (96 kbps maps to 192–256 kbps), and Apple AAC 128 kbps mostly maps to 160 kbps.
 - The native 48 kHz set is very small (two training recordings) and orchestral only. No trustworthy openly licensed native 96 kHz full-mix source has been identified yet.
 - Bandwidth-edge lossless discrimination, measured on SQAM only before the modern-mix sets were added (training split, same exclusions; the corpus now also includes HE-AAC variants, 1,278 files). Against the previous detector re-run on the same files: genuine and upsampled files flagged as transcodes fell from 12.4% (16/129) to 2.3% (3/129), all from one recording with a genuine 15.5 kHz shelf. Files confirmed authentic rose from 0% to 34.9% (45/129), led by speech (6/8) and voice (4/6) and including 15/43 upsampled masters. Transcode recall rose from 44.1% (169/383) to 65.0% (249/383) with 98.8% precision, and no transcode passed as authentic. On the original 26 variants recall rose from 40.7% to 61.9% (213/344). Source-bitrate labels for disguised 128 kbps transcodes improved (LAME 79.1% → 93.0% exact, FFmpeg AAC 83.7% → 93.0%). HE-AAC v1 (30/43 → 1/43) and Opus 96 kbps (30/43 → 24/43) transcodes are now inconclusive because their 20.2–20.5 kHz band limit overlaps genuine mastering filters.
+- SBR detection, measured on SQAM only with its HE-AAC variants before the other branches were combined (training split): SBR is detected in 288 of 289 HE-AAC files across all five native variants and both FLAC transcodes, and in none of the 1,566 other files. HE-AAC tier estimates are exact for 97.4–100% of files per variant (v1 64 kbps: 0% → 100%; v2 32 kbps: 0% → 100%; v1 64 kbps → FLAC: 7.0% → 100%), and every HE-AAC → FLAC transcode now receives a `likely_transcoded` verdict (v1: 69.8% → 100%; v2: 100%). Transcode recall rose from 40.7% to 50.1% while the genuine-lossless false-positive rate stayed at 12.4% and every non-HE-AAC variant's verdicts and estimates are unchanged.
 - All 43 training-split direct FFmpeg MP3-to-FLAC files are unreadable by Apple's decoder because of their tiny fixed block size; they now fail analysis cleanly instead of terminating the application.
 - The held-out split has not yet been scored and must stay untouched until tuning against the training split is complete. Runtime-generated fixtures provide regression evidence but are not a calibration set.
 - The current detector is therefore an implemented experimental baseline, not a calibrated final engine.
@@ -91,11 +93,12 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 - Lossless-container failures are mapped through MP3 bitrate buckets even when the earlier codec is unknown.
 - Reported bitrate, encoded bitrate, PCM data rate, bit depth, sample rate, channel layout, and duration are not yet represented as distinct concepts throughout the result model.
 - Heuristic scores are displayed as confidence percentages without empirical calibration.
-- Codec routing recognises the encoded stream independently from the container, but still groups codec families broadly and does not expose profiles such as AAC-LC versus HE-AAC.
+- Codec routing recognises the encoded stream independently from the container and exposes the AAC profile, but still groups other codec families broadly (for example, MP3 encoder and Opus mode are not distinguished).
 - Channel and window disagreement contributes to stability but is not yet preserved as explicit per-channel evidence.
 - A native Apple AAC file encoded at 128 kbps retains an approximately 18.7 kHz cutoff and currently maps to the provisional 192 kbps AAC bucket, demonstrating that cutoff-only bitrate tiers are not encoder-independent.
 - Lossless material whose content ends between 20.3 and 21 kHz stays inconclusive: steep mastering filters there match the band limit of HE-AAC v1, Opus, and some MP3 320 kbps encodes. Genuine recordings that carry a real sub-20 kHz shelf are still flagged as transcodes.
-- Spectral Band Replication defeats cutoff-based bitrate estimation for HE-AAC; SBR detection is required before HE-AAC source claims are meaningful.
+- HE-AAC crossover tiers are measured from Apple's encoder at 44.1 kHz only; other encoders and 48 kHz streams use different crossover tables. Parametric Stereo is not yet detected from the signal, so a transcode cannot be attributed to v1 or v2 and receives the combined tier ladder.
+- Opus 96 kbps still maps to 192–256 kbps: Opus stays fullband at these rates. Its band folding is visible as off-grid fine-structure correlation above ~12–15 kHz at 48–128 kbps but is content-dependent and not yet mapped to tiers.
 
 ### Performance and resilience
 
@@ -178,7 +181,8 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 
 ### Stage 5 — Advanced multi-signal detection
 
-- [ ] Detect HE-AAC/SBR and other bandwidth-extension patterns
+- [x] Detect HE-AAC/SBR from stream metadata and from the decoded signal, including after transcoding
+- [ ] Detect Parametric Stereo, Opus/CELT band folding, and other bandwidth-extension patterns
 - [ ] Detect resampling and sample-rate upconversion evidence
 - [ ] Model encoder- and mode-specific artefacts beyond a single cutoff frequency
 - [x] Preserve per-window cutoff percentiles, spread, and shelf persistence across distributed regions

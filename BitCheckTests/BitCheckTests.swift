@@ -5,6 +5,7 @@
 //  Created by Timothy Hudson on 28/2/2026.
 //
 
+import Accelerate
 import AudioToolbox
 import AVFoundation
 import Foundation
@@ -47,6 +48,111 @@ struct BitCheckTests {
         #expect(formerGap.score >= 0.30)
         #expect(invalid.label == "unknown")
         #expect(invalid.score == 0)
+    }
+
+    @Test func aacProfileComesFromTheStreamFormat() {
+        #expect(AACProfile.detect(formatID: kAudioFormatMPEG4AAC) == .lowComplexity)
+        #expect(AACProfile.detect(formatID: kAudioFormatMPEG4AAC_HE) == .highEfficiency)
+        #expect(AACProfile.detect(formatID: kAudioFormatMPEG4AAC_HE_V2) == .highEfficiencyV2)
+        #expect(AACProfile.detect(formatID: kAudioFormatMPEGLayer3) == nil)
+        #expect(CodecProfile.detect(formatID: kAudioFormatMPEG4AAC_HE_V2, fileExtension: "m4a") == .aac)
+    }
+
+    @Test func spectralBandReplicationIsDetectedFromQMFGridLockedPatches() {
+        let sampleRate = 44_100
+        let qmfBandHz = Double(sampleRate) / 128
+        let crossoverHz = 28 * qmfBandHz
+
+        func evidence(highBand: SyntheticHighBand) -> SpectralBandReplicationEvidence {
+            let samples = Self.syntheticReplicationSignal(
+                sampleRate: sampleRate,
+                seconds: 8,
+                crossoverHz: crossoverHz,
+                highBand: highBand
+            )
+            return NativeTrueBitrateAnalyzer.spectralBandReplicationEvidence(
+                channels: [samples, samples],
+                regionRanges: [0..<samples.count],
+                sampleRate: sampleRate
+            )
+        }
+
+        // An SBR patch translates the low band by a whole number of QMF bands.
+        let replicated = evidence(highBand: .shiftedCopy(hz: 18 * qmfBandHz))
+        #expect(replicated.isDetected, "Replication not detected: \(replicated)")
+        let measuredCrossover = replicated.crossoverHz ?? 0
+        #expect(abs(measuredCrossover - crossoverHz) <= qmfBandHz, "Crossover \(measuredCrossover) Hz")
+
+        // A copy half a QMF band off the grid (like transform-domain folding)
+        // and an independent high band must not be mistaken for SBR.
+        let offGrid = evidence(highBand: .shiftedCopy(hz: 18.5 * qmfBandHz))
+        #expect(!offGrid.isDetected, "Off-grid copy detected as SBR: \(offGrid)")
+        let independent = evidence(highBand: .independent)
+        #expect(!independent.isDetected, "Independent high band detected as SBR: \(independent)")
+    }
+
+    @Test func spectralBandReplicationCrossoverMapsToHighEfficiencyTiers() {
+        func evidence(crossoverHz: Double) -> SpectralBandReplicationEvidence {
+            SpectralBandReplicationEvidence(
+                crossoverHz: crossoverHz,
+                replicatedBandFraction: 0.9,
+                replicatedBandCount: 30,
+                belowCrossoverFraction: 0,
+                correlationMargin: 0.35
+            )
+        }
+        let band = 44_100.0 / 128
+
+        // A transcode carries no profile: the combined ladder applies, even
+        // inside a lossless container and despite a near-Nyquist cutoff.
+        let transcoded = CodecProfile.lossless.classifyContinuous(
+            cutoffHz: 20_300, sampleRate: 44_100, spectralBandReplication: evidence(crossoverHz: 28 * band)
+        )
+        #expect(transcoded.label == "64 kbps HE-AAC")
+        #expect(CodecProfile.lossless.classifyContinuous(
+            cutoffHz: 20_300, sampleRate: 44_100, spectralBandReplication: evidence(crossoverHz: 23 * band)
+        ).label == "32 kbps HE-AAC")
+        #expect(CodecProfile.aac.classifyContinuous(
+            cutoffHz: 19_000, sampleRate: 44_100,
+            spectralBandReplication: evidence(crossoverHz: 25 * band), aacProfile: .highEfficiencyV2
+        ).label == "32 kbps HE-AAC v2")
+        #expect(CodecProfile.aac.classifyContinuous(
+            cutoffHz: 20_300, sampleRate: 44_100,
+            spectralBandReplication: evidence(crossoverHz: 26 * band), aacProfile: .highEfficiency
+        ).label == "48 kbps HE-AAC v1")
+        #expect(evidence(crossoverHz: 28 * band).confidence >= 0.90)
+
+        // Declared HE-AAC without measurable replication claims no tier, and
+        // AAC-LC keeps cutoff classification.
+        #expect(CodecProfile.aac.classifyContinuous(
+            cutoffHz: 20_300, sampleRate: 44_100, spectralBandReplication: .none, aacProfile: .highEfficiency
+        ).label == "unknown")
+        #expect(CodecProfile.aac.classifyContinuous(
+            cutoffHz: 16_000, sampleRate: 44_100, spectralBandReplication: .none, aacProfile: .lowComplexity
+        ).label == "128 kbps")
+    }
+
+    @Test func nativeHighEfficiencyAACReportsProfileAndReplicationTier() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "bit-check-heaac-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = directory.appending(path: "tonal-source.wav")
+        try writeTonalSource(to: source, durationSeconds: 8)
+        let fixtures = [
+            ("aach", 64_000, "HE-AAC v1"),
+            ("aacp", 32_000, "HE-AAC v2"),
+        ]
+        for (dataFormat, bitrate, profileName) in fixtures {
+            let encoded = directory.appending(path: "\(dataFormat)-\(bitrate).m4a")
+            try convert(source, to: encoded, fileFormat: "m4af", dataFormat: dataFormat, bitrate: bitrate, strategy: nil)
+            let metadata = NativeTrueBitrateAnalyzer.inspect(file: encoded)
+            let result = NativeTrueBitrateAnalyzer.analyze(file: encoded)
+            #expect(metadata.codecName == profileName)
+            #expect(result.features?.sbrDetected == true, "SBR not detected in \(profileName): \(describe(result))")
+            #expect(result.actualBitrate.hasSuffix(profileName), "Unexpected estimate \(result.actualBitrate)")
+        }
     }
 
     @Test func onlyIndependentFilenameLabelsAreTrainable() {
@@ -311,7 +417,7 @@ struct BitCheckTests {
         try convert(source, to: alac, fileFormat: "m4af", dataFormat: "alac")
         try convert(source, to: flac, fileFormat: "flac", dataFormat: "flac")
 
-        for (fileURL, codecName) in [(aac, "AAC")] {
+        for (fileURL, codecName) in [(aac, "AAC-LC")] {
             let metadata = NativeTrueBitrateAnalyzer.inspect(file: fileURL)
             let result = NativeTrueBitrateAnalyzer.analyze(file: fileURL)
             #expect(metadata.codecName == codecName, "Unexpected codec for \(fileURL.lastPathComponent)")
@@ -732,6 +838,100 @@ struct BitCheckTests {
         try file.write(from: buffer)
     }
 
+    private func writeTonalSource(to fileURL: URL, durationSeconds: Int) throws {
+        let sampleRate = 44_100
+        let left = Self.syntheticReplicationSignal(
+            sampleRate: sampleRate, seconds: Double(durationSeconds), crossoverHz: 19_000,
+            highBand: .independent, seed: 0x5EED_0001
+        )
+        let right = Self.syntheticReplicationSignal(
+            sampleRate: sampleRate, seconds: Double(durationSeconds), crossoverHz: 19_000,
+            highBand: .independent, seed: 0x5EED_0002
+        )
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: 2))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(left.count)))
+        buffer.frameLength = AVAudioFrameCount(left.count)
+        let channelData = try #require(buffer.floatChannelData)
+        for frame in left.indices {
+            // Partly correlated channels give Parametric Stereo a real image.
+            channelData[0][frame] = 0.7 * left[frame] + 0.3 * right[frame]
+            channelData[1][frame] = 0.3 * left[frame] + 0.7 * right[frame]
+        }
+        let file = try AVAudioFile(forWriting: fileURL, settings: format.settings)
+        try file.write(from: buffer)
+    }
+
+    enum SyntheticHighBand {
+        case shiftedCopy(hz: Double)
+        case independent
+    }
+
+    /// Overlapping 0.25 s segments of random, non-harmonic tones below
+    /// `crossoverHz`. Above it, either a frequency-shifted copy of the low
+    /// band (an idealised SBR patch) or a fresh, independent tone set.
+    static func syntheticReplicationSignal(
+        sampleRate: Int,
+        seconds: Double,
+        crossoverHz: Double,
+        highBand: SyntheticHighBand,
+        seed: UInt64 = 0x5B12_C0DE
+    ) -> [Float] {
+        let count = Int(seconds * Double(sampleRate))
+        let segmentLength = sampleRate / 4
+        let hop = segmentLength / 2
+        var output = [Float](repeating: 0, count: count + segmentLength)
+        var envelope = [Float](repeating: 0, count: segmentLength)
+        vDSP_hann_window(&envelope, vDSP_Length(segmentLength), Int32(vDSP_HANN_DENORM))
+        var state = seed
+        func random() -> Double {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Double(state >> 11) / Double(1 << 53)
+        }
+        let highWidthHz: Double = {
+            if case .shiftedCopy(let hz) = highBand { return hz }
+            return 6_200
+        }()
+        var phase = [Float](repeating: 0, count: segmentLength)
+        var tone = [Float](repeating: 0, count: segmentLength)
+        var segment = [Float](repeating: 0, count: segmentLength)
+        var length = Int32(segmentLength)
+        for start in stride(from: 0, to: count, by: hop) {
+            vDSP.fill(&segment, with: 0)
+            var tones: [(hz: Double, amplitude: Float)] = []
+            for _ in 0..<80 {
+                let hz = 800 + random() * (crossoverHz - 800)
+                tones.append((hz, Float(0.002 + 0.01 * random())))
+            }
+            switch highBand {
+            case .shiftedCopy(let shiftHz):
+                for low in tones where low.hz + shiftHz >= crossoverHz {
+                    tones.append((low.hz + shiftHz, low.amplitude * 0.3))
+                }
+            case .independent:
+                for _ in 0..<30 {
+                    let hz = crossoverHz + random() * highWidthHz
+                    if hz < Double(sampleRate) / 2 - 200 {
+                        tones.append((hz, Float(0.003 * random())))
+                    }
+                }
+            }
+            for item in tones {
+                let increment = Float(2 * Double.pi * item.hz / Double(sampleRate))
+                vDSP.formRamp(withInitialValue: Float(random() * 2 * Double.pi), increment: increment, result: &phase)
+                vvsinf(&tone, phase, &length)
+                vDSP.add(multiplication: (tone, item.amplitude), segment, result: &segment)
+            }
+            vDSP.multiply(segment, envelope, result: &segment)
+            output.withUnsafeMutableBufferPointer { destination in
+                segment.withUnsafeBufferPointer { source in
+                    vDSP_vadd(destination.baseAddress! + start, 1, source.baseAddress!, 1,
+                              destination.baseAddress! + start, 1, vDSP_Length(segmentLength))
+                }
+            }
+        }
+        return Array(output.prefix(count))
+    }
+
     private func writeTechnicalQualitySource(to fileURL: URL) throws {
         let sampleRate = 48_000
         let frameCount = AVAudioFrameCount(sampleRate * 4)
@@ -765,7 +965,8 @@ struct BitCheckTests {
         to destination: URL,
         fileFormat: String,
         dataFormat: String,
-        bitrate: Int? = nil
+        bitrate: Int? = nil,
+        strategy: Int? = 0
     ) throws {
         let process = Process()
         let errorPipe = Pipe()
@@ -778,7 +979,10 @@ struct BitCheckTests {
             "-d", dataFormat,
         ]
         if let bitrate {
-            arguments.append(contentsOf: ["-b", String(bitrate), "-s", "0"])
+            arguments.append(contentsOf: ["-b", String(bitrate)])
+            if let strategy {
+                arguments.append(contentsOf: ["-s", String(strategy)])
+            }
         }
         process.arguments = arguments
         try process.run()
@@ -872,6 +1076,7 @@ nonisolated private enum ControlledCorpusEvaluator {
             "cutoff_agreement", "cutoff_ratio", "drop_score", "stability", "suppression_score",
             "temporal_cutoff_p10_khz", "temporal_cutoff_median_khz", "temporal_cutoff_p90_khz",
             "temporal_shelf_persistence", "evidence_confidence", "classification_confidence",
+            "sbr_detected", "sbr_crossover_khz", "sbr_band_fraction", "sbr_correlation_margin",
         ]
 
         let lock = NSLock()
@@ -900,6 +1105,9 @@ nonisolated private enum ControlledCorpusEvaluator {
                 features?.temporalCutoffP10KHzText ?? "", features?.temporalCutoffMedianKHzText ?? "",
                 features?.temporalCutoffP90KHzText ?? "", features?.temporalShelfPersistenceText ?? "",
                 features?.evidenceConfidenceText ?? "", features?.classificationConfidenceText ?? "",
+                features.map { $0.sbrDetected ? "true" : "false" } ?? "",
+                features?.sbrCrossoverKHzText ?? "", features?.sbrReplicatedBandFractionText ?? "",
+                features?.sbrCorrelationMarginText ?? "",
             ]
             lock.lock()
             rows[index] = row
