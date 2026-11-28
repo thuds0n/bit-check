@@ -294,6 +294,85 @@ The named tiers form the product's granular bitrate vocabulary. A valid cutoff a
 
 ---
 
+## Spectral Band Replication (HE-AAC)
+
+### Stream profile
+
+For AAC files the stream's object type is read before any signal analysis. The data format of an HE-AAC stream describes only its AAC-LC core (`aac `, at half the output sample rate), so the analyser reads the AudioToolbox format list, whose first entry is the richest decodable layer: `aacp` (`kAudioFormatMPEG4AAC_HE_V2`) → HE-AAC v2, `aach` (`kAudioFormatMPEG4AAC_HE`) → HE-AAC v1, `aac ` → AAC-LC. The profile is reported as the file's codec name.
+
+### Why cutoffs fail
+
+HE-AAC codes the low band with an AAC-LC core at half the sample rate (so the core cannot exceed fs/4) and reconstructs the high band with Spectral Band Replication: each high-band subband of a 64-band complex QMF bank is a copy ("patch") of a lower subband, rescaled to a transmitted coarse time/frequency envelope, with added noise and sinusoids (ISO/IEC 14496-3; Dietz, Liljeryd, Kjörling and Kunz, AES 112th Convention, 2002). The decoded bandwidth therefore reaches the SBR stop frequency (about 19–20.5 kHz) regardless of bitrate, and a cutoff-based estimate reads it as a high-bitrate encode.
+
+### Replication signature
+
+A complex-exponential-modulated QMF patch translates content by an integer number of QMF bands, each fs/128 wide. With a 2048-point FFT at the same sample rate, one QMF band is exactly 16 bins at any rate, so a replicated region's **fine structure** (spectrum with its smooth envelope removed) repeats the low band at lags that are exact multiples of 16 bins. Natural harmonic structure also repeats, but at pitch-dependent lags that drift over time and are not locked to that grid; transform-domain folding (for example Opus/CELT band folding) copies at lags that are not QMF multiples.
+
+```
+frames      = up to 400 non-overlapping 2048-sample windows from the sampled regions
+x[n]        = mean of all channels (HE-AAC v2 channels share one mono core)
+L_f(k)      = 10·log10(|FFT(hann · x)|² + 1e-20) − 20·log10(Σ hann)      // dBFS
+fine_f(k)   = L_f(k) − movingAverage(L_f, 33 bins)(k)                       // remove envelope
+
+floor       = max(P5 over all L, P90(frame peaks) − 100 dB, −174 dBFS)
+active(f,w) = mean L_f over window w > floor + 10 dB, and frame peak > −114 dBFS
+
+For each QMF band b = 8 … 61 (target window: bins 16b … 16b+31):
+    C(b, ℓ)    = mean over frames where target and source are active (≥ 8 frames) of
+                 corr(fine_f[16b …], fine_f[16b − ℓ …])          // centred, 32 bins
+    grid(b)    = max over m = 4 … b−2 of C(b, 16m)
+    offGrid(b) = max over m of C(b, 16m ± 8)                       // half a QMF band off
+    replicated(b) = grid(b) ≥ 0.30  and  grid(b) − offGrid(b) ≥ 0.12
+```
+
+The regional gate matters: re-quantising a decoded stream to 16 bits buries low-level replicated detail under a white noise floor, and decoded floating-point silence carries numerical structure that is not audio.
+
+### Crossover and decision
+
+The crossover (SBR start frequency) is the band that best separates non-replicated bands below from replicated bands above — a step fit maximising `Σ_{b<x} −v_b + Σ_{b≥x} v_b` with `v_b = ±1` — restricted to `x ≤ 32` (fs/4), because the half-rate core cannot cross over higher.
+
+```
+crossoverHz        = x · fs / 128
+replicatedFraction = replicated bands ≥ x / measurable bands ≥ x
+correlationMargin  = mean(grid − offGrid) over measurable bands ≥ x
+belowFraction      = replicated bands < x / measurable bands < x
+
+detected = replicatedFraction ≥ 0.60 and replicatedBands ≥ 8
+           and correlationMargin ≥ 0.13 and belowFraction ≤ 0.35
+
+confidence = 0.55 + 0.40 × (0.5·norm(replicatedFraction, 0.60, 0.90) + 0.5·norm(correlationMargin, 0.13, 0.35))
+```
+
+When SBR is detected it overrides the cutoff path in any container: the crossover is classified instead of the cutoff, the lossless score is not consulted, and the SBR confidence replaces the shelf-based confidence (which describes a lowpass that SBR streams do not have). A stream declared HE-AAC with no measurable replication (near-silent material) claims no tier.
+
+### Crossover → bitrate tiers (Apple HE-AAC, 44.1 kHz)
+
+The core bandwidth, and so the crossover, rises with the bitrate available per coded channel. HE-AAC v2 codes one core channel plus Parametric Stereo, so it reaches a given crossover at roughly half the stereo bitrate. Measured on the training split (crossover in QMF bands of 344.5 Hz, modal value):
+
+| Variant | Modal crossover | Hz |
+|---|---|---|
+| HE-AAC v2 24 kbps | 20 | 6.89 kHz |
+| HE-AAC v1 32 kbps | 23 | 7.92 kHz |
+| HE-AAC v2 32 kbps | 25 | 8.61 kHz |
+| HE-AAC v1 48 kbps | 26 | 8.96 kHz |
+| HE-AAC v1 64 kbps | 28 | 9.65 kHz |
+
+Apple's crossover saturates at band 28 for v1 at 56–80 kbps and for v2 at 40–48 kbps, so those rates share the top tier.
+
+| Profile | Tier boundaries (crossover Hz) |
+|---|---|
+| Declared HE-AAC v1 | < 8785 → 32 · 8785–9130 → 48 · ≥ 9130 → 64 kbps |
+| Declared HE-AAC v2 | < 7407 → 24 · 7407–9130 → 32 · ≥ 9130 → 48 kbps |
+| Unknown (transcode) | < 7407 → 24 · 7407–8785 → 32 · 8785–9130 → 48 · ≥ 9130 → 64 kbps |
+
+Labels carry the profile (`64 kbps HE-AAC v1`, `32 kbps HE-AAC v2`, or `64 kbps HE-AAC` when the stream no longer declares it). Tier score is `clamp(exp(−|crossover − centre| / 690 Hz), 0.30, 0.99)` — two QMF bands of spread. The boundaries are specific to Apple's encoder at 44.1 kHz; other encoders choose different crossover tables.
+
+### Opus band folding (investigated, not used)
+
+Opus 96 kbps reports the same ~20 kHz bandwidth as Opus 160 kbps because CELT fills under-allocated high bands by folding lower-band spectral shape. The same fine-structure correlation shows this folding — high correlation at lags that are not QMF multiples above ~12–15 kHz for 48–128 kbps encodes and none at 160 kbps — but the onset is content-dependent and does not rise monotonically with bitrate, so it does not yet support a tier mapping.
+
+---
+
 ## Full-Stream Technical Evidence
 
 A default-on full-stream pass exposes raw evidence for technical-quality evaluation and can be disabled from the Analysis menu. It shares the bounded, cancellable batch scheduler with spectral analysis; cancellation is checked between decode chunks.
@@ -433,11 +512,12 @@ On the spectrogram, a fake lossless file shows a horizontal "wall" — a sharp, 
 
 ## Known Limitations
 
-- **HE-AAC / SBR**: Spectral Band Replication synthesises high-frequency energy from low-frequency content. This creates artificial content above the actual coding cutoff, causing the energy ratio method to over-estimate the cutoff. On the controlled corpus every Apple HE-AAC v1 64 kbps file reports a median cutoff near 20.4 kHz and maps to 256 kbps, and every HE-AAC v2 32 kbps file maps to 192 kbps. Future work: cross-correlation of low/high band envelopes to detect SBR symmetry.
+- **HE-AAC / SBR**: Spectral Band Replication synthesises the high band from the low band, so the decoded cutoff reflects the SBR stop frequency rather than the bitrate. SBR detection (see *Spectral Band Replication*) now locates the crossover and classifies that instead. Crossover tiers are calibrated on Apple's encoder at 44.1 kHz only; Parametric Stereo is not detected from the signal, so transcodes cannot be attributed to v1 or v2; and quiet material re-quantised to 16 bits can bury the replicated detail.
+- **Opus fullband encodes**: Opus remains fullband (about 20 kHz) from moderate bitrates upward, so 96 kbps maps to the 192 kbps tier. Band folding is measurable but not yet mapped (see *Opus band folding*).
 - **Genuine lossless on acoustic material**: Acoustic recordings often carry little energy near Nyquist. On the controlled corpus no genuine lossless training file reached the `likely_authentic` verdict; most were inconclusive and 12.4% were flagged as transcodes. The lossless decision needs evidence other than a near-Nyquist cutoff.
 - **Undecodable streams**: Apple's FLAC decoder cannot read streams with very small fixed block sizes. These files fail analysis with a read error rather than receiving a verdict.
 - **Very short files**: Files under ~8 seconds yield fewer than 6 Welch segments, reducing stability and suppression evidence. Confidence is appropriately reduced via `sampleSupport`.
 - **High-sample-rate files**: Absolute source-bandwidth mapping avoids the previous proportional-scaling error, but encoder behaviour and genuinely ultrasonic content at uncommon sample rates have not yet been empirically validated.
 - **VBR MP3**: Variable bitrate files show per-segment cutoff variation. Stability, percentile spread, and shelf persistence now preserve that behaviour, but the inferred tier still comes from the globally fused cutoff.
 - **Encoder-dependent bitrate tiers**: A runtime-generated Apple AAC encode labelled 128 kbps retained a cutoff around 18.7 kHz and currently maps to the provisional 192 kbps AAC bucket. Cutoff frequency alone is therefore insufficient for reliable source-bitrate claims across encoders.
-- **Corpus coverage**: The deterministic native runtime corpus covers AAC, ALAC, FLAC, and AAC-to-ALAC transcoding. Test-only external encoders add LAME MP3 and Opus CBR/VBR coverage when available; these tools are not linked, bundled, or required by the application. The controlled ground-truth corpus (`Tools/Corpus/`) adds LAME CBR/VBR, FFmpeg and Apple AAC-LC, Apple HE-AAC v1/v2, Opus, upsampled controls, and disguised transcodes generated from the EBU SQAM recordings. Those sources are 44.1 kHz/16-bit and dominated by solo acoustic material, so dense modern masters and native high-sample-rate sources remain under-represented.
+- **Corpus coverage**: The deterministic native runtime corpus covers AAC, ALAC, FLAC, and AAC-to-ALAC transcoding. Test-only external encoders add LAME MP3 and Opus CBR/VBR coverage when available; these tools are not linked, bundled, or required by the application. The controlled ground-truth corpus (`Tools/Corpus/`) adds LAME CBR/VBR, FFmpeg and Apple AAC-LC, Apple HE-AAC v1 (32/48/64 kbps) and v2 (24/32 kbps), Opus, upsampled controls, and disguised transcodes generated from the EBU SQAM recordings. Those sources are 44.1 kHz/16-bit and dominated by solo acoustic material, so dense modern masters and native high-sample-rate sources remain under-represented.

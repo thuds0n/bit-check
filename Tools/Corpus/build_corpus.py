@@ -135,16 +135,20 @@ def lossy_variants() -> list[Variant]:
             args=("-f", "m4af", "-d", "aac", "-b", str(kbps * 1000), "-s", "0"),
             codec="aac_lc", container_class="lossy", nominal_kbps=kbps, mode="cbr", encoder="apple-aac",
         ))
-    variants.append(Variant(
-        id="heaac1_apple_64", extension="m4a", tool="afconvert",
-        args=("-f", "m4af", "-d", "aach", "-b", "64000"),
-        codec="he_aac_v1", container_class="lossy", nominal_kbps=64, mode="cbr", encoder="apple-aac",
-    ))
-    variants.append(Variant(
-        id="heaac2_apple_32", extension="m4a", tool="afconvert",
-        args=("-f", "m4af", "-d", "aacp", "-b", "32000"),
-        codec="he_aac_v2", container_class="lossy", nominal_kbps=32, mode="cbr", encoder="apple-aac",
-    ))
+    # Apple's encoder accepts 32-80 kbps for stereo HE-AAC v1 and 24-48 kbps
+    # for HE-AAC v2 at 44.1 kHz; the SBR crossover rises with the bitrate.
+    for kbps in (32, 48, 64):
+        variants.append(Variant(
+            id=f"heaac1_apple_{kbps}", extension="m4a", tool="afconvert",
+            args=("-f", "m4af", "-d", "aach", "-b", str(kbps * 1000)),
+            codec="he_aac_v1", container_class="lossy", nominal_kbps=kbps, mode="cbr", encoder="apple-aac",
+        ))
+    for kbps in (24, 32):
+        variants.append(Variant(
+            id=f"heaac2_apple_{kbps}", extension="m4a", tool="afconvert",
+            args=("-f", "m4af", "-d", "aacp", "-b", str(kbps * 1000)),
+            codec="he_aac_v2", container_class="lossy", nominal_kbps=kbps, mode="cbr", encoder="apple-aac",
+        ))
     for kbps in (96, 160):
         variants.append(Variant(
             id=f"opus_vbr{kbps}", extension="opus", tool="ffmpeg",
@@ -198,6 +202,10 @@ def derived_variants() -> list[Variant]:
         Variant(
             id="heaac1_apple_64__flac", extension="flac", tool="ffmpeg", args=flac_args,
             codec="flac", container_class="lossless", parent="heaac1_apple_64", truth_class="transcoded_lossless",
+        ),
+        Variant(
+            id="heaac2_apple_32__flac", extension="flac", tool="ffmpeg", args=flac_args,
+            codec="flac", container_class="lossless", parent="heaac2_apple_32", truth_class="transcoded_lossless",
         ),
         Variant(
             id="opus_vbr96__flac", extension="flac", tool="ffmpeg", args=flac_args,

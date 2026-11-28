@@ -1537,7 +1537,8 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             regionRanges: regionRanges,
             reportedBitrate: metadata.reportedBitrate,
             bitrateMode: metadata.bitrateMode,
-            codecProfile: CodecProfile.detect(formatID: formatID, fileExtension: fileURL.pathExtension)
+            codecProfile: CodecProfile.detect(formatID: formatID, fileExtension: fileURL.pathExtension),
+            aacProfile: AACProfile.detect(formatID: formatID)
         )
     }
 
@@ -1552,7 +1553,7 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         return FileMetadata(
             reportedBitrate: reported,
             bitrateMode: "Unknown",
-            codecName: profile.displayName,
+            codecName: AACProfile.detect(formatID: formatID)?.displayName ?? profile.displayName,
             containerName: containerName(for: fileURL)
         )
     }
@@ -1596,12 +1597,33 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             formatID: hasASBD ? asbd.mFormatID : nil,
             fileExtension: fileURL.pathExtension
         )
+        let aacProfile = profile == .aac ? layeredAACProfile(audioFileID: audioFileID) : nil
         return FileMetadata(
             reportedBitrate: reported,
             bitrateMode: mode,
-            codecName: profile.displayName,
+            codecName: aacProfile?.displayName ?? profile.displayName,
             containerName: containerName(for: fileURL)
         )
+    }
+
+    /// The data format of an HE-AAC stream describes only its AAC-LC core
+    /// (half the output sample rate). The format list orders the decodable
+    /// layers from richest to plainest, so its first entry names the profile.
+    private static func layeredAACProfile(audioFileID: AudioFileID) -> AACProfile? {
+        var size: UInt32 = 0
+        guard AudioFileGetPropertyInfo(audioFileID, kAudioFilePropertyFormatList, &size, nil) == noErr,
+              size >= UInt32(MemoryLayout<AudioFormatListItem>.size) else {
+            return nil
+        }
+        var items = [AudioFormatListItem](
+            repeating: AudioFormatListItem(),
+            count: Int(size) / MemoryLayout<AudioFormatListItem>.size
+        )
+        guard AudioFileGetProperty(audioFileID, kAudioFilePropertyFormatList, &size, &items) == noErr else {
+            return nil
+        }
+        let filled = Int(size) / MemoryLayout<AudioFormatListItem>.size
+        return items.prefix(filled).lazy.compactMap { AACProfile.detect(formatID: $0.mASBD.mFormatID) }.first
     }
 
     private static func reportedBitrateFromSizeAndDuration(file: AVAudioFile, fileURL: URL, format: AVAudioFormat) -> String? {
@@ -1781,9 +1803,29 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             + 0.10 * (1.0 - cutoffAgreement)
             + 0.10 * (1.0 - stability)
 
+        // --- Spectral Band Replication ---
+        // SBR synthesises the high band from the low band, so a decoded
+        // HE-AAC stream reaches near-Nyquist and its cutoff says nothing about
+        // its bitrate. When the replication signature is present, the
+        // crossover frequency replaces the cutoff as the bandwidth evidence.
+        let spectralBandReplication = spectralBandReplicationEvidence(
+            channels: audio.channels,
+            regionRanges: audio.regionRanges,
+            sampleRate: sampleRate
+        )
+        let usesSpectralBandReplication = spectralBandReplication.isDetected
+            || audio.aacProfile?.usesSpectralBandReplication == true
+
         // --- Classification ---
         let classification: (label: String, score: Double)
-        if profile == .lossless {
+        if usesSpectralBandReplication {
+            classification = profile.classifyContinuous(
+                cutoffHz: fusedCutoffHz,
+                sampleRate: sampleRate,
+                spectralBandReplication: spectralBandReplication,
+                aacProfile: audio.aacProfile
+            )
+        } else if profile == .lossless {
             if losslessScore > 0.65 {
                 classification = ("lossless", min(0.99, losslessScore))
             } else {
@@ -1839,6 +1881,12 @@ nonisolated enum NativeTrueBitrateAnalyzer {
                 confidence *= 0.90
             }
         }
+        if spectralBandReplication.isDetected {
+            // Shelf, suppression and cutoff-agreement terms describe a
+            // lowpass that SBR streams do not have; the replication evidence
+            // itself carries the confidence.
+            confidence = spectralBandReplication.confidence
+        }
         confidence = max(0, min(1, confidence))
 
         return BitrateEstimate(
@@ -1854,7 +1902,8 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             confidence: confidence,
             isLosslessContainer: profile == .lossless,
             cutoffEvidence: cutoffEvidence,
-            temporalCutoffEvidence: temporalCutoffEvidence
+            temporalCutoffEvidence: temporalCutoffEvidence,
+            spectralBandReplication: spectralBandReplication
         )
     }
 
@@ -2101,6 +2150,245 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         return SubBandResult(highBandEnergyRatio: highBandEnergyRatio, airBandFlatness: airBandFlatness)
     }
 
+    // MARK: - Spectral Band Replication Detection
+
+    /// SBR reconstructs each high-band QMF subband by copying (patching) a
+    /// lower subband and rescaling it to a transmitted coarse envelope. The
+    /// 64-band complex QMF bank has a bandwidth of fs/128, so every patch is a
+    /// frequency translation by an integer number of QMF bands. With a
+    /// 2048-point FFT at the same sample rate one QMF band is exactly 16 bins,
+    /// whatever the rate, so a replicated region's fine structure (spectrum
+    /// with its smooth envelope removed) repeats the low band at lags that
+    /// are exact multiples of 16 bins. Natural harmonic structure repeats at
+    /// pitch-dependent lags that drift over time and are not locked to that
+    /// grid, so the grid-locked correlation is compared against the same
+    /// measurement half a QMF band off the grid.
+    static let sbrFFTLength = 2048
+    static let sbrBinsPerQMFBand = 16
+
+    static func spectralBandReplicationEvidence(
+        channels: [[Float]],
+        regionRanges: [Range<Int>],
+        sampleRate: Int,
+        maxFrames: Int = 400
+    ) -> SpectralBandReplicationEvidence {
+        let fftLength = sbrFFTLength
+        let bins = fftLength / 2
+        let qmfBins = sbrBinsPerQMFBand
+        let correlationBins = 2 * qmfBins
+        let windowStep = qmfBins / 2
+        let windowCount = (bins - correlationBins) / windowStep + 1
+        guard sampleRate > 0, !channels.isEmpty else { return .none }
+
+        let starts = analysisWindowStarts(
+            regionRanges: regionRanges,
+            fftLength: fftLength,
+            hopLength: fftLength,
+            maxWindows: maxFrames
+        )
+        let frameCount = starts.count
+        let minimumFrames = 8
+        guard frameCount >= minimumFrames,
+              let fft = vDSP.FFT(log2n: vDSP_Length(log2(Double(fftLength))), radix: .radix2, ofType: DSPSplitComplex.self)
+        else { return .none }
+
+        var window = [Float](repeating: 0, count: fftLength)
+        vDSP_hann_window(&window, vDSP_Length(fftLength), Int32(vDSP_HANN_NORM))
+        // vDSP's real forward FFT is scaled by 2, so a full-scale sinusoid
+        // peaks at sum(window); expressing levels in dBFS keeps the
+        // silence thresholds independent of the FFT convention.
+        let referenceDb = 20 * log10f(vDSP.sum(window))
+        let channelScale = 1 / Float(channels.count)
+
+        var levelsDb = [Float](repeating: 0, count: frameCount * bins)
+        var fine = [Float](repeating: 0, count: frameCount * bins)
+        var framePeakDb = [Float](repeating: 0, count: frameCount)
+        var mid = [Float](repeating: 0, count: fftLength)
+        var real = [Float](repeating: 0, count: bins)
+        var imag = [Float](repeating: 0, count: bins)
+        var power = [Float](repeating: 0, count: bins)
+        var levelDb = [Float](repeating: 0, count: bins)
+        var binCount = Int32(bins)
+
+        for (frame, start) in starts.enumerated() {
+            // A channel average preserves shared replication patches; HE-AAC
+            // v2 channels are both rendered from one mono core.
+            vDSP.fill(&mid, with: 0)
+            mid.withUnsafeMutableBufferPointer { sum in
+                for channel in channels where start + fftLength <= channel.count {
+                    channel.withUnsafeBufferPointer { source in
+                        vDSP_vadd(sum.baseAddress!, 1, source.baseAddress! + start, 1, sum.baseAddress!, 1, vDSP_Length(fftLength))
+                    }
+                }
+            }
+            vDSP.multiply(channelScale, mid, result: &mid)
+            vDSP.multiply(mid, window, result: &mid)
+
+            real.withUnsafeMutableBufferPointer { rp in
+                imag.withUnsafeMutableBufferPointer { ip in
+                    var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
+                    mid.withUnsafeBufferPointer { wp in
+                        wp.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: bins) { cp in
+                            vDSP_ctoz(cp, 2, &split, 1, vDSP_Length(bins))
+                        }
+                    }
+                    fft.forward(input: split, output: &split)
+                    vDSP_zvmags(&split, 1, &power, 1, vDSP_Length(bins))
+                }
+            }
+            vDSP.add(1.0e-20, power, result: &power)
+            vvlog10f(&levelDb, power, &binCount)
+            vDSP.multiply(10, levelDb, result: &levelDb)
+            vDSP.add(-referenceDb, levelDb, result: &levelDb)
+
+            let smoothed = movingAverage(levelDb, window: correlationBins + 1)
+            let offset = frame * bins
+            levelsDb.replaceSubrange(offset..<(offset + bins), with: levelDb)
+            fine.replaceSubrange(offset..<(offset + bins), with: vDSP.subtract(levelDb, smoothed))
+            framePeakDb[frame] = vDSP.maximum(levelDb)
+        }
+
+        // Regions are trusted only well above the file's own noise floor:
+        // requantisation to 16 bits buries low-level replicated detail, and
+        // decoded float silence carries meaningless numerical structure.
+        var sortedLevels = levelsDb
+        vDSP.sort(&sortedLevels, sortOrder: .ascending)
+        var sortedPeaks = framePeakDb
+        vDSP.sort(&sortedPeaks, sortOrder: .ascending)
+        let lowLevelPercentile = sortedLevels[Int(Double(sortedLevels.count - 1) * 0.05)]
+        let loudFramePeak = sortedPeaks[Int(Double(sortedPeaks.count - 1) * 0.90)]
+        let floorDb = max(lowLevelPercentile, loudFramePeak - 100, -174)
+        let activeLevelDb = floorDb + 10
+        let audibleFramePeakDb: Float = -114
+
+        // Per frame and per 8-bin window offset: mean level, and the sum and
+        // sum of squares of fine structure for centred correlation.
+        var windowLevel = [Float](repeating: 0, count: frameCount * windowCount)
+        var windowSum = [Float](repeating: 0, count: frameCount * windowCount)
+        var windowEnergy = [Float](repeating: 0, count: frameCount * windowCount)
+        levelsDb.withUnsafeBufferPointer { levels in
+            fine.withUnsafeBufferPointer { detail in
+                for frame in 0..<frameCount {
+                    for index in 0..<windowCount {
+                        let base = frame * bins + index * windowStep
+                        let slot = frame * windowCount + index
+                        var mean: Float = 0
+                        var sum: Float = 0
+                        var energy: Float = 0
+                        vDSP_meanv(levels.baseAddress! + base, 1, &mean, vDSP_Length(correlationBins))
+                        vDSP_sve(detail.baseAddress! + base, 1, &sum, vDSP_Length(correlationBins))
+                        vDSP_svesq(detail.baseAddress! + base, 1, &energy, vDSP_Length(correlationBins))
+                        windowLevel[slot] = mean
+                        windowSum[slot] = sum
+                        windowEnergy[slot] = energy
+                    }
+                }
+            }
+        }
+        let frameAudible = framePeakDb.map { $0 > audibleFramePeakDb }
+        let binsPerWindow = Float(correlationBins)
+
+        var covariances = [Float](repeating: 0, count: frameCount)
+        var normalisers = [Float](repeating: 0, count: frameCount)
+        /// Mean centred correlation between the target window and a source
+        /// window over frames where both are active; nil without support.
+        func meanCorrelation(target: Int, source: Int) -> Float? {
+            var used = 0
+            fine.withUnsafeBufferPointer { detail in
+                for frame in 0..<frameCount where frameAudible[frame] {
+                    let targetSlot = frame * windowCount + target
+                    let sourceSlot = frame * windowCount + source
+                    guard windowLevel[targetSlot] > activeLevelDb, windowLevel[sourceSlot] > activeLevelDb else { continue }
+                    var dot: Float = 0
+                    vDSP_dotpr(
+                        detail.baseAddress! + frame * bins + target * windowStep, 1,
+                        detail.baseAddress! + frame * bins + source * windowStep, 1,
+                        &dot, vDSP_Length(correlationBins)
+                    )
+                    let targetSum = windowSum[targetSlot]
+                    let sourceSum = windowSum[sourceSlot]
+                    covariances[used] = dot - targetSum * sourceSum / binsPerWindow
+                    normalisers[used] = max(0, windowEnergy[targetSlot] - targetSum * targetSum / binsPerWindow)
+                        * max(0, windowEnergy[sourceSlot] - sourceSum * sourceSum / binsPerWindow)
+                    used += 1
+                }
+            }
+            guard used >= minimumFrames else { return nil }
+            var count = Int32(used)
+            var epsilon: Float = 1.0e-12
+            var meanValue: Float = 0
+            covariances.withUnsafeMutableBufferPointer { cov in
+                normalisers.withUnsafeMutableBufferPointer { norm in
+                    vvsqrtf(norm.baseAddress!, norm.baseAddress!, &count)
+                    vDSP_vsadd(norm.baseAddress!, 1, &epsilon, norm.baseAddress!, 1, vDSP_Length(used))
+                    vDSP_vdiv(norm.baseAddress!, 1, cov.baseAddress!, 1, cov.baseAddress!, 1, vDSP_Length(used))
+                    vDSP_meanv(cov.baseAddress!, 1, &meanValue, vDSP_Length(used))
+                }
+            }
+            return meanValue
+        }
+
+        // Grid-locked and off-grid peak correlation for each QMF band. The
+        // target covers two QMF bands; sources start at least four bands
+        // (and one band below the target) lower in frequency.
+        let qmfBandCount = bins / qmfBins
+        let firstBand = 8
+        let lastBand = qmfBandCount - 2
+        var bandEvidence: [(band: Int, replicated: Bool, margin: Double)] = []
+        for band in firstBand..<lastBand {
+            let target = 2 * band
+            var gridPeak: Float = -1
+            var offGridPeak: Float = -1
+            var supported = false
+            for lagBands in 4..<(band - 1) {
+                let gridSource = target - 2 * lagBands
+                if let value = meanCorrelation(target: target, source: gridSource) {
+                    gridPeak = max(gridPeak, value)
+                    supported = true
+                }
+                for offGridSource in [gridSource - 1, gridSource + 1] {
+                    if let value = meanCorrelation(target: target, source: offGridSource) {
+                        offGridPeak = max(offGridPeak, value)
+                        supported = true
+                    }
+                }
+            }
+            guard supported else { continue }
+            let grid = Double(max(0, gridPeak))
+            let offGrid = Double(max(0, offGridPeak))
+            bandEvidence.append((band, grid >= 0.30 && grid - offGrid >= 0.12, grid - offGrid))
+        }
+        guard !bandEvidence.isEmpty else { return .none }
+
+        // The crossover is the step that best separates non-replicated bands
+        // below from replicated bands above. The AAC core of an SBR stream
+        // runs at half the output rate, so the crossover cannot exceed fs/4
+        // (QMF band 32).
+        let maximumCrossoverBand = qmfBandCount / 2
+        var bestCrossover: (score: Int, band: Int)?
+        for candidate in bandEvidence where candidate.band <= maximumCrossoverBand {
+            let score = bandEvidence.reduce(0) { total, item in
+                let vote = item.replicated ? 1 : -1
+                return total + (item.band < candidate.band ? -vote : vote)
+            }
+            if bestCrossover == nil || score > bestCrossover!.score {
+                bestCrossover = (score, candidate.band)
+            }
+        }
+        guard let crossoverBand = bestCrossover?.band else { return .none }
+
+        let above = bandEvidence.filter { $0.band >= crossoverBand }
+        let below = bandEvidence.filter { $0.band < crossoverBand }
+        let replicatedAbove = above.filter(\.replicated).count
+        return SpectralBandReplicationEvidence(
+            crossoverHz: Double(crossoverBand) * Double(sampleRate) / Double(2 * qmfBandCount),
+            replicatedBandFraction: Double(replicatedAbove) / Double(above.count),
+            replicatedBandCount: replicatedAbove,
+            belowCrossoverFraction: below.isEmpty ? 0 : Double(below.filter(\.replicated).count) / Double(below.count),
+            correlationMargin: above.map(\.margin).reduce(0, +) / Double(above.count)
+        )
+    }
+
     // MARK: - Utility Functions
 
     private static func stabilityScore(_ values: [Double]) -> Double {
@@ -2170,6 +2458,78 @@ nonisolated struct AudioSamples {
     let reportedBitrate: String
     let bitrateMode: String
     let codecProfile: CodecProfile
+    /// Stream-level AAC object type when the file is AAC; nil otherwise.
+    var aacProfile: AACProfile? = nil
+}
+
+/// AAC object type as declared by the stream. HE-AAC v1 adds Spectral Band
+/// Replication to an AAC-LC core running at half the output sample rate;
+/// HE-AAC v2 additionally codes a mono core with Parametric Stereo.
+nonisolated enum AACProfile: Equatable, Sendable {
+    case lowComplexity
+    case highEfficiency
+    case highEfficiencyV2
+
+    static func detect(formatID: AudioFormatID) -> AACProfile? {
+        switch formatID {
+        case kAudioFormatMPEG4AAC: return .lowComplexity
+        case kAudioFormatMPEG4AAC_HE: return .highEfficiency
+        case kAudioFormatMPEG4AAC_HE_V2: return .highEfficiencyV2
+        default: return nil
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .lowComplexity: return "AAC-LC"
+        case .highEfficiency: return "HE-AAC v1"
+        case .highEfficiencyV2: return "HE-AAC v2"
+        }
+    }
+
+    var usesSpectralBandReplication: Bool {
+        self != .lowComplexity
+    }
+}
+
+/// Signal-level evidence that the high band was synthesised by Spectral Band
+/// Replication, measured from decoded PCM so it survives transcoding.
+nonisolated struct SpectralBandReplicationEvidence: Equatable, Sendable {
+    /// Lowest replicated frequency (the SBR start frequency), quantised to QMF bands.
+    let crossoverHz: Double?
+    /// Share of measurable bands above the crossover that carry the replication signature.
+    let replicatedBandFraction: Double
+    let replicatedBandCount: Int
+    /// Share of bands below the crossover that carry it (near zero for real SBR).
+    let belowCrossoverFraction: Double
+    /// Mean grid-locked minus off-grid fine-structure correlation above the crossover.
+    let correlationMargin: Double
+
+    static let none = SpectralBandReplicationEvidence(
+        crossoverHz: nil,
+        replicatedBandFraction: 0,
+        replicatedBandCount: 0,
+        belowCrossoverFraction: 0,
+        correlationMargin: 0
+    )
+
+    var isDetected: Bool {
+        crossoverHz != nil
+            && replicatedBandFraction >= 0.60
+            && replicatedBandCount >= 8
+            && correlationMargin >= 0.13
+            && belowCrossoverFraction <= 0.35
+    }
+
+    var confidence: Double {
+        guard isDetected else { return 0 }
+        func unit(_ value: Double, _ low: Double, _ high: Double) -> Double {
+            max(0, min(1, (value - low) / (high - low)))
+        }
+        let strength = 0.5 * unit(replicatedBandFraction, 0.60, 0.90)
+            + 0.5 * unit(correlationMargin, 0.13, 0.35)
+        return 0.55 + 0.40 * strength
+    }
 }
 
 nonisolated struct CutoffEvidence: Equatable {
@@ -2289,8 +2649,27 @@ nonisolated enum CodecProfile: Equatable {
 
     /// Classify a cutoff frequency (in Hz) to a bitrate label using Hz-precision thresholds.
     /// Output sample rate is deliberately not used to scale an earlier source's bandwidth.
-    func classifyContinuous(cutoffHz: Double, sampleRate: Int) -> (label: String, score: Double) {
+    ///
+    /// Spectral Band Replication makes the decoded bandwidth meaningless, so
+    /// when it is detected (or declared by the stream) the SBR crossover is
+    /// classified instead, whatever container the audio now sits in.
+    func classifyContinuous(
+        cutoffHz: Double,
+        sampleRate: Int,
+        spectralBandReplication: SpectralBandReplicationEvidence? = nil,
+        aacProfile: AACProfile? = nil
+    ) -> (label: String, score: Double) {
         _ = sampleRate
+        if let spectralBandReplication, spectralBandReplication.isDetected,
+           let crossoverHz = spectralBandReplication.crossoverHz {
+            return Self.classifyHighEfficiencyAAC(crossoverHz: crossoverHz, aacProfile: aacProfile)
+        }
+        if aacProfile?.usesSpectralBandReplication == true {
+            // Declared HE-AAC without a measurable crossover (for example
+            // near-silent material): the cutoff would only describe the
+            // SBR stop frequency, so no tier is claimed.
+            return ("unknown", 0)
+        }
         let buckets = referenceBuckets
         guard cutoffHz.isFinite, cutoffHz > 0,
               let nearest = buckets.min(by: {
@@ -2306,6 +2685,50 @@ nonisolated enum CodecProfile: Equatable {
         let spread = max(100, (nearest.hi - nearest.lo) * 0.55)
         let score = distanceScore(cutoffHz, center: nearest.center, spread: spread)
         return (nearest.label, score)
+    }
+
+    /// SBR crossover (start frequency) tiers measured from Apple's HE-AAC
+    /// encoder at 44.1 kHz. The core coder's bandwidth, and so the crossover,
+    /// rises with the bitrate available per coded channel; HE-AAC v2 codes a
+    /// single core channel, so it reaches a given crossover at about half the
+    /// stereo bitrate. When the stream's profile is unknown (a transcode),
+    /// the combined ladder covers both versions.
+    private static func highEfficiencyAACBuckets(for aacProfile: AACProfile?) -> [Bucket] {
+        switch aacProfile {
+        case .highEfficiency:
+            return [
+                (0,    8785,  7924,  "32 kbps"),
+                (8785, 9130,  8957,  "48 kbps"),
+                (9130, 24000, 9647,  "64 kbps"),
+            ]
+        case .highEfficiencyV2:
+            return [
+                (0,    7407,  6890,  "24 kbps"),
+                (7407, 9130,  8613,  "32 kbps"),
+                (9130, 24000, 9647,  "48 kbps"),
+            ]
+        default:
+            return [
+                (0,    7407,  6890,  "24 kbps"),
+                (7407, 8785,  8269,  "32 kbps"),
+                (8785, 9130,  8957,  "48 kbps"),
+                (9130, 24000, 9647,  "64 kbps"),
+            ]
+        }
+    }
+
+    private static func classifyHighEfficiencyAAC(crossoverHz: Double, aacProfile: AACProfile?) -> (label: String, score: Double) {
+        let buckets = highEfficiencyAACBuckets(for: aacProfile)
+        guard crossoverHz.isFinite, crossoverHz > 0,
+              let bucket = buckets.first(where: { crossoverHz >= $0.lo && crossoverHz < $0.hi })
+                ?? buckets.last else {
+            return ("unknown", 0)
+        }
+        let profileName = aacProfile?.usesSpectralBandReplication == true ? aacProfile!.displayName : "HE-AAC"
+        // One QMF band (~345 Hz at 44.1 kHz) is the crossover's resolution.
+        let distance = abs(crossoverHz - bucket.center)
+        let score = max(0.30, min(0.99, exp(-distance / 690)))
+        return ("\(bucket.label) \(profileName)", score)
     }
 
     private func distanceScore(_ value: Double, center: Double, spread: Double) -> Double {
@@ -2405,6 +2828,7 @@ nonisolated struct BitrateEstimate {
     let isLosslessContainer: Bool
     let cutoffEvidence: CutoffEvidence
     let temporalCutoffEvidence: TemporalCutoffEvidence
+    var spectralBandReplication: SpectralBandReplicationEvidence = .none
 
     private var roundedCutoffKHz: Int {
         Int(cutoffHz / 1_000.0)
@@ -2464,6 +2888,10 @@ nonisolated struct BitrateEstimate {
             temporalCutoffP90KHz: temporalCutoffEvidence.upperPercentileHz / 1_000.0,
             temporalCutoffSpreadKHz: temporalCutoffEvidence.percentileSpreadHz / 1_000.0,
             temporalShelfPersistence: temporalCutoffEvidence.shelfPersistence,
+            sbrDetected: spectralBandReplication.isDetected,
+            sbrCrossoverKHz: (spectralBandReplication.crossoverHz ?? 0) / 1_000.0,
+            sbrReplicatedBandFraction: spectralBandReplication.replicatedBandFraction,
+            sbrCorrelationMargin: spectralBandReplication.correlationMargin,
             cutoffRatio: cutoffRatio,
             dropScore: dropScore,
             stability: stability,
@@ -2600,6 +3028,10 @@ nonisolated struct AnalysisFeatures: Sendable {
     let temporalCutoffP90KHz: Double
     let temporalCutoffSpreadKHz: Double
     let temporalShelfPersistence: Double
+    let sbrDetected: Bool
+    let sbrCrossoverKHz: Double
+    let sbrReplicatedBandFraction: Double
+    let sbrCorrelationMargin: Double
     let cutoffRatio: Double
     let dropScore: Double
     let stability: Double
@@ -2622,6 +3054,9 @@ nonisolated struct AnalysisFeatures: Sendable {
     var temporalCutoffP90KHzText: String { Self.format(temporalCutoffP90KHz) }
     var temporalCutoffSpreadKHzText: String { Self.format(temporalCutoffSpreadKHz) }
     var temporalShelfPersistenceText: String { Self.format(temporalShelfPersistence) }
+    var sbrCrossoverKHzText: String { Self.format(sbrCrossoverKHz) }
+    var sbrReplicatedBandFractionText: String { Self.format(sbrReplicatedBandFraction) }
+    var sbrCorrelationMarginText: String { Self.format(sbrCorrelationMargin) }
     var cutoffRatioText: String { Self.format(cutoffRatio) }
     var dropScoreText: String { Self.format(dropScore) }
     var stabilityText: String { Self.format(stability) }
