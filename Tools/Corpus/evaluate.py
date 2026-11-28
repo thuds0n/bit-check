@@ -3,7 +3,7 @@
 
 Usage:
     python3 -I Tools/Corpus/evaluate.py evaluation.csv [--split train|held_out|all]
-        [--include-test-signals] [--output report.md]
+        [--source-set NAME] [--include-test-signals] [--output report.md]
 
 The headline metrics exclude synthetic test signals (sine waves, gongs, pink
 noise) by default: they carry no high-frequency programme content, so no
@@ -22,6 +22,11 @@ VERDICTS = ["likely_authentic", "likely_transcoded", "lossy_as_expected", "incon
 LOSSLESS_TRUTHS = ["genuine_lossless", "upsampled_lossless", "transcoded_lossless"]
 
 
+def source_set(row: dict) -> str:
+    """Source-set name: the source ID prefix before the first hyphen."""
+    return row.get("source_set") or row["source_id"].split("-", 1)[0]
+
+
 def kbps(text: str) -> int | None:
     match = re.match(r"\s*(\d+)\s*kbps", text or "")
     return int(match.group(1)) if match else None
@@ -37,9 +42,11 @@ def table(headers: list[str], rows: list[list[str]]) -> str:
     return "\n".join(lines)
 
 
-def load(path: Path, split: str, include_test_signals: bool) -> list[dict]:
+def load(path: Path, split: str, include_test_signals: bool, sets: list[str]) -> list[dict]:
     with path.open(newline="", encoding="utf-8") as handle:
         rows = list(csv.DictReader(handle))
+    if sets:
+        rows = [row for row in rows if source_set(row) in sets]
     if split != "all":
         rows = [row for row in rows if row["split"] == split]
     if not include_test_signals:
@@ -75,6 +82,29 @@ def lossless_container_metrics(rows: list[dict]) -> str:
         f"- Precision of a 'transcoded' verdict: {pct(detected, flagged)}",
     ]
     return "\n".join(lines)
+
+
+def per_source_set(rows: list[dict]) -> str:
+    groups: dict[str, list[dict]] = defaultdict(list)
+    for row in rows:
+        groups[source_set(row)].append(row)
+    body = []
+    for name in sorted(groups):
+        members = groups[name]
+        genuine = [row for row in members if row["truth_class"] in ("genuine_lossless", "upsampled_lossless")]
+        transcoded = [row for row in members if row["truth_class"] == "transcoded_lossless"]
+        lossy = [row for row in members if row["truth_class"] in ("lossy", "reencoded_lossy")]
+        body.append([
+            name, str(len({row["source_id"] for row in members})), str(len(members)),
+            pct(sum(row["predicted_verdict"] == row["expected_verdict"] for row in members), len(members)),
+            pct(sum(row["predicted_verdict"] == "likely_transcoded" for row in genuine), len(genuine)),
+            pct(sum(row["predicted_verdict"] == "likely_authentic" for row in genuine), len(genuine)),
+            pct(sum(row["predicted_verdict"] == "likely_transcoded" for row in transcoded), len(transcoded)),
+            pct(sum(row["predicted_verdict"] == "likely_authentic" for row in transcoded), len(transcoded)),
+            pct(sum(row["predicted_verdict"] == "lossy_as_expected" for row in lossy), len(lossy)),
+        ])
+    return table(["source set", "sources", "files", "expected verdict", "genuine FP", "genuine authentic",
+                  "transcode recall", "transcode missed", "lossy as expected"], body)
 
 
 def per_group(rows: list[dict], key, title: str) -> str:
@@ -120,6 +150,7 @@ def report(rows: list[dict], description: str) -> str:
     sections = [
         f"# Controlled corpus evaluation — {description}",
         f"{len(rows)} files from {len({row['source_id'] for row in rows})} sources.",
+        "## By source set\n\n" + per_source_set(rows),
         "## Verdicts\n\n" + verdict_matrix(rows),
         "## Lossless-container decisions\n\n" + lossless_container_metrics(
             [row for row in rows if row["truth_class"] in LOSSLESS_TRUTHS]),
@@ -135,12 +166,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("csv", type=Path)
     parser.add_argument("--split", choices=["train", "held_out", "all"], default="train")
+    parser.add_argument("--source-set", action="append", default=[], help="Only score these source sets; repeatable")
     parser.add_argument("--include-test-signals", action="store_true")
     parser.add_argument("--output", type=Path)
     arguments = parser.parse_args()
 
-    rows = load(arguments.csv, arguments.split, arguments.include_test_signals)
+    rows = load(arguments.csv, arguments.split, arguments.include_test_signals, arguments.source_set)
     description = f"split={arguments.split}" + (", including test signals" if arguments.include_test_signals else "")
+    if arguments.source_set:
+        description += ", source sets: " + ", ".join(arguments.source_set)
     text = report(rows, description)
     if arguments.output:
         arguments.output.write_text(text, encoding="utf-8")
