@@ -5,12 +5,20 @@ Every derivative is generated from a trusted lossless source with a recorded,
 reproducible command. The manifest captures source hashes, tool versions,
 exact arguments, nominal codec settings, and the complete transcode ancestry.
 
-Sources are only read. All output is written beneath --output.
+Sources are only read. All output is written beneath --output. Each
+--sources directory is a named source set (its directory name); source IDs are
+prefixed with that name, and splits are assigned within each set. A source
+already present in an earlier manifest with the same content hash keeps its
+recorded split, so adding sets never moves an existing recording between
+train and held_out.
 
 Usage:
     python3 -I Tools/Corpus/build_corpus.py \
         --sources ~/BitCheckCorpus/sources/sqam \
-        --output ~/BitCheckCorpus/generated
+        --sources ~/BitCheckCorpus/sources/musdb18hq \
+        --sources ~/BitCheckCorpus/sources/freischuetz \
+        --excerpt musdb18hq=30 --excerpt freischuetz=30 \
+        --output ~/BitCheckCorpus/generated --clean-work
 """
 
 from __future__ import annotations
@@ -28,9 +36,18 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-CORPUS_SCHEMA_VERSION = 1
+CORPUS_SCHEMA_VERSION = 2
 SOURCE_EXTENSIONS = {".flac", ".wav", ".aif", ".aiff", ".m4a"}
 HELD_OUT_EVERY = 3  # One in three sources per category is held out.
+EXCERPT_OFFSET_FRACTION = 0.4  # Excerpts start 40% into the recording.
+
+# Per-set metadata. Sets without an entry use the directory name as title
+# source and categorise every recording as "music".
+SET_DESCRIPTIONS = {
+    "sqam": "EBU SQAM (Tech 3253) test material, 44.1 kHz/16-bit",
+    "musdb18hq": "MUSDB18-HQ mixtures (Zenodo 10.5281/zenodo.3338373), full-length modern mixes, 44.1 kHz/16-bit",
+    "freischuetz": "Freischütz Digital stereo mixes (Zenodo 10.5281/zenodo.20285754), orchestral opera, 48 kHz/24-bit",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -155,7 +172,8 @@ def lossy_variants() -> list[Variant]:
 
 
 def derived_variants() -> list[Variant]:
-    flac_args = ("-c:a", "flac", "-sample_fmt", "s16", "-ar", "44100")
+    # "{rate}" is replaced with the source sample rate when the command is built.
+    flac_args = ("-c:a", "flac", "-sample_fmt", "s16", "-ar", "{rate}")
     return [
         # Genuine lossless control: a fresh FLAC encode of the source PCM.
         Variant(
@@ -171,7 +189,7 @@ def derived_variants() -> list[Variant]:
             id="upsampled_96k_flac", extension="flac", tool="ffmpeg",
             args=("-af", "aresample=filter_size=64:cutoff=0.97", "-ar", "96000", "-c:a", "flac", "-sample_fmt", "s32"),
             codec="flac", container_class="lossless", truth_class="upsampled_lossless",
-            notes="44.1 kHz source band-limited to ~22 kHz inside a 48 kHz Nyquist",
+            notes="source band-limited to its original Nyquist inside a 48 kHz Nyquist",
         ),
         # Disguised transcodes into lossless containers.
         Variant(
@@ -188,7 +206,7 @@ def derived_variants() -> list[Variant]:
         ),
         Variant(
             id="aac_apple_cbr128__alac", extension="m4a", tool="ffmpeg",
-            args=("-c:a", "alac", "-sample_fmt", "s16p", "-ar", "44100"),
+            args=("-c:a", "alac", "-sample_fmt", "s16p", "-ar", "{rate}"),
             codec="alac", container_class="lossless", parent="aac_apple_cbr128", truth_class="transcoded_lossless",
         ),
         Variant(
@@ -232,6 +250,7 @@ VARIANTS_BY_ID = {variant.id: variant for variant in ALL_VARIANTS}
 @dataclass
 class Source:
     id: str
+    source_set: str
     path: Path
     sha256: str
     title: str
@@ -242,6 +261,15 @@ class Source:
     duration_seconds: float
     split: str = "train"
     dual_mono: bool = False
+    # When set, only [excerpt_start, excerpt_start + excerpt_length) of the
+    # source is used; every derivative is generated from that excerpt.
+    excerpt_start: float | None = None
+    excerpt_length: float | None = None
+    split_origin: str = "assigned"
+
+    @property
+    def pcm_codec(self) -> str:
+        return "pcm_s24le" if (self.bits_per_sample or 16) > 16 else "pcm_s16le"
 
 
 def sha256_of(path: Path) -> str:
@@ -319,7 +347,32 @@ def is_dual_mono(tools: Toolchain, path: Path) -> bool:
     return bool(match) and match.group(1).endswith("inf")
 
 
-def discover_sources(tools: Toolchain, directory: Path) -> list[Source]:
+def set_category(source_set: str, title: str) -> str:
+    if source_set == "sqam":
+        return categorise(title)
+    if source_set == "musdb18hq":
+        # The archive carries no genre labels; these are full modern mixes.
+        return "modern_mix"
+    if source_set == "freischuetz":
+        return "orchestral_48k"
+    return "music"
+
+
+def source_id_for(source_set: str, path: Path) -> str:
+    stem = re.sub(r"[^A-Za-z0-9]+", "_", path.stem).strip("_") if source_set != "sqam" else path.stem
+    return f"{source_set}-{stem}"
+
+
+def excerpt_window(duration: float, length: float | None) -> tuple[float | None, float | None]:
+    """Deterministic excerpt: starts EXCERPT_OFFSET_FRACTION into the source."""
+    if not length or duration <= length:
+        return None, None
+    start = float(round(duration * EXCERPT_OFFSET_FRACTION))
+    return min(start, float(int(duration - length))), float(length)
+
+
+def discover_sources(tools: Toolchain, directory: Path, excerpt_length: float | None) -> list[Source]:
+    source_set = directory.name
     titles = playlist_titles(directory)
     sources: list[Source] = []
     for path in sorted(directory.iterdir()):
@@ -327,28 +380,52 @@ def discover_sources(tools: Toolchain, directory: Path) -> list[Source]:
             continue
         info = probe(tools, path)
         title = titles.get(path.name, path.stem)
+        start, length = excerpt_window(info["duration_seconds"], excerpt_length)
         sources.append(Source(
-            id=f"{directory.name}-{path.stem}",
+            id=source_id_for(source_set, path),
+            source_set=source_set,
             path=path,
             sha256=sha256_of(path),
             title=title,
-            category=categorise(title),
+            category=set_category(source_set, title),
             sample_rate=info["sample_rate"],
             channels=info["channels"],
             bits_per_sample=info["bits_per_sample"],
             duration_seconds=info["duration_seconds"],
             dual_mono="(mono)" in title.lower() or (info["channels"] == 2 and is_dual_mono(tools, path)),
+            excerpt_start=start,
+            excerpt_length=length,
         ))
+    if len({source.id for source in sources}) != len(sources):
+        sys.exit(f"Source ID collision in {directory}")
     assign_splits(sources)
     return sources
+
+
+def pin_previous_splits(sources: list[Source], manifest_path: Path) -> None:
+    """Keep splits recorded in an earlier manifest for unchanged sources."""
+    if not manifest_path.exists():
+        return
+    previous = {entry["id"]: entry for entry in json.loads(manifest_path.read_text(encoding="utf-8"))["sources"]}
+    for source in sources:
+        earlier = previous.get(source.id)
+        if earlier is None:
+            continue
+        if earlier["sha256"] != source.sha256:
+            sys.exit(f"{source.id}: source content changed since the previous manifest; refusing to reuse its ID")
+        if earlier["split"] != source.split:
+            print(f"warning: {source.id} would move {earlier['split']} -> {source.split}; keeping {earlier['split']}",
+                  file=sys.stderr)
+        source.split = earlier["split"]
+        source.split_origin = "pinned"
 
 
 def assign_splits(sources: list[Source]) -> None:
     """Deterministic split by original recording, stratified by category.
 
-    Within each category, sources are ordered by content hash and every
-    HELD_OUT_EVERY-th one is held out, so no derivative of a held-out
-    recording can appear in the training set.
+    Called once per source set. Within each category, sources are ordered by
+    content hash and every HELD_OUT_EVERY-th one is held out, so no derivative
+    of a held-out recording can appear in the training set.
     """
     by_category: dict[str, list[Source]] = {}
     for source in sources:
@@ -373,7 +450,9 @@ def run(command: list[str]) -> None:
         raise GenerationError(f"{' '.join(command)}\n{result.stderr.strip()}")
 
 
-def build_command(tools: Toolchain, variant: Variant, input_path: Path, output_path: Path) -> list[str]:
+def build_command(tools: Toolchain, variant: Variant, input_path: Path, output_path: Path, sample_rate: int) -> list[str]:
+    args = tuple(arg.replace("{rate}", str(sample_rate)) for arg in variant.args)
+    variant = Variant(**{**variant.__dict__, "args": args})
     if variant.tool == "lame":
         return [tools.lame, *variant.args, str(input_path), str(output_path)]
     if variant.tool == "afconvert":
@@ -438,10 +517,20 @@ def generate_for_source(tools: Toolchain, source: Source, output: Path, force: b
     work_dir.mkdir(parents=True, exist_ok=True)
 
     # A single PCM intermediate keeps every encoder fed identical samples.
+    # Its bit depth matches the source, and an excerpt is cut here if requested.
     pcm = work_dir / "source.wav"
-    if force or not pcm.exists():
-        run([tools.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-             "-i", str(source.path), "-map_metadata", "-1", "-c:a", "pcm_s16le", str(pcm)])
+    trim = (["-ss", f"{source.excerpt_start:g}", "-t", f"{source.excerpt_length:g}"]
+            if source.excerpt_start is not None else [])
+    pcm_command = [tools.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                   "-i", str(source.path), *trim, "-map_metadata", "-1", "-c:a", source.pcm_codec, str(pcm)]
+    # Intermediates are created lazily, only when a missing output needs them,
+    # so a rerun after --clean-work does not decode anything it can skip.
+    produced: set[Path] = set()
+
+    def ensure(path: Path, command: list[str]) -> None:
+        if path not in produced and (force or not path.exists()):
+            run(command)
+        produced.add(path)
 
     decoded: dict[str, Path] = {}
     decode_commands: dict[str, list[str]] = {}
@@ -463,9 +552,8 @@ def generate_for_source(tools: Toolchain, source: Source, output: Path, force: b
                 if variant.parent not in decoded:
                     decoded_path = work_dir / f"{variant.parent}.wav"
                     decode_command = [tools.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                                      "-i", str(parent_output), "-c:a", "pcm_s16le", "-ar", "44100", str(decoded_path)]
-                    if force or not decoded_path.exists():
-                        run(decode_command)
+                                      "-i", str(parent_output), "-c:a", "pcm_s16le", "-ar", str(source.sample_rate),
+                                      str(decoded_path)]
                     decoded[variant.parent] = decoded_path
                     decode_commands[variant.parent] = decode_command
                 input_path = decoded[variant.parent]
@@ -474,10 +562,14 @@ def generate_for_source(tools: Toolchain, source: Source, output: Path, force: b
         else:
             input_path = pcm
 
-        command = build_command(tools, variant, input_path, destination)
+        command = build_command(tools, variant, input_path, destination, source.sample_rate)
         if force or not destination.exists():
+            if variant.parent and not variant.direct_from_parent:
+                ensure(input_path, decode_commands[variant.parent])
+            elif not variant.parent:
+                ensure(pcm, pcm_command)
             temporary = destination.with_name(destination.stem + ".partial." + variant.extension)
-            run(build_command(tools, variant, input_path, temporary))
+            run(build_command(tools, variant, input_path, temporary, source.sample_rate))
             temporary.replace(destination)
         outputs[variant.id] = destination
 
@@ -488,6 +580,7 @@ def generate_for_source(tools: Toolchain, source: Source, output: Path, force: b
             "path": str(destination.relative_to(output)),
             "sha256": sha256_of(destination),
             "source_id": source.id,
+            "source_set": source.source_set,
             "split": source.split,
             "category": source.category,
             "variant": variant.id,
@@ -505,6 +598,7 @@ def generate_for_source(tools: Toolchain, source: Source, output: Path, force: b
                  "tool": step.tool, "tool_version": tools.versions[step.tool]}
                 for step in chain
             ],
+            "source_pcm_command": portable(pcm_command, output),
             "command": portable(command, output),
             "decode_command": (
                 portable(decode_commands[variant.parent], output)
@@ -516,23 +610,39 @@ def generate_for_source(tools: Toolchain, source: Source, output: Path, force: b
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--sources", type=Path, required=True, help="Read-only directory of trusted lossless originals")
+    parser.add_argument("--sources", type=Path, action="append", required=True,
+                        help="Read-only directory of trusted lossless originals; repeat for several source sets")
+    parser.add_argument("--excerpt", action="append", default=[], metavar="SET=SECONDS",
+                        help="Trim every source in SET to a fixed-length excerpt; repeatable")
+    parser.add_argument("--clean-work", action="store_true",
+                        help="Delete each source's intermediate WAVs once its files are generated")
     parser.add_argument("--output", type=Path, required=True, help="Writable corpus directory")
     parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) - 2))
     parser.add_argument("--force", action="store_true", help="Regenerate files that already exist")
     parser.add_argument("--limit", type=int, help="Only process the first N sources (for smoke tests)")
     arguments = parser.parse_args()
 
-    sources_dir = arguments.sources.expanduser().resolve()
+    source_dirs = [path.expanduser().resolve() for path in arguments.sources]
     output = arguments.output.expanduser().resolve()
-    if output == sources_dir or sources_dir in output.parents:
-        sys.exit("Output must not be inside the source directory.")
+    for sources_dir in source_dirs:
+        if output == sources_dir or sources_dir in output.parents:
+            sys.exit("Output must not be inside a source directory.")
+    if len({path.name for path in source_dirs}) != len(source_dirs):
+        sys.exit("Source directories must have distinct names; the name is the source-set ID.")
+    excerpts: dict[str, float] = {}
+    for spec in arguments.excerpt:
+        name, _, seconds = spec.partition("=")
+        if name not in {path.name for path in source_dirs} or not seconds:
+            sys.exit(f"Invalid --excerpt {spec!r}; expected SET=SECONDS for a given source set")
+        excerpts[name] = float(seconds)
     output.mkdir(parents=True, exist_ok=True)
 
     tools = Toolchain.discover()
-    sources = discover_sources(tools, sources_dir)
-    if arguments.limit:
-        sources = sources[: arguments.limit]
+    sources: list[Source] = []
+    for sources_dir in source_dirs:
+        discovered = discover_sources(tools, sources_dir, excerpts.get(sources_dir.name))
+        sources.extend(discovered[: arguments.limit] if arguments.limit else discovered)
+    pin_previous_splits(sources, output / "manifest.json")
     print(f"{len(sources)} sources, {len(ALL_VARIANTS)} variants each, {arguments.jobs} jobs")
 
     entries: list[dict] = []
@@ -543,6 +653,8 @@ def main() -> None:
             source = futures[future]
             try:
                 entries.extend(future.result())
+                if arguments.clean_work:
+                    shutil.rmtree(output / "work" / source.id, ignore_errors=True)
                 print(f"[{completed}/{len(sources)}] {source.id} ({source.category}, {source.split})")
             except GenerationError as error:
                 failures.append(f"{source.id}: {error}")
@@ -553,12 +665,24 @@ def main() -> None:
         "schema_version": CORPUS_SCHEMA_VERSION,
         "generator": "Tools/Corpus/build_corpus.py",
         "toolchain": tools.versions,
-        "split_policy": f"by original recording, stratified by category, every {HELD_OUT_EVERY}rd source by hash held out",
+        "split_policy": (f"by original recording, within each source set, stratified by category, every "
+                         f"{HELD_OUT_EVERY}rd source by hash held out; splits recorded in an earlier manifest are pinned"),
+        "source_sets": {
+            name: {"description": SET_DESCRIPTIONS.get(name, name),
+                   "sources": sum(source.source_set == name for source in sources),
+                   "excerpt_seconds": excerpts.get(name),
+                   "excerpt_offset_fraction": EXCERPT_OFFSET_FRACTION if name in excerpts else None}
+            for name in [path.name for path in source_dirs]
+        },
         "sources": [
-            {"id": source.id, "file_name": source.path.name, "sha256": source.sha256, "title": source.title,
-             "category": source.category, "split": source.split, "sample_rate": source.sample_rate,
+            {"id": source.id, "source_set": source.source_set, "file_name": source.path.name,
+             "sha256": source.sha256, "title": source.title,
+             "category": source.category, "split": source.split, "split_origin": source.split_origin,
+             "sample_rate": source.sample_rate,
              "channels": source.channels, "bits_per_sample": source.bits_per_sample,
-             "duration_seconds": round(source.duration_seconds, 3), "dual_mono": source.dual_mono}
+             "duration_seconds": round(source.duration_seconds, 3), "dual_mono": source.dual_mono,
+             "excerpt": ({"start_seconds": source.excerpt_start, "duration_seconds": source.excerpt_length}
+                         if source.excerpt_start is not None else None)}
             for source in sorted(sources, key=lambda source: source.id)
         ],
         "variants": [variant.id for variant in ALL_VARIANTS],
