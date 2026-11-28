@@ -101,6 +101,105 @@ struct BitCheckTests {
         #expect(evidence.agreement > 0.60)
     }
 
+    /// Builds a 4096-bin dB spectrum from a level function of frequency (Hz).
+    private func syntheticSpectrum(sampleRate: Double, level: (Double) -> Double) -> (db: [Float], resolution: Double) {
+        let resolution = sampleRate / 8_192
+        return ((0..<4_096).map { Float(level(Double($0) * resolution)) }, resolution)
+    }
+
+    private func bandwidthAssessment(sampleRate: Double, level: (Double) -> Double)
+        -> (LosslessBandwidthEvidence, LosslessBandwidthAssessment) {
+        let spectrum = syntheticSpectrum(sampleRate: sampleRate, level: level)
+        let evidence = NativeTrueBitrateAnalyzer.losslessBandwidthEvidence(
+            spectrumDb: spectrum.db,
+            frequencyResolution: spectrum.resolution,
+            nyquistHz: sampleRate / 2
+        )
+        return (evidence, NativeTrueBitrateAnalyzer.assessLosslessBandwidth(evidence))
+    }
+
+    /// Gentle programme slope, then a converter anti-alias skirt into the floor near Nyquist.
+    private func naturalRollOff(_ hz: Double) -> Double {
+        if hz <= 20_000 { return max(-80, -20 - 1.5 * (hz - 1_000) / 1_000) }
+        return max(-80, -48.5 - 15 * (hz - 20_000) / 1_000)
+    }
+
+    @Test func codecShelfOntoFlatFloorIsATranscode() {
+        let (evidence, assessment) = bandwidthAssessment(sampleRate: 44_100) { $0 <= 16_000 ? -20 : -90 }
+        #expect(abs(evidence.edgeHz - 16_000) < 150)
+        #expect((evidence.shelfDropDb ?? 0) > 40)
+        #expect(assessment == .transcoded)
+    }
+
+    @Test func naturalRollOffToNyquistIsAuthentic() {
+        let (evidence, assessment) = bandwidthAssessment(sampleRate: 44_100, level: naturalRollOff)
+        #expect(evidence.edgeHz >= NativeTrueBitrateAnalyzer.authenticBandEdgeHz)
+        #expect(assessment == .authentic)
+    }
+
+    @Test func codecShelfWithDecayingResidueIsATranscode() {
+        // Some decoders leave a slowly decaying residue above the low-pass rather than a flat floor.
+        let (evidence, assessment) = bandwidthAssessment(sampleRate: 48_000) { hz in
+            hz <= 18_500 ? 15 : -50 - 5 * (hz - 18_500) / 1_000
+        }
+        #expect(evidence.hasAbruptCodecShelf)
+        #expect(abs(evidence.codecCutoffHz - 18_500) < 300)
+        #expect(assessment == .transcoded)
+    }
+
+    @Test func gradualEarlyRollOffIsUndecidableNotATranscode() {
+        let (_, assessment) = bandwidthAssessment(sampleRate: 44_100) { max(-80, -20 - 4 * ($0 - 2_000) / 1_000) }
+        guard case .undecidable = assessment else {
+            Issue.record("Expected undecidable, got \(assessment)")
+            return
+        }
+    }
+
+    @Test func flatSpectrumToNyquistIsAuthentic() {
+        let (evidence, assessment) = bandwidthAssessment(sampleRate: 48_000) { _ in -30 }
+        #expect(evidence.reachesBandLimit)
+        #expect(assessment == .authentic)
+    }
+
+    @Test func bassOnlyMaterialOnAFlatFloorIsNotAuthentic() {
+        // Programme below 1 kHz, then the noise floor all the way to Nyquist.
+        let (evidence, assessment) = bandwidthAssessment(sampleRate: 44_100) { $0 < 800 ? -10 : -80 }
+        #expect(!evidence.reachesBandLimit)
+        #expect(assessment != .authentic)
+    }
+
+    @Test func upsampledMasterIsJudgedInsideItsSourceBand() {
+        // A 44.1 kHz master whose converter skirt reaches its floor at 21.6 kHz,
+        // resampled to 96 kHz with a stop band from 22.6 kHz.
+        let (evidence, assessment) = bandwidthAssessment(sampleRate: 96_000) { hz in
+            if hz > 22_600 { return -130 }
+            if hz <= 20_000 { return -20 - 1.5 * (hz - 1_000) / 1_000 }
+            return max(-80, -48.5 - 20 * (hz - 20_000) / 1_000)
+        }
+        #expect(evidence.analysisLimitHz < 23_000)
+        #expect(assessment == .authentic)
+    }
+
+    @Test func upsampledTranscodeStillShowsItsCodecShelf() {
+        let (evidence, assessment) = bandwidthAssessment(sampleRate: 96_000) { $0 <= 16_000 ? -20 : -140 }
+        #expect(abs(evidence.edgeHz - 16_000) < 150)
+        #expect(assessment == .transcoded)
+    }
+
+    @Test func bandwidthAssessmentDecidesTheLosslessContainerVerdict() {
+        var undecided = estimate(inferredBitrate: "lossless", cutoffHz: 21_500, confidence: 0.8, isLossless: true)
+        undecided.losslessAssessment = .undecidable(reason: "Inconclusive — test")
+        #expect(undecided.verdict == .inconclusive(reason: "Inconclusive — test"))
+
+        var authentic = estimate(inferredBitrate: "lossless", cutoffHz: 4_000, confidence: 0.1, isLossless: true)
+        authentic.losslessAssessment = .authentic
+        #expect(authentic.verdict == .likelyAuthentic)
+
+        var lossy = estimate(inferredBitrate: "128 kbps", cutoffHz: 16_000, confidence: 0.8, isLossless: false)
+        lossy.losslessAssessment = .transcoded
+        #expect(lossy.verdict == .lossyAsExpected(estimatedSource: "128 kbps"))
+    }
+
     @Test func temporalCutoffEvidenceRetainsDistributionAndPersistence() {
         let evidence = NativeTrueBitrateAnalyzer.temporalCutoffEvidence(
             segmentCutoffsHz: [
