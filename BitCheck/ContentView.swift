@@ -1781,13 +1781,39 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             + 0.10 * (1.0 - cutoffAgreement)
             + 0.10 * (1.0 - stability)
 
+        // --- Lossless-container bandwidth evidence ---
+        var losslessEvidence: LosslessBandwidthEvidence?
+        var losslessAssessment: LosslessBandwidthAssessment?
+        if profile == .lossless {
+            let edgeSmoothingBins = max(3, Int((110.0 / frequencyResolution).rounded()) | 1)
+            let edgeEvidence = losslessBandwidthEvidence(
+                spectrumDb: movingAverage(spectrumDb, window: edgeSmoothingBins),
+                frequencyResolution: frequencyResolution,
+                nyquistHz: nyquistHz
+            )
+            losslessEvidence = edgeEvidence
+            losslessAssessment = assessLosslessBandwidth(edgeEvidence)
+        }
+
         // --- Classification ---
         let classification: (label: String, score: Double)
         if profile == .lossless {
-            if losslessScore > 0.65 {
-                classification = ("lossless", min(0.99, losslessScore))
-            } else {
-                classification = profile.classifyContinuous(cutoffHz: fusedCutoffHz, sampleRate: sampleRate)
+            switch losslessAssessment {
+            case .authentic:
+                classification = ("lossless", max(0.65, min(0.99, losslessScore)))
+            case .transcoded:
+                // The bucket tables describe the shelf knee, which the fused cutoff
+                // locates; the floor-relative edge sits at the shelf foot. Fall back to
+                // the edge only when fusion was pulled away by a low-energy method.
+                let edgeHz = losslessEvidence?.codecCutoffHz ?? fusedCutoffHz
+                let labelCutoffHz = abs(fusedCutoffHz - edgeHz) <= 1_000 ? fusedCutoffHz : edgeHz
+                classification = profile.classifyContinuous(cutoffHz: labelCutoffHz, sampleRate: sampleRate)
+            case .undecidable, nil:
+                if losslessScore > 0.65 {
+                    classification = ("lossless", min(0.99, losslessScore))
+                } else {
+                    classification = profile.classifyContinuous(cutoffHz: fusedCutoffHz, sampleRate: sampleRate)
+                }
             }
         } else {
             classification = profile.classifyContinuous(cutoffHz: fusedCutoffHz, sampleRate: sampleRate)
@@ -1839,6 +1865,25 @@ nonisolated enum NativeTrueBitrateAnalyzer {
                 confidence *= 0.90
             }
         }
+        if let losslessEvidence, let losslessAssessment {
+            switch losslessAssessment {
+            case .authentic:
+                confidence = 0.60
+                    + 0.25 * normalized(value: losslessEvidence.edgeHz - authenticBandEdgeHz, minValue: 0, maxValue: 800)
+                    + 0.15 * normalized(value: losslessEvidence.headroomDb, minValue: 20, maxValue: 50)
+            case .transcoded:
+                confidence = 0.50
+                    + 0.30 * normalized(
+                        value: max(losslessEvidence.shelfDropDb ?? 0, losslessEvidence.abruptShelfDropDb),
+                        minValue: 10, maxValue: 40
+                    )
+                    + 0.20 * normalized(
+                        value: transcodeBandEdgeHz - losslessEvidence.codecCutoffHz, minValue: 0, maxValue: 3_000
+                    )
+            case .undecidable:
+                confidence = min(confidence, 0.45)
+            }
+        }
         confidence = max(0, min(1, confidence))
 
         return BitrateEstimate(
@@ -1854,7 +1899,9 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             confidence: confidence,
             isLosslessContainer: profile == .lossless,
             cutoffEvidence: cutoffEvidence,
-            temporalCutoffEvidence: temporalCutoffEvidence
+            temporalCutoffEvidence: temporalCutoffEvidence,
+            losslessEvidence: losslessEvidence,
+            losslessAssessment: losslessAssessment
         )
     }
 
@@ -2054,6 +2101,211 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         return normalized(value: drop, minValue: 0, maxValue: 20)
     }
 
+    // MARK: - Lossless Bandwidth Evidence
+
+    /// Content above this edge exceeds the design low-pass of mainstream lossy
+    /// encoders at 44.1/48 kHz (about 20–20.5 kHz) plus their transition band.
+    static let authenticBandEdgeHz = 21_000.0
+    /// A sharp shelf onto a flat floor below this edge is a codec low-pass signature.
+    static let transcodeBandEdgeHz = 20_300.0
+    static let transcodeShelfDropDb = 10.0
+    static let minimumFloorHeadroomDb = 20.0
+    /// Shelf-relative test: an abrupt drop of at least this many dB below this
+    /// frequency, with everything above it staying at least as far below the
+    /// pre-shelf level, is a codec low-pass even when the decoder leaves a
+    /// slowly decaying residue instead of a flat floor.
+    static let abruptShelfSearchCeilingHz = 19_500.0
+    static let abruptShelfDropDb = 25.0
+
+    /// Measures where programme content meets the spectral floor and how abruptly.
+    ///
+    /// The floor is the 2nd-percentile level of the smoothed long-term spectrum
+    /// above 1 kHz. The band edge is the highest frequency more than 6 dB above
+    /// that floor. A lossy decode leaves a featureless requantisation floor
+    /// above its low-pass, so its edge sits at the codec cutoff with a deep,
+    /// abrupt shelf. Genuine recordings keep programme or analogue noise above
+    /// the floor until the converter's own anti-alias filter near Nyquist, or
+    /// roll off gradually without a shelf.
+    ///
+    /// High-rate files whose content stops at a 44.1/48 kHz source band (an
+    /// upsampled master) are measured inside that source band, so the upsampled
+    /// copy is judged on the same evidence as its source.
+    static func losslessBandwidthEvidence(
+        spectrumDb: [Float],
+        frequencyResolution: Double,
+        nyquistHz: Double
+    ) -> LosslessBandwidthEvidence {
+        let limitHz = sourceBandLimitHz(
+            spectrumDb: spectrumDb,
+            frequencyResolution: frequencyResolution,
+            nyquistHz: nyquistHz
+        )
+        let count = spectrumDb.count
+        let lowIndex = max(0, Int(1_000 / frequencyResolution))
+        let topIndex = min(count, Int(limitHz / frequencyResolution))
+        guard topIndex - lowIndex > 20 else {
+            return LosslessBandwidthEvidence(
+                analysisLimitHz: limitHz, floorDb: 0, edgeHz: 0,
+                shelfDropDb: nil, headroomDb: 0, edgeIsBroadband: false, reachesBandLimit: false,
+                abruptShelfHz: 0, abruptShelfDropDb: 0, abruptShelfContrastDb: 0
+            )
+        }
+
+        let band = Array(spectrumDb[lowIndex..<topIndex])
+        let floorDb = Double(percentileDb(band, fraction: 0.02))
+        let threshold = Float(floorDb + 6)
+        let edgeOffset = band.lastIndex(where: { $0 > threshold }) ?? 0
+        let edgeHz = Double(lowIndex + edgeOffset) * frequencyResolution
+        let headroomDb = Double(band.max() ?? Float(floorDb)) - floorDb
+
+        func medianLevel(fromHz: Double, toHz: Double) -> Double? {
+            let start = max(lowIndex, Int(max(1_000, fromHz) / frequencyResolution))
+            let end = min(topIndex, Int(min(limitHz - 100, toHz) / frequencyResolution))
+            guard end > start else { return nil }
+            return Double(percentileDb(Array(spectrumDb[start..<end]), fraction: 0.5))
+        }
+
+        var shelfDropDb: Double?
+        if edgeHz < limitHz - 400,
+           let below = medianLevel(fromHz: edgeHz - 1_000, toHz: edgeHz - 300),
+           let above = medianLevel(fromHz: edgeHz + 200, toHz: edgeHz + 1_000) {
+            shelfDropDb = below - above
+        }
+        let edgeIsBroadband = (medianLevel(fromHz: edgeHz - 1_000, toHz: edgeHz) ?? floorDb) > floorDb + 6
+
+        // Content that holds its level up to the band limit has no floor to
+        // measure against: the whole band is programme. Requiring the peak to
+        // stay near the top-band level separates a flat programme spectrum from
+        // bass-heavy material whose 1–16 kHz median is itself the noise floor.
+        var reachesBandLimit = false
+        if let body = medianLevel(fromHz: 1_000, toHz: 16_000),
+           let top = medianLevel(fromHz: limitHz - 1_500, toHz: limitHz - 200),
+           let peak = spectrumDb[min(topIndex - 1, Int(20 / frequencyResolution))..<topIndex].max(),
+           limitHz >= authenticBandEdgeHz + 1_000 {
+            reachesBandLimit = body - top < 10 && Double(peak) - top < minimumFloorHeadroomDb
+        }
+
+        let abruptShelf = abruptShelfEvidence(
+            spectrumDb: spectrumDb,
+            frequencyResolution: frequencyResolution,
+            limitHz: limitHz
+        )
+
+        return LosslessBandwidthEvidence(
+            analysisLimitHz: limitHz,
+            floorDb: floorDb,
+            edgeHz: reachesBandLimit ? limitHz : edgeHz,
+            shelfDropDb: reachesBandLimit ? nil : shelfDropDb,
+            headroomDb: headroomDb,
+            edgeIsBroadband: edgeIsBroadband || reachesBandLimit,
+            reachesBandLimit: reachesBandLimit,
+            abruptShelfHz: abruptShelf.hz,
+            abruptShelfDropDb: abruptShelf.dropDb,
+            abruptShelfContrastDb: abruptShelf.contrastDb
+        )
+    }
+
+    /// Finds the steepest drop between 4 kHz and the search ceiling: mean level
+    /// 700–200 Hz below a frequency minus mean level 200–700 Hz above it.
+    /// Contrast is the pre-shelf mean minus the 95th-percentile level of
+    /// everything above the shelf, so content that resumes above the drop
+    /// (a resonance or a notch) does not count as a shelf.
+    static func abruptShelfEvidence(
+        spectrumDb: [Float],
+        frequencyResolution: Double,
+        limitHz: Double
+    ) -> (hz: Double, dropDb: Double, contrastDb: Double) {
+        let count = spectrumDb.count
+        var prefix = [Double](repeating: 0, count: count + 1)
+        for index in 0..<count {
+            prefix[index + 1] = prefix[index] + Double(spectrumDb[index])
+        }
+        func meanLevel(_ fromHz: Double, _ toHz: Double) -> Double {
+            let start = max(0, min(count, Int(fromHz / frequencyResolution)))
+            let end = max(start + 1, min(count, Int(toHz / frequencyResolution)))
+            guard end <= count else { return 0 }
+            return (prefix[end] - prefix[start]) / Double(end - start)
+        }
+
+        let firstIndex = Int(4_000 / frequencyResolution)
+        let lastIndex = Int(min(limitHz - 1_000, abruptShelfSearchCeilingHz) / frequencyResolution)
+        guard lastIndex > firstIndex else { return (0, 0, 0) }
+        var best = (hz: 0.0, dropDb: -Double.infinity)
+        for index in firstIndex...lastIndex {
+            let hz = Double(index) * frequencyResolution
+            let drop = meanLevel(hz - 700, hz - 200) - meanLevel(hz + 200, hz + 700)
+            if drop > best.dropDb {
+                best = (hz, drop)
+            }
+        }
+        let tailStart = min(count - 1, Int((best.hz + 200) / frequencyResolution))
+        let tailEnd = min(count, Int((limitHz - 100) / frequencyResolution))
+        guard tailEnd > tailStart else { return (best.hz, best.dropDb, 0) }
+        let tailLevel = Double(percentileDb(Array(spectrumDb[tailStart..<tailEnd]), fraction: 0.95))
+        return (best.hz, best.dropDb, meanLevel(best.hz - 700, best.hz - 200) - tailLevel)
+    }
+
+    /// For sample rates above 48 kHz, finds where the spectrum falls well below
+    /// the floor of the 44.1 kHz audio band and stays there for 2 kHz: the
+    /// stop band of a resampler that produced the file from a lower-rate source.
+    /// Returns Nyquist when the content is genuinely wideband.
+    static func sourceBandLimitHz(
+        spectrumDb: [Float],
+        frequencyResolution: Double,
+        nyquistHz: Double
+    ) -> Double {
+        guard nyquistHz > 24_100 else { return nyquistHz }
+        let count = spectrumDb.count
+        let lowIndex = Int(1_000 / frequencyResolution)
+        let audioBandTop = min(count, Int(22_050 / frequencyResolution))
+        guard audioBandTop - lowIndex > 20 else { return nyquistHz }
+        let audioBandFloor = percentileDb(Array(spectrumDb[lowIndex..<audioBandTop]), fraction: 0.02)
+        let stopBandLevel = audioBandFloor - 6
+        let span = max(1, Int(2_000 / frequencyResolution))
+        let searchStart = Int(21_000 / frequencyResolution)
+        let searchEnd = min(count - span, Int(min(nyquistHz - 2_000, 26_000) / frequencyResolution))
+        guard searchEnd > searchStart else { return nyquistHz }
+        for index in searchStart..<searchEnd {
+            let windowMax = spectrumDb[index..<(index + span)].max() ?? stopBandLevel
+            if windowMax < stopBandLevel {
+                return Double(index) * frequencyResolution - 300
+            }
+        }
+        return nyquistHz
+    }
+
+    /// Lossless-container decision from bandwidth evidence alone.
+    static func assessLosslessBandwidth(_ evidence: LosslessBandwidthEvidence) -> LosslessBandwidthAssessment {
+        if evidence.reachesBandLimit {
+            return .authentic
+        }
+        // Checked before the authentic test: passing a transcode as authentic is the worst error.
+        if evidence.hasAbruptCodecShelf {
+            return .transcoded
+        }
+        guard evidence.headroomDb >= minimumFloorHeadroomDb else {
+            return .undecidable(reason: "Inconclusive — too little content above the noise floor")
+        }
+        if evidence.edgeHz >= authenticBandEdgeHz, evidence.edgeIsBroadband {
+            return .authentic
+        }
+        if evidence.edgeHz < transcodeBandEdgeHz,
+           let drop = evidence.shelfDropDb, drop >= transcodeShelfDropDb {
+            return .transcoded
+        }
+        if evidence.edgeHz >= transcodeBandEdgeHz {
+            return .undecidable(reason: "Inconclusive — bandwidth near lossy-encoder limits")
+        }
+        return .undecidable(reason: "Inconclusive — natural roll-off, no codec shelf")
+    }
+
+    private static func percentileDb(_ values: [Float], fraction: Double) -> Float {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        let index = Int((max(0, min(1, fraction)) * Double(sorted.count - 1)).rounded())
+        return sorted[index]
+    }
+
     // MARK: - Sub-Band Analysis
 
     private struct SubBandResult {
@@ -2180,6 +2432,40 @@ nonisolated struct CutoffEvidence: Equatable {
     let spreadHz: Double
     let meanDeviationHz: Double
     let agreement: Double
+}
+
+nonisolated struct LosslessBandwidthEvidence: Equatable, Sendable {
+    let analysisLimitHz: Double
+    let floorDb: Double
+    let edgeHz: Double
+    /// Median level 1000–300 Hz below the edge minus 200–1000 Hz above it;
+    /// nil when the edge is within 400 Hz of the analysed band limit.
+    let shelfDropDb: Double?
+    let headroomDb: Double
+    let edgeIsBroadband: Bool
+    /// True when the level near the band limit is within 10 dB of the 1–16 kHz body.
+    let reachesBandLimit: Bool
+    let abruptShelfHz: Double
+    let abruptShelfDropDb: Double
+    let abruptShelfContrastDb: Double
+
+    var hasAbruptCodecShelf: Bool {
+        abruptShelfHz > 0
+            && abruptShelfHz < NativeTrueBitrateAnalyzer.abruptShelfSearchCeilingHz
+            && abruptShelfDropDb >= NativeTrueBitrateAnalyzer.abruptShelfDropDb
+            && abruptShelfContrastDb >= NativeTrueBitrateAnalyzer.abruptShelfDropDb
+    }
+
+    /// Best estimate of the codec low-pass for a transcode verdict.
+    var codecCutoffHz: Double {
+        hasAbruptCodecShelf ? abruptShelfHz : edgeHz
+    }
+}
+
+nonisolated enum LosslessBandwidthAssessment: Equatable, Sendable {
+    case authentic
+    case transcoded
+    case undecidable(reason: String)
 }
 
 nonisolated struct TemporalCutoffEvidence: Equatable, Sendable {
@@ -2405,6 +2691,9 @@ nonisolated struct BitrateEstimate {
     let isLosslessContainer: Bool
     let cutoffEvidence: CutoffEvidence
     let temporalCutoffEvidence: TemporalCutoffEvidence
+    /// Present for lossless containers; when set it decides the container verdict.
+    var losslessEvidence: LosslessBandwidthEvidence? = nil
+    var losslessAssessment: LosslessBandwidthAssessment? = nil
 
     private var roundedCutoffKHz: Int {
         Int(cutoffHz / 1_000.0)
@@ -2427,7 +2716,8 @@ nonisolated struct BitrateEstimate {
         if inferredBitrate == "unknown" {
             adjusted = min(adjusted, 0.55)
         }
-        if inferredBitrate == "lossless" && cutoffRatio < 0.95 {
+        let bandwidthRatio = losslessEvidence.map { $0.edgeHz / max(1, $0.analysisLimitHz) } ?? cutoffRatio
+        if inferredBitrate == "lossless" && bandwidthRatio < 0.95 {
             adjusted = min(adjusted, 0.70)
         }
         // Fake lossless: cap at 85% — we are confident about the upconversion but
@@ -2480,6 +2770,16 @@ nonisolated struct BitrateEstimate {
         if !isLosslessContainer {
             let estimatedSource = confidence >= 0.30 && inferredBitrate != "unknown" ? inferredBitrate : nil
             return .lossyAsExpected(estimatedSource: estimatedSource)
+        }
+        if let losslessAssessment {
+            switch losslessAssessment {
+            case .authentic:
+                return .likelyAuthentic
+            case .transcoded:
+                return .likelyTranscoded(estimatedSource: inferredBitrate)
+            case .undecidable(let reason):
+                return .inconclusive(reason: reason)
+            }
         }
         if confidence < 0.30 {
             return .inconclusive(reason: nil)

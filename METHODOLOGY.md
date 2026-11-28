@@ -254,22 +254,70 @@ airBandFlatness = geometricMean / max(arithmeticMean, 1e-24)   // 0..1
 
 ## Lossless Discrimination
 
-Replaces the previous single `cutoffRatio ≥ 0.92` threshold with a weighted multi-feature score.
+Lossless containers are decided from **bandwidth-edge evidence** on the long-term spectrum rather than from the cutoff-to-Nyquist ratio. The ratio test required energy near Nyquist, which acoustic recordings (solo instruments, voice, speech, orchestral) rarely have, so genuine material was either inconclusive or mistaken for a transcode.
+
+### Physical basis
+
+- A lossy decoder reproduces nothing above its low-pass. Re-quantising that output into a lossless container leaves a featureless floor above the cutoff, reached through an abrupt shelf within a few hundred Hz.
+- A genuine recording keeps programme or analogue noise above the floor until the converter's own anti-alias filter near Nyquist, or it rolls off gradually with no shelf at all.
+- Mainstream lossy encoders at 44.1/48 kHz low-pass at roughly 20–20.5 kHz or lower. Content that continues past 21 kHz is therefore beyond their coded bandwidth.
+
+All thresholds are absolute frequencies, consistent with the bitrate tables.
+
+### Measurements (`NativeTrueBitrateAnalyzer.losslessBandwidthEvidence`)
+
+The averaged power spectrum in dB is smoothed with a ~110 Hz moving average. Within the analysed band `[1 kHz, L]`:
 
 ```
-losslessScore =
-    0.25 × normalized(cutoffRatio, 0.90, 1.00)
-  + 0.20 × (1 − shelfSharpness)
-  + 0.20 × normalized(highBandEnergyRatio, 0.001, 0.02)
-  + 0.15 × normalized(airBandFlatness, 0.01, 0.50)
-  + 0.10 × (1 − cutoffAgreement)
-  + 0.10 × (1 − segmentStability)
-
-if losslessScore > 0.65  →  classify as lossless
-else                     →  classify as upconverted lossy (use Hz-precision bucket mapping)
+floor      = 2nd-percentile level
+edge       = highest frequency with level > floor + 6 dB
+headroom   = max level − floor
+shelfDrop  = median(edge − 1000 … edge − 300 Hz) − median(edge + 200 … edge + 1000 Hz)
+             (undefined when the edge is within 400 Hz of L)
+broadband  = median(edge − 1000 … edge) > floor + 6 dB
+top        = median(L − 1500 … L − 200 Hz)
+reachesL   = median(1 … 16 kHz) − top < 10 dB  and  max(level over 20 Hz … L) − top < 20 dB
 ```
 
-**Why the additional features?** A 320 kbps MP3 has `cutoffRatio ≈ 0.91–0.92`, dangerously close to the old 0.92 threshold. It also has low `highBandEnergyRatio`, high `shelfSharpness`, and high `cutoffAgreement`. Genuine lossless content may occasionally roll off naturally below 0.95 (especially in bass-heavy or recorded-in-poor-room material) but will score high on flatness and low on sharpness. The combined score separates these cases cleanly.
+`reachesL` covers material that holds its level all the way to the band limit and so has no floor to measure against. The peak condition stops bass-heavy material from qualifying: its 1–16 kHz median is itself the noise floor, so a body-only comparison would read a flat floor as flat programme.
+
+**Abrupt shelf** (`abruptShelfEvidence`): for every frequency `f` between 4 kHz and min(L − 1 kHz, 19.5 kHz):
+
+```
+drop(f)    = mean(f − 700 … f − 200 Hz) − mean(f + 200 … f + 700 Hz)
+shelf      = argmax drop(f)
+contrast   = mean(shelf − 700 … shelf − 200 Hz) − P95(level over shelf + 200 … L − 100 Hz)
+```
+
+The contrast term rejects notches and resonances where content resumes above the drop. This test catches decoders that leave a slowly decaying residue above the low-pass instead of a flat floor, which would otherwise push the floor-relative edge upwards. Its 19.5 kHz ceiling keeps it out of the 20–20.5 kHz region, where codec low-passes and steep mastering filters can't be told apart by shape.
+
+### Upsampled sources (`sourceBandLimitHz`)
+
+For sample rates above 48 kHz, `L` defaults to Nyquist. If the spectrum falls more than 6 dB below the 2nd-percentile floor of the 1–22.05 kHz band and stays there for 2 kHz (a resampler stop band) before 26 kHz, `L` becomes that point minus 300 Hz. An upsampled master is then judged on the same evidence as its 44.1/48 kHz source, and a lossy decode that was upsampled still shows its codec shelf.
+
+### Decision (`assessLosslessBandwidth`)
+
+Evaluated in order:
+
+| Condition | Assessment |
+|-----------|------------|
+| `reachesL` | authentic |
+| abrupt shelf: `shelf < 19.5 kHz`, `drop ≥ 25 dB`, `contrast ≥ 25 dB` | transcoded |
+| `headroom < 20 dB` | undecidable: too little content above the floor |
+| `edge ≥ 21 kHz` and `broadband` | authentic |
+| `edge < 20.3 kHz` and `shelfDrop ≥ 10 dB` | transcoded |
+| `edge ≥ 20.3 kHz` | undecidable: bandwidth near lossy-encoder limits |
+| otherwise | undecidable: natural roll-off, no codec shelf |
+
+The shelf-based transcode test runs before the authentic test because passing a transcode as authentic is the costliest error. Material whose content ends between 20.3 and 21 kHz stays inconclusive. Steep mastering filters there are indistinguishable by shape from 20 kHz-class codec low-passes, including HE-AAC's SBR band limit. Bass-heavy or very quiet material with no shelf is inconclusive, not a transcode.
+
+### Source label for transcodes
+
+The bucket tables describe the shelf knee, which the fused cutoff locates. The transcode label uses the fused cutoff when it lies within 1 kHz of the codec cutoff (the abrupt-shelf frequency when that test fired, otherwise the edge). Otherwise it uses the codec cutoff, because fusion has been pulled down by a low-energy method.
+
+### Legacy score
+
+The earlier weighted `losslessScore` (cutoff ratio, shelf sharpness, high-band energy, air-band flatness, agreement, stability) is still computed. It is used only when no bandwidth evidence is attached to an estimate, and for the bitrate label of undecidable files.
 
 ---
 
@@ -376,6 +424,13 @@ if classification == lossless:
       + 0.10 × sampleSupport
 else:
     confidence = clamp(0.65 × evidenceConfidence + 0.35 × classificationScore)
+
+// Lossless containers with bandwidth evidence replace the result:
+authentic:   confidence = 0.60 + 0.25 × normalized(edge − 21 kHz, 0, 800 Hz)
+                               + 0.15 × normalized(headroom, 20, 50 dB)
+transcoded:  confidence = 0.50 + 0.30 × normalized(max(shelfDrop, abruptDrop), 10, 40 dB)
+                               + 0.20 × normalized(20.3 kHz − codecCutoff, 0, 3000 Hz)
+undecidable: confidence = min(confidence, 0.45)
 ```
 
 Lossless confidence uses positive authenticity evidence. Penalising low shelf sharpness, unstable per-window cutoffs, or low high-band suppression would invert their meaning for a genuine full-band lossless signal.
@@ -395,7 +450,7 @@ Lossless confidence uses positive authenticity evidence. Penalising low shelf sh
 | Condition | Cap |
 |-----------|-----|
 | Label = "unknown" | 55% |
-| Label = "lossless" AND `cutoffRatio < 0.95` | 70% |
+| Label = "lossless" AND bandwidth ratio < 0.95 (edge ÷ analysed limit when bandwidth evidence exists, else `cutoffRatio`) | 70% |
 | Fake lossless (lossless container, lossy content) | 85% |
 
 ---
@@ -406,10 +461,10 @@ The estimate is converted into an explicit `AnalysisVerdict` rather than relying
 
 | Verdict | Current trigger |
 |---------|-----------------|
-| `likelyAuthentic` | Lossless profile, inferred lossless, cutoff ratio at least 0.95, and sufficient model confidence |
-| `likelyTranscoded` | Lossless profile with a lossy source-bitrate estimate |
+| `likelyAuthentic` | Lossless profile and bandwidth assessment `authentic` |
+| `likelyTranscoded` | Lossless profile and bandwidth assessment `transcoded`, labelled with the source-bitrate estimate |
 | `lossyAsExpected` | Known lossy profile; the source-bitrate estimate is omitted when model confidence is below 0.30 |
-| `inconclusive` | Raw model confidence below 0.30 or a borderline lossless result |
+| `inconclusive` | Lossless profile with an undecidable bandwidth assessment, carrying its reason |
 | `technicallyDefective` | Reserved for decoded integrity and defect evidence introduced in a later analysis stage |
 
 The enum owns the current user-facing labels, while the underlying class and associated source estimate remain independently testable.
@@ -434,7 +489,9 @@ On the spectrogram, a fake lossless file shows a horizontal "wall" — a sharp, 
 ## Known Limitations
 
 - **HE-AAC / SBR**: Spectral Band Replication synthesises high-frequency energy from low-frequency content. This creates artificial content above the actual coding cutoff, causing the energy ratio method to over-estimate the cutoff. On the controlled corpus every Apple HE-AAC v1 64 kbps file reports a median cutoff near 20.4 kHz and maps to 256 kbps, and every HE-AAC v2 32 kbps file maps to 192 kbps. Future work: cross-correlation of low/high band envelopes to detect SBR symmetry.
-- **Genuine lossless on acoustic material**: Acoustic recordings often carry little energy near Nyquist. On the controlled corpus no genuine lossless training file reached the `likely_authentic` verdict; most were inconclusive and 12.4% were flagged as transcodes. The lossless decision needs evidence other than a near-Nyquist cutoff.
+- **Genuine lossless on acoustic material**: The earlier cutoff-ratio decision confirmed no genuine training file as authentic and flagged 12.4% as transcodes. Bandwidth-edge evidence now confirms 34.9% (45/129) of genuine and upsampled training files and flags 2.3% (3/129). All three flags come from one recording (EBU SQAM 32 and its upsampled copy), which carries a genuine 15.5 kHz shelf that is indistinguishable from a codec low-pass. Most remaining genuine files are inconclusive because their content ends between 20.3 and 21 kHz or rolls off without a shelf.
+- **20–20.5 kHz band limits**: HE-AAC v1 64 kbps, Opus 96 kbps, and some MP3 320 kbps transcodes end at the same 20.2–20.5 kHz as steep genuine mastering filters. Spectral shape alone cannot separate them, so these are left inconclusive rather than flagged: HE-AAC v1 transcode detection fell from 30/43 to 1/43 and Opus 96 kbps from 30/43 to 24/43, while overall recall rose. SBR-specific evidence is the route to recovering them.
+- **Undithered requantisation**: Genuine SQAM files sit on a TPDF-dither floor about 4–5 dB above the undithered requantisation floor of the corpus transcodes. The method deliberately does not use absolute floor level, because a transcoder that dithers would defeat it.
 - **Undecodable streams**: Apple's FLAC decoder cannot read streams with very small fixed block sizes. These files fail analysis with a read error rather than receiving a verdict.
 - **Very short files**: Files under ~8 seconds yield fewer than 6 Welch segments, reducing stability and suppression evidence. Confidence is appropriately reduced via `sampleSupport`.
 - **High-sample-rate files**: Absolute source-bandwidth mapping avoids the previous proportional-scaling error, but encoder behaviour and genuinely ultrasonic content at uncommon sample rates have not yet been empirically validated.
