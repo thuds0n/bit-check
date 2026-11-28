@@ -43,7 +43,8 @@ The work is deliberately staged. Repository accuracy, testability, correctness, 
 - Gradient, cumulative-energy, and noise-floor cutoff estimates fused by median
 - Shelf sharpness, segment stability, high-band energy, spectral flatness, and method-agreement features
 - Provisional codec-specific cutoff-to-bitrate mappings
-- Provisional weighted confidence and lossless discrimination models
+- Provisional weighted confidence model
+- Lossless-container decisions from bandwidth-edge evidence: floor-relative band edge, shelf depth, an abrupt-shelf test robust to decaying decoder residue, and resampler stop-band detection so upsampled masters are judged inside their source band
 - Encoded codec inspection separated from filename container extension
 - Five-region sampling for long tracks and all-channel power-domain analysis
 - Per-method cutoff evidence retained through classification and training export
@@ -66,7 +67,7 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 ### Verification status
 
 - The application builds successfully with the current Xcode toolchain.
-- The focused unit suite executes successfully: 22 tests covering the current foundation contracts, native and externally encoded codec corpora, granular tier mapping, temporal evidence, full-stream technical evidence, bounded concurrency, and cancellation.
+- The focused unit suite executes successfully: 31 tests covering the current foundation contracts, native and externally encoded codec corpora, granular tier mapping, temporal evidence, lossless bandwidth-edge assessment, full-stream technical evidence, bounded concurrency, and cancellation.
 - The unit-test target now contains deterministic coverage for codec routing, absolute bandwidth mapping, independent training labels, distributed window selection, all-channel analysis, cutoff fusion, generated PCM metadata, native AAC/ALAC/FLAC encoding and transcoding, verdicts, confidence caps, stable result identity, and technical-quality measurements. The UI-test target remains template-only.
 - A read-only external corpus currently contributes 137 tracks: 56 filename-labelled bitrate mismatches, 39 composite technical-defect labels, and 42 unlabelled tracks. These are useful silver labels, not independent ground truth; the unlabelled group is excluded from scoring because it may include material added after the reference scan.
 - The original gap-based mapping matched 14 of 56 precise bitrate labels. Reclassifying the retained cutoffs by the nearest granular tier maps 37 of 56 to the same tier, but performance remains highly uneven by label and is not a held-out result.
@@ -76,6 +77,7 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 - Dense modern mixes change the picture. On MUSDB18-HQ, 76.6% (613/800) of disguised transcodes are detected and none pass as authentic. However, 98 of 100 upsampled 96 kHz controls are flagged as transcodes, because a 44.1 kHz source's band edge inside a 48 kHz Nyquist is read as a lossy cutoff. Genuine FLAC/ALAC copies are flagged in 10.0% (20/200) and confirmed authentic in 3.0% (6/200). Many of those genuine files report fused cutoffs of 1.5–9 kHz, although their content above 20.5 kHz is intact; this is a cutoff-detection failure on dense material. Pooled across all training sets, the lossless false-positive rate is 31.0% (135/435), recall is 65.3% (757/1160), and transcode-verdict precision is 84.9%.
 - Source-bitrate estimates fail for HE-AAC (all v1 64 kbps files map to 256 kbps on SQAM) and Opus (96 kbps maps to 192–256 kbps), and Apple AAC 128 kbps mostly maps to 160 kbps.
 - The native 48 kHz set is very small (two training recordings) and orchestral only. No trustworthy openly licensed native 96 kHz full-mix source has been identified yet.
+- Bandwidth-edge lossless discrimination, measured on SQAM only before the modern-mix sets were added (training split, same exclusions; the corpus now also includes HE-AAC variants, 1,278 files). Against the previous detector re-run on the same files: genuine and upsampled files flagged as transcodes fell from 12.4% (16/129) to 2.3% (3/129), all from one recording with a genuine 15.5 kHz shelf. Files confirmed authentic rose from 0% to 34.9% (45/129), led by speech (6/8) and voice (4/6) and including 15/43 upsampled masters. Transcode recall rose from 44.1% (169/383) to 65.0% (249/383) with 98.8% precision, and no transcode passed as authentic. On the original 26 variants recall rose from 40.7% to 61.9% (213/344). Source-bitrate labels for disguised 128 kbps transcodes improved (LAME 79.1% → 93.0% exact, FFmpeg AAC 83.7% → 93.0%). HE-AAC v1 (30/43 → 1/43) and Opus 96 kbps (30/43 → 24/43) transcodes are now inconclusive because their 20.2–20.5 kHz band limit overlaps genuine mastering filters.
 - All 43 training-split direct FFmpeg MP3-to-FLAC files are unreadable by Apple's decoder because of their tiny fixed block size; they now fail analysis cleanly instead of terminating the application.
 - The held-out split has not yet been scored and must stay untouched until tuning against the training split is complete. Runtime-generated fixtures provide regression evidence but are not a calibration set.
 - The current detector is therefore an implemented experimental baseline, not a calibrated final engine.
@@ -92,7 +94,7 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 - Codec routing recognises the encoded stream independently from the container, but still groups codec families broadly and does not expose profiles such as AAC-LC versus HE-AAC.
 - Channel and window disagreement contributes to stability but is not yet preserved as explicit per-channel evidence.
 - A native Apple AAC file encoded at 128 kbps retains an approximately 18.7 kHz cutoff and currently maps to the provisional 192 kbps AAC bucket, demonstrating that cutoff-only bitrate tiers are not encoder-independent.
-- The lossless verdict depends on a cutoff near Nyquist, so genuine acoustic recordings with little high-frequency energy are never confirmed as authentic and some are misreported as transcodes.
+- Lossless material whose content ends between 20.3 and 21 kHz stays inconclusive: steep mastering filters there match the band limit of HE-AAC v1, Opus, and some MP3 320 kbps encodes. Genuine recordings that carry a real sub-20 kHz shelf are still flagged as transcodes.
 - Spectral Band Replication defeats cutoff-based bitrate estimation for HE-AAC; SBR detection is required before HE-AAC source claims are meaningful.
 
 ### Performance and resilience
