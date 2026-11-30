@@ -48,6 +48,8 @@ These ranges are treated as **absolute decoded bandwidths**. They are not scaled
 | 160 kbps | ~18 kHz | 17000–19000 Hz |
 | 192 kbps | ~19.5 kHz | 19000–20500 Hz |
 
+libopus music encodes from 64 kbps upward decode fullband (about 20.04 kHz), so this table is only a fallback. Stereo Opus tiers come from the CELT intensity-stereo layout (see *Opus Intensity Stereo*).
+
 ---
 
 ## Signal Processing Pipeline
@@ -415,9 +417,92 @@ Apple's crossover saturates at band 28 for v1 at 56–80 kbps and for v2 at 40�
 
 Labels carry the profile (`64 kbps HE-AAC v1`, `32 kbps HE-AAC v2`, or `64 kbps HE-AAC` when the stream no longer declares it). Tier score is `clamp(exp(−|crossover − centre| / 690 Hz), 0.30, 0.99)` — two QMF bands of spread. The boundaries are specific to Apple's encoder at 44.1 kHz; other encoders choose different crossover tables.
 
-### Opus band folding (investigated, not used)
+---
 
-Opus 96 kbps reports the same ~20 kHz bandwidth as Opus 160 kbps because CELT fills under-allocated high bands by folding lower-band spectral shape. The same fine-structure correlation shows this folding — high correlation at lags that are not QMF multiples above ~12–15 kHz for 48–128 kbps encodes and none at 160 kbps — but the onset is content-dependent and does not rise monotonically with bitrate, so it does not yet support a tier mapping.
+## Opus Intensity Stereo (CELT)
+
+### Why cutoffs fail
+
+Opus music encodes use the CELT layer, which codes 21 bands up to 20 kHz and stays fullband from moderate bitrates upward. Opus 64, 96, 128 and 160 kbps therefore all decode with the same ~20.04 kHz band limit, and a cutoff-based estimate places every one of them in the 192 kbps tier.
+
+### Band layout
+
+CELT splits each 20 ms frame (48 kHz) into bands whose edges are fixed in Hz (RFC 6716, section 4.3, Table 55). The upper edges used here are:
+
+| Band | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 |
+|---|---|---|---|---|---|---|---|---|---|
+| Range (kHz) | 3.2–4.0 | 4.0–4.8 | 4.8–5.6 | 5.6–6.8 | 6.8–8.0 | 8.0–9.6 | 9.6–12.0 | 12.0–15.6 | 15.6–20.0 |
+
+Absolute edges survive resampling, so the same layout is visible after an Opus file is decoded and stored at 44.1 kHz.
+
+### Intensity-stereo signature
+
+Every band at or above an *intensity* band is coded as one normalised shape shared by both channels, and each channel is rendered as that shape times its own transmitted band energy (RFC 6716, section 4.3.4.3). Within such a band and frame, the inter-channel level difference is therefore the same for every bin. Genuinely different channels disagree bin by bin, by about 4–7 dB standard deviation on the training material. The reference encoder lowers the intensity band as a frame's bitrate falls, using fixed thresholds of … 44, 50, 56, 62, 67, 72, 79, 88, 106 and 134 kbps for bands 11–20. A frame whose intensity region starts at band *b* therefore ran between thresholds *b−1* and *b*. Above 134 kbps no band is intensity-coded.
+
+```
+fftLength   = largest power of two ≤ fs/80          // 512 at 44.1/48 kHz (~11 ms)
+frames      = up to 6,000 Hann windows, hop fftLength/2, from the sampled regions
+L_c(f, k)   = 10·log10(|FFT(hann · x_c)|² + 1e-20) − 20·log10(Σ hann)   // c = left, right
+d(f, k)     = L_left(f, k) − L_right(f, k)
+
+floor       = max(P5 over all L, P90(frame peaks) − 100 dB, −174 dBFS)
+interior(a, b) = bins ceil(a/Δf)+1 … floor(b/Δf)−1        // drops one bin at each edge
+active(f, band) = min over channels of mean L over interior(band) > floor + 20 dB
+σ(f, band)   = standard deviation of d(f, k) over interior(band)
+
+For each frame f with band 20 active:
+    if σ(f, 20) ≥ 1.0 dB:                          stereo frame without intensity → class 21
+    else walk down: b = lowest band such that bands b … 20 are active and σ < 1.0 dB
+         accept b only if band b−1 is active,
+                       σ over the upper half of band b−1 ≥ 2.5 dB     // stereo up to the edge
+                       σ over the first max(600 Hz, ¼ band) of b < 1.0 dB  // flat from the edge
+         → class b; depth(f) = mean σ over bands b … 20
+    frames that are flat everywhere (mono material) or fail a check are not counted
+```
+
+The edge checks matter because other codecs create similar shared regions on their own band grids. For example, MP3 joint stereo with a zeroed side channel makes L = R above a scale-factor band at about 16 kHz (long blocks) or 15.6 kHz (short blocks).
+
+### Decision
+
+```
+evaluated          = frames in classes 12 … 21           (≥ 200 to be measurable)
+intensityFraction  = frames in classes 12 … 20 / evaluated
+lowFraction        = frames in classes 12 … 16 / evaluated     // starts ≤ 6.8 kHz
+flatDepth          = median depth over intensity frames
+
+detected = measurable and (intensityFraction ≥ 0.50 or lowFraction ≥ 0.20)
+           and flatDepth ≤ 0.60 dB
+confidence = 0.60 + 0.35 × (0.5·clamp(max((intensityFraction − 0.50)/0.35, (lowFraction − 0.20)/0.30))
+                            + 0.5·(1 − flatDepth/0.60))
+```
+
+`lowFraction` exists because low-rate encodes leave many frames without a usable shared top band. An intensity region starting at or below 6.8 kHz is reached only below ~72 kbps, so even a minority of such frames is direct evidence. The detector runs for lossless containers and declared Opus streams, and not when SBR has been detected. In a lossless container a detection makes the file `likely_transcoded`, overriding the bandwidth-edge assessment, and the label names the codec (`96 kbps Opus`).
+
+### Layout → bitrate tiers (libopus VBR)
+
+Variable-bitrate encodes spend fewer bits on easy frames, so the intensity band moves around the target. The tier comes from the median start band over intensity frames:
+
+| Median intensity band | 12 | 13 | 14–16 | 17 | 18–19 | 20 | mostly none (not detected) |
+|---|---|---|---|---|---|---|---|
+| Tier | 48 | 56 | 64 | 80 | 96 | 128 | 160 kbps |
+
+The last column applies to declared Opus streams only: measurable stereo frames that mostly lack an intensity region ran above 134 kbps, so 160 kbps is the lowest common tier consistent with them. For lossless containers, an undetected layout leaves the cutoff path unchanged. The 48, 56 and 80 kbps rows follow from the encoder thresholds and have not been measured on the corpus. Tier score is `0.45 + 0.50 × (share of intensity frames within one band of the median)`, or `0.45 + 0.50 × (1 − intensityFraction)` for the no-intensity tier. Streams with too few stereo frames (mono or near-mono material) keep the cutoff estimate.
+
+Measured on the training split:
+
+| Variant | Intensity detected | Modal median start | Exact tier | Within ±25% | Other estimates |
+|---|---|---|---|---|---|
+| Opus 64 kbps | 84.8% (123/145) | 5.6 kHz (band 15) | 80.7% (117/145) | 82.8% | 192 kbps 16 (unmeasurable), 160 kbps 6 |
+| Opus 96 kbps | 91.0% (132/145) | 12.0 kHz (band 19) | 84.8% (123/145) | 87.6% | 192 kbps 13 (unmeasurable), 64 kbps 5 |
+| Opus 128 kbps | 91.7% (133/145) | 15.6 kHz (band 20) | 78.6% (114/145) | 90.3% | 96 kbps 17, 192 kbps 12 (unmeasurable) |
+| Opus 160 kbps | 13.1% (19/145) | — (mostly none) | 78.6% (114/145) | 93.8% | 192 kbps 12 (unmeasurable), 128 kbps 10 |
+| Opus 96 kbps → FLAC | 78.6% (114/145) | 12.0 kHz (band 19) | 73.1% (106/145) | 74.5% | 256 kbps 23 (cutoff path), 64 kbps Opus 6 |
+
+Unmeasurable files (about 9% per variant) are mono or near-mono recordings with too few stereo frames, and they keep the cutoff estimate. Requantisation to 16 bits and resampling to 44.1 kHz raise the flat-band deviation (median 0.17 dB against 0.10 dB for the native stream), which accounts for most of the lower detection after FLAC transcoding. Across lossless-container controls the largest intensity fraction is 0.19 and the largest low-band fraction is 0.06 (genuine FLAC/ALAC and upsampled masters), and no training-split genuine, upsampled, or non-Opus transcode file is detected.
+
+### Band folding (investigated, not used)
+
+CELT also fills under-allocated bands by folding lower-band spectral shape, which appears as fine-structure correlation at lags that are not QMF multiples above ~12–15 kHz for 48–128 kbps encodes. The onset is content-dependent and does not rise monotonically with bitrate, so the intensity layout, which follows explicit encoder thresholds, is used instead.
 
 ---
 
@@ -568,13 +653,13 @@ On the spectrogram, a fake lossless file shows a horizontal "wall" — a sharp, 
 ## Known Limitations
 
 - **HE-AAC / SBR**: Spectral Band Replication synthesises the high band from the low band, so the decoded cutoff reflects the SBR stop frequency rather than the bitrate. SBR detection (see *Spectral Band Replication*) now locates the crossover and classifies that instead. Crossover tiers are calibrated on Apple's encoder at 44.1 kHz only; Parametric Stereo is not detected from the signal, so transcodes cannot be attributed to v1 or v2; and quiet material re-quantised to 16 bits can bury the replicated detail.
-- **Opus fullband encodes**: Opus remains fullband (about 20 kHz) from moderate bitrates upward, so 96 kbps maps to the 192 kbps tier. Band folding is measurable but not yet mapped (see *Opus band folding*).
+- **Opus fullband encodes**: Opus remains fullband (about 20 kHz) from moderate bitrates upward, so its cutoff carries no tier. Stereo tiers now come from the CELT intensity-stereo layout (see *Opus Intensity Stereo*). Mono and near-mono material has no measurable layout and still maps to the 192 kbps cutoff tier. Above 134 kbps the layout only bounds the bitrate from below, so 160, 192 and 256 kbps Opus all read as 160 kbps, and 160 kbps-to-lossless transcodes are rarely detected. The tier table is calibrated on libopus VBR at 64–160 kbps; CBR, other encoders, and the 48, 56 and 80 kbps rows are unvalidated. Joint-stereo regions of other codecs that happen to start within a few hundred hertz of a CELT edge can be mistaken for intensity stereo; those files are transcodes in any case, but receive an Opus label.
 - **Genuine lossless on acoustic material**: The earlier cutoff-ratio decision confirmed no genuine training file as authentic and flagged 12.4% as transcodes. Bandwidth-edge evidence now confirms 34.9% (45/129) of genuine and upsampled training files and flags 2.3% (3/129). All three flags come from one recording (EBU SQAM 32 and its upsampled copy), which carries a genuine 15.5 kHz shelf that is indistinguishable from a codec low-pass. Most remaining genuine files are inconclusive because their content ends between 20.3 and 21 kHz or rolls off without a shelf.
-- **20–20.5 kHz band limits**: HE-AAC v1 64 kbps, Opus 96 kbps, and some MP3 320 kbps transcodes end at the same 20.2–20.5 kHz as steep genuine mastering filters. Spectral shape alone cannot separate them, so these are left inconclusive rather than flagged: HE-AAC v1 transcode detection fell from 30/43 to 1/43 and Opus 96 kbps from 30/43 to 24/43, while overall recall rose. SBR detection now recovers the HE-AAC cases (see *Spectral Band Replication*); Opus and MP3 320 kbps remain inconclusive.
+- **20–20.5 kHz band limits**: HE-AAC v1 64 kbps, Opus 96 kbps, and some MP3 320 kbps transcodes end at the same 20.2–20.5 kHz as steep genuine mastering filters. Spectral shape alone cannot separate them, so these are left inconclusive rather than flagged: HE-AAC v1 transcode detection fell from 30/43 to 1/43 and Opus 96 kbps from 30/43 to 24/43, while overall recall rose. SBR detection now recovers the HE-AAC cases (see *Spectral Band Replication*), and intensity-stereo detection recovers most Opus cases (see *Opus Intensity Stereo*); MP3 320 kbps remains partly inconclusive.
 - **Undithered requantisation**: Genuine SQAM files sit on a TPDF-dither floor about 4–5 dB above the undithered requantisation floor of the corpus transcodes. The method deliberately does not use absolute floor level, because a transcoder that dithers would defeat it.
 - **Undecodable streams**: Apple's FLAC decoder cannot read streams with very small fixed block sizes. These files fail analysis with a read error rather than receiving a verdict.
 - **Very short files**: Files under ~8 seconds yield fewer than 6 Welch segments, reducing stability and suppression evidence. Confidence is appropriately reduced via `sampleSupport`.
 - **High-sample-rate files**: Absolute source-bandwidth mapping avoids the previous proportional-scaling error, but encoder behaviour and genuinely ultrasonic content at uncommon sample rates have not yet been empirically validated.
 - **VBR MP3**: Variable bitrate files show per-segment cutoff variation. Stability, percentile spread, and shelf persistence now preserve that behaviour, but the inferred tier still comes from the globally fused cutoff.
 - **Encoder-dependent bitrate tiers**: A runtime-generated Apple AAC encode labelled 128 kbps retained a cutoff around 18.7 kHz and currently maps to the provisional 192 kbps AAC bucket. Cutoff frequency alone is therefore insufficient for reliable source-bitrate claims across encoders.
-- **Corpus coverage**: The deterministic native runtime corpus covers AAC, ALAC, FLAC, and AAC-to-ALAC transcoding. Test-only external encoders add LAME MP3 and Opus CBR/VBR coverage when available; these tools are not linked, bundled, or required by the application. The controlled ground-truth corpus (`Tools/Corpus/`) adds LAME CBR/VBR, FFmpeg and Apple AAC-LC, Apple HE-AAC v1 (32/48/64 kbps) and v2 (24/32 kbps), Opus, upsampled controls, and disguised transcodes generated from the EBU SQAM recordings. Those sources are 44.1 kHz/16-bit and dominated by solo acoustic material, so dense modern masters and native high-sample-rate sources remain under-represented.
+- **Corpus coverage**: The deterministic native runtime corpus covers AAC, ALAC, FLAC, and AAC-to-ALAC transcoding. Test-only external encoders add LAME MP3 and Opus CBR/VBR coverage when available; these tools are not linked, bundled, or required by the application. The controlled ground-truth corpus (`Tools/Corpus/`) adds LAME CBR/VBR, FFmpeg and Apple AAC-LC, Apple HE-AAC v1 (32/48/64 kbps) and v2 (24/32 kbps), libopus VBR (64/96/128/160 kbps), upsampled controls, and disguised transcodes generated from the EBU SQAM recordings. Those sources are 44.1 kHz/16-bit and dominated by solo acoustic material, so dense modern masters and native high-sample-rate sources remain under-represented.

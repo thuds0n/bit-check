@@ -155,6 +155,69 @@ struct BitCheckTests {
         }
     }
 
+    @Test func opusIntensityStereoIsDetectedOnTheCELTBandGrid() {
+        func evidence(sampleRate: Int, sharedFromHz: Double?, identical: Bool = false) -> OpusIntensityStereoEvidence {
+            let channels = Self.syntheticIntensityStereoSignal(
+                sampleRate: sampleRate, seconds: 8, sharedFromHz: sharedFromHz, identicalChannels: identical
+            )
+            return NativeTrueBitrateAnalyzer.opusIntensityStereoEvidence(
+                channels: channels, regionRanges: [0..<channels[0].count], sampleRate: sampleRate
+            )
+        }
+
+        // A shared shape from a CELT band edge (12 kHz, band 19) up, at the
+        // native Opus rate and after resampling to 44.1 kHz.
+        for sampleRate in [48_000, 44_100] {
+            let intensity = evidence(sampleRate: sampleRate, sharedFromHz: 12_000)
+            #expect(intensity.isDetected, "Intensity stereo not detected at \(sampleRate) Hz: \(intensity)")
+            #expect(intensity.medianIntensityStartHz == 12_000, "Start \(String(describing: intensity.medianIntensityStartHz))")
+            #expect((intensity.medianFlatDeviationDb ?? 99) < 0.5)
+        }
+
+        // A shared region that starts off the CELT grid (another codec's
+        // joint-stereo band), independent channels and identical channels
+        // carry no Opus signature.
+        let offGrid = evidence(sampleRate: 44_100, sharedFromHz: 13_000)
+        #expect(!offGrid.isDetected, "Off-grid shared region detected as Opus: \(offGrid)")
+        let independent = evidence(sampleRate: 44_100, sharedFromHz: nil)
+        #expect(independent.isMeasurable && !independent.isDetected, "Independent channels: \(independent)")
+        let mono = evidence(sampleRate: 44_100, sharedFromHz: nil, identical: true)
+        #expect(!mono.isMeasurable, "Identical channels should not be measurable: \(mono)")
+    }
+
+    @Test func opusIntensityLayoutMapsToBitrateTiers() {
+        func evidence(_ counts: [Int: Int]) -> OpusIntensityStereoEvidence {
+            var slots = [Int](repeating: 0, count: 22)
+            for (band, count) in counts { slots[band] = count }
+            return OpusIntensityStereoEvidence(startBandCounts: slots, firstBand: 12)
+        }
+        let ninetySix = evidence([19: 600, 18: 200, 21: 200])
+        #expect(ninetySix.isDetected)
+        #expect(ninetySix.medianIntensityStartHz == 12_000)
+        #expect(CodecProfile.opus.classifyContinuous(cutoffHz: 20_000, sampleRate: 48_000, opusIntensityStereo: ninetySix).label == "96 kbps")
+        // Inside a lossless container the label names the codec ancestry.
+        #expect(CodecProfile.lossless.classifyContinuous(cutoffHz: 20_000, sampleRate: 44_100, opusIntensityStereo: ninetySix).label == "96 kbps Opus")
+        #expect(CodecProfile.opus.classifyContinuous(cutoffHz: 20_000, sampleRate: 48_000, opusIntensityStereo: evidence([15: 700, 16: 300])).label == "64 kbps")
+        #expect(CodecProfile.opus.classifyContinuous(cutoffHz: 20_000, sampleRate: 48_000, opusIntensityStereo: evidence([20: 800, 21: 200])).label == "128 kbps")
+        // Low-rate encodes leave many frames without a shared top band, but
+        // an intensity region starting at or below 6.8 kHz is itself proof.
+        let lowRate = evidence([15: 250, 21: 750])
+        #expect(lowRate.isDetected, "Low-rate layout not detected: \(lowRate)")
+        #expect(CodecProfile.lossless.classifyContinuous(cutoffHz: 20_000, sampleRate: 44_100, opusIntensityStereo: lowRate).label == "64 kbps Opus")
+        // Shared bands that are only roughly flat are not intensity stereo.
+        var rough = evidence([19: 800, 21: 200])
+        rough.medianFlatDeviationDb = 0.8
+        #expect(!rough.isDetected)
+
+        // A declared Opus stream with stereo frames and no intensity region
+        // runs above the top intensity threshold.
+        let noIntensity = evidence([21: 1_000])
+        #expect(!noIntensity.isDetected && noIntensity.isMeasurable)
+        #expect(CodecProfile.opus.classifyContinuous(cutoffHz: 20_000, sampleRate: 48_000, opusIntensityStereo: noIntensity).label == "160 kbps")
+        // Elsewhere, absent intensity stereo leaves cutoff classification alone.
+        #expect(CodecProfile.lossless.classifyContinuous(cutoffHz: 16_000, sampleRate: 44_100, opusIntensityStereo: noIntensity).label == "128 kbps")
+    }
+
     @Test func onlyIndependentFilenameLabelsAreTrainable() {
         let explicit = TrainingLabelParser.parse(fileName: "reference [REAL 128]", reportedBitrate: "320 kbps")
         let unlabelled = TrainingLabelParser.parse(fileName: "ordinary track", reportedBitrate: "320 kbps")
@@ -861,6 +924,69 @@ struct BitCheckTests {
         try file.write(from: buffer)
     }
 
+    /// Overlapping 0.25 s segments of dense random tones from 2 kHz to
+    /// 19.9 kHz. Below `sharedFromHz` each tone has independent amplitudes in
+    /// the two channels; at and above it the right channel is the left scaled
+    /// by `sharedGain`, an idealised intensity-stereo region. `nil` keeps the
+    /// channels independent throughout, and a gain of 1 with no edge yields
+    /// identical (mono) channels.
+    static func syntheticIntensityStereoSignal(
+        sampleRate: Int,
+        seconds: Double,
+        sharedFromHz: Double?,
+        sharedGain: Float = 0.5,
+        identicalChannels: Bool = false,
+        seed: UInt64 = 0x0905_CE17
+    ) -> [[Float]] {
+        let count = Int(seconds * Double(sampleRate))
+        let segmentLength = sampleRate / 4
+        let hop = segmentLength / 2
+        var outputs = [[Float]](repeating: [Float](repeating: 0, count: count + segmentLength), count: 2)
+        var envelope = [Float](repeating: 0, count: segmentLength)
+        vDSP_hann_window(&envelope, vDSP_Length(segmentLength), Int32(vDSP_HANN_DENORM))
+        var state = seed
+        func random() -> Double {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Double(state >> 11) / Double(1 << 53)
+        }
+        var phase = [Float](repeating: 0, count: segmentLength)
+        var tone = [Float](repeating: 0, count: segmentLength)
+        var segments = [[Float]](repeating: [Float](repeating: 0, count: segmentLength), count: 2)
+        var length = Int32(segmentLength)
+        for start in stride(from: 0, to: count, by: hop) {
+            for channel in 0..<2 { vDSP.fill(&segments[channel], with: 0) }
+            for _ in 0..<400 {
+                let hz = 2_000 + random() * 17_900
+                let increment = Float(2 * Double.pi * hz / Double(sampleRate))
+                vDSP.formRamp(withInitialValue: Float(random() * 2 * Double.pi), increment: increment, result: &phase)
+                vvsinf(&tone, phase, &length)
+                let leftAmplitude = Float(0.0005 + 0.004 * random())
+                let independentRight = Float(0.0005 + 0.004 * random())
+                let shared = identicalChannels || sharedFromHz.map { hz >= $0 } == true
+                let rightAmplitude = shared ? leftAmplitude * (identicalChannels ? 1 : sharedGain) : independentRight
+                vDSP.add(multiplication: (tone, leftAmplitude), segments[0], result: &segments[0])
+                if shared {
+                    vDSP.add(multiplication: (tone, rightAmplitude), segments[1], result: &segments[1])
+                } else {
+                    // An independent phase as well as amplitude.
+                    vDSP.formRamp(withInitialValue: Float(random() * 2 * Double.pi), increment: increment, result: &phase)
+                    vvsinf(&tone, phase, &length)
+                    vDSP.add(multiplication: (tone, rightAmplitude), segments[1], result: &segments[1])
+                }
+            }
+            for channel in 0..<2 {
+                vDSP.multiply(segments[channel], envelope, result: &segments[channel])
+                outputs[channel].withUnsafeMutableBufferPointer { destination in
+                    segments[channel].withUnsafeBufferPointer { source in
+                        vDSP_vadd(destination.baseAddress! + start, 1, source.baseAddress!, 1,
+                                  destination.baseAddress! + start, 1, vDSP_Length(segmentLength))
+                    }
+                }
+            }
+        }
+        return outputs.map { Array($0.prefix(count)) }
+    }
+
     enum SyntheticHighBand {
         case shiftedCopy(hz: Double)
         case independent
@@ -1077,6 +1203,7 @@ nonisolated private enum ControlledCorpusEvaluator {
             "temporal_cutoff_p10_khz", "temporal_cutoff_median_khz", "temporal_cutoff_p90_khz",
             "temporal_shelf_persistence", "evidence_confidence", "classification_confidence",
             "sbr_detected", "sbr_crossover_khz", "sbr_band_fraction", "sbr_correlation_margin",
+            "opus_intensity_detected", "opus_intensity_fraction", "opus_intensity_start_khz", "opus_estimated_kbps",
         ]
 
         let lock = NSLock()
@@ -1108,6 +1235,9 @@ nonisolated private enum ControlledCorpusEvaluator {
                 features.map { $0.sbrDetected ? "true" : "false" } ?? "",
                 features?.sbrCrossoverKHzText ?? "", features?.sbrReplicatedBandFractionText ?? "",
                 features?.sbrCorrelationMarginText ?? "",
+                features.map { $0.opusIntensityDetected ? "true" : "false" } ?? "",
+                features?.opusIntensityFractionText ?? "", features?.opusIntensityStartKHzText ?? "",
+                features?.opusEstimatedKbpsText ?? "",
             ]
             lock.lock()
             rows[index] = row

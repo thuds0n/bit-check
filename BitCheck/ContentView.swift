@@ -1836,6 +1836,22 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             losslessAssessment = .transcoded
         }
 
+        // --- Opus (CELT) intensity stereo ---
+        // Opus keeps a ~20 kHz bandwidth from moderate bitrates upward, so
+        // its tier and its presence inside a lossless container both come
+        // from the CELT stereo layout rather than the cutoff.
+        var opusIntensityStereo = OpusIntensityStereoEvidence.none
+        if !usesSpectralBandReplication, profile == .opus || profile == .lossless {
+            opusIntensityStereo = opusIntensityStereoEvidence(
+                channels: audio.channels,
+                regionRanges: audio.regionRanges,
+                sampleRate: sampleRate
+            )
+        }
+        if profile == .lossless, opusIntensityStereo.isDetected {
+            losslessAssessment = .transcoded
+        }
+
         // --- Classification ---
         let classification: (label: String, score: Double)
         if usesSpectralBandReplication {
@@ -1844,6 +1860,12 @@ nonisolated enum NativeTrueBitrateAnalyzer {
                 sampleRate: sampleRate,
                 spectralBandReplication: spectralBandReplication,
                 aacProfile: audio.aacProfile
+            )
+        } else if opusIntensityStereo.isDetected || (profile == .opus && opusIntensityStereo.isMeasurable) {
+            classification = profile.classifyContinuous(
+                cutoffHz: fusedCutoffHz,
+                sampleRate: sampleRate,
+                opusIntensityStereo: opusIntensityStereo
             )
         } else if profile == .lossless {
             switch losslessAssessment {
@@ -1937,6 +1959,14 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             // lowpass that SBR streams do not have; the replication evidence
             // itself carries the confidence.
             confidence = spectralBandReplication.confidence
+        } else if opusIntensityStereo.isDetected {
+            // A shared cross-channel shape on the CELT band grid is direct
+            // evidence of an Opus encode; the lowpass terms do not apply.
+            confidence = 0.6 * opusIntensityStereo.confidence + 0.4 * classification.score
+        } else if profile == .opus, opusIntensityStereo.isMeasurable {
+            // Stereo frames without intensity regions bound the bitrate from
+            // below only, so the layout's own consistency is the confidence.
+            confidence = min(0.75, classification.score)
         }
         confidence = max(0, min(1, confidence))
 
@@ -1956,7 +1986,8 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             temporalCutoffEvidence: temporalCutoffEvidence,
             losslessEvidence: losslessEvidence,
             losslessAssessment: losslessAssessment,
-            spectralBandReplication: spectralBandReplication
+            spectralBandReplication: spectralBandReplication,
+            opusIntensityStereo: opusIntensityStereo
         )
     }
 
@@ -2647,6 +2678,206 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         )
     }
 
+    // MARK: - Opus (CELT) Intensity Stereo Detection
+
+    /// CELT band edges (Hz) for 20 ms frames at 48 kHz: the 21 coded bands of
+    /// the Opus reference layout (RFC 6716, section 4.3, Table 55). Edges
+    /// are absolute frequencies, so they survive resampling to 44.1 kHz.
+    static let celtBandEdgesHz: [Double] = [
+        0, 200, 400, 600, 800, 1_000, 1_200, 1_400, 1_600, 2_000, 2_400, 2_800,
+        3_200, 4_000, 4_800, 5_600, 6_800, 8_000, 9_600, 12_000, 15_600, 20_000,
+    ]
+    /// Lowest CELT band examined: below 3.2 kHz bands are too narrow for a
+    /// per-frame flatness test at ~11 ms resolution, and the reference
+    /// encoder only starts intensity stereo there below ~44 kbps.
+    static let celtFirstIntensityBand = 12
+
+    /// CELT codes every band at and above an "intensity" band with one
+    /// normalised shape shared by both channels, scaled by each channel's own
+    /// band energy (RFC 6716, section 4.3.4.3). Inside such a band the
+    /// inter-channel level difference is therefore the same for every bin of
+    /// a frame, whereas genuinely different channels disagree bin by bin.
+    /// The reference encoder lowers the intensity band as the bitrate falls,
+    /// so the band at which the per-frame difference becomes flat both
+    /// identifies Opus ancestry in any container and bounds the bitrate.
+    static func opusIntensityStereoEvidence(
+        channels: [[Float]],
+        regionRanges: [Range<Int>],
+        sampleRate: Int,
+        maxFrames: Int = 6_000
+    ) -> OpusIntensityStereoEvidence {
+        let edges = celtBandEdgesHz
+        let topBand = edges.count - 2
+        guard channels.count >= 2, sampleRate > 0, edges[topBand + 1] < Double(sampleRate) / 2 else { return .none }
+
+        // ~11 ms frames: short enough that most transforms see one or two
+        // 20 ms CELT frames, long enough for a few bins per narrow band.
+        let fftLength = largestPowerOfTwo(atMost: max(256, sampleRate / 80))
+        let bins = fftLength / 2
+        let binHz = Double(sampleRate) / Double(fftLength)
+        let starts = analysisWindowStarts(
+            regionRanges: regionRanges,
+            fftLength: fftLength,
+            hopLength: fftLength / 2,
+            maxWindows: maxFrames
+        )
+        let frameCount = starts.count
+        guard frameCount >= opusMinimumEvaluatedFrames,
+              let fft = vDSP.FFT(log2n: vDSP_Length(log2(Double(fftLength))), radix: .radix2, ofType: DSPSplitComplex.self)
+        else { return .none }
+
+        var window = [Float](repeating: 0, count: fftLength)
+        vDSP_hann_window(&window, vDSP_Length(fftLength), Int32(vDSP_HANN_NORM))
+        let referenceDb = 20 * log10f(vDSP.sum(window))
+
+        let left = channels[0]
+        let right = channels[1]
+        var levels = [[Float]](repeating: [Float](repeating: 0, count: frameCount * bins), count: 2)
+        var framePeakDb = [Float](repeating: -400, count: frameCount)
+        var windowed = [Float](repeating: 0, count: fftLength)
+        var real = [Float](repeating: 0, count: bins)
+        var imag = [Float](repeating: 0, count: bins)
+        var power = [Float](repeating: 0, count: bins)
+        var levelDb = [Float](repeating: 0, count: bins)
+        var binCount = Int32(bins)
+
+        for (frame, start) in starts.enumerated() {
+            for (index, channel) in [left, right].enumerated() {
+                guard start + fftLength <= channel.count else { continue }
+                channel.withUnsafeBufferPointer { source in
+                    vDSP_vmul(source.baseAddress! + start, 1, window, 1, &windowed, 1, vDSP_Length(fftLength))
+                }
+                real.withUnsafeMutableBufferPointer { rp in
+                    imag.withUnsafeMutableBufferPointer { ip in
+                        var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
+                        windowed.withUnsafeBufferPointer { wp in
+                            wp.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: bins) { cp in
+                                vDSP_ctoz(cp, 2, &split, 1, vDSP_Length(bins))
+                            }
+                        }
+                        fft.forward(input: split, output: &split)
+                        vDSP_zvmags(&split, 1, &power, 1, vDSP_Length(bins))
+                    }
+                }
+                vDSP.add(1.0e-20, power, result: &power)
+                vvlog10f(&levelDb, power, &binCount)
+                vDSP.multiply(10, levelDb, result: &levelDb)
+                vDSP.add(-referenceDb, levelDb, result: &levelDb)
+                levels[index].replaceSubrange((frame * bins)..<((frame + 1) * bins), with: levelDb)
+                framePeakDb[frame] = max(framePeakDb[frame], vDSP.maximum(levelDb))
+            }
+        }
+
+        // The same noise-floor rule as the replication detector: requantised
+        // or near-silent regions carry independent noise in each channel.
+        var sortedLevels = levels[0] + levels[1]
+        vDSP.sort(&sortedLevels, sortOrder: .ascending)
+        var sortedPeaks = framePeakDb
+        vDSP.sort(&sortedPeaks, sortOrder: .ascending)
+        let floorDb = max(
+            sortedLevels[Int(Double(sortedLevels.count - 1) * 0.05)],
+            sortedPeaks[Int(Double(sortedPeaks.count - 1) * 0.90)] - 100,
+            -174
+        )
+        let activeLevelDb = floorDb + 20
+
+        let difference = vDSP.subtract(levels[0], levels[1])
+
+        /// Interior bins of [lowHz, highHz): one bin is dropped at each end so
+        /// window leakage across a band edge does not mix adjacent bands.
+        func interiorBins(_ lowHz: Double, _ highHz: Double) -> Range<Int>? {
+            let low = Int((lowHz / binHz).rounded(.up)) + 1
+            let high = min(bins - 1, Int((highHz / binHz).rounded(.down)) - 1)
+            return high - low + 1 >= 2 ? low..<(high + 1) : nil
+        }
+
+        /// Per-frame activity and standard deviation of the level difference.
+        func bandStatistics(_ range: Range<Int>) -> (active: [Bool], deviation: [Float]) {
+            var active = [Bool](repeating: false, count: frameCount)
+            var deviation = [Float](repeating: 0, count: frameCount)
+            let length = vDSP_Length(range.count)
+            levels[0].withUnsafeBufferPointer { leftLevels in
+                levels[1].withUnsafeBufferPointer { rightLevels in
+                    difference.withUnsafeBufferPointer { diff in
+                        for frame in 0..<frameCount {
+                            let base = frame * bins + range.lowerBound
+                            var leftMean: Float = 0
+                            var rightMean: Float = 0
+                            vDSP_meanv(leftLevels.baseAddress! + base, 1, &leftMean, length)
+                            vDSP_meanv(rightLevels.baseAddress! + base, 1, &rightMean, length)
+                            active[frame] = min(leftMean, rightMean) > activeLevelDb
+                            var mean: Float = 0
+                            var meanSquare: Float = 0
+                            vDSP_meanv(diff.baseAddress! + base, 1, &mean, length)
+                            vDSP_measqv(diff.baseAddress! + base, 1, &meanSquare, length)
+                            deviation[frame] = max(0, meanSquare - mean * mean).squareRoot()
+                        }
+                    }
+                }
+            }
+            return (active, deviation)
+        }
+
+        let bands = Array(celtFirstIntensityBand...topBand)
+        var whole: [Int: (active: [Bool], deviation: [Float])] = [:]
+        var upperHalf: [Int: [Float]] = [:]
+        var lowerPart: [Int: [Float]] = [:]
+        for band in bands {
+            let low = edges[band]
+            let high = edges[band + 1]
+            guard let range = interiorBins(low, high),
+                  let upper = interiorBins((low + high) / 2, high),
+                  let lower = interiorBins(low, low + max(600, (high - low) / 4)) else { return .none }
+            whole[band] = bandStatistics(range)
+            upperHalf[band] = bandStatistics(upper).deviation
+            lowerPart[band] = bandStatistics(lower).deviation
+        }
+
+        // Per frame, walk down from the top band while bands stay flat. The
+        // lowest flat band is the intensity band only if the transition sits
+        // on the CELT edge itself: the band below must be stereo right up to
+        // the edge and the band above flat right from it. Other codecs'
+        // joint-stereo regions start on their own band grids (for example an
+        // MP3 scale-factor band at ~16 kHz). Frames that are flat everywhere
+        // (mono material) or silent at the top say nothing.
+        let flatDb = opusFlatDifferenceDb
+        let stereoDb = opusStereoDifferenceDb
+        var counts = [Int](repeating: 0, count: topBand + 2)
+        var depths: [Float] = []
+        for frame in 0..<frameCount {
+            guard let top = whole[topBand], top.active[frame] else { continue }
+            if top.deviation[frame] >= flatDb {
+                counts[topBand + 1] += 1
+                continue
+            }
+            var band = topBand
+            while band - 1 >= bands[0], let below = whole[band - 1],
+                  below.active[frame], below.deviation[frame] < flatDb {
+                band -= 1
+            }
+            guard band - 1 >= bands[0], let below = whole[band - 1], below.active[frame],
+                  let belowUpper = upperHalf[band - 1], belowUpper[frame] >= stereoDb,
+                  let aboveLower = lowerPart[band], aboveLower[frame] < flatDb else { continue }
+            counts[band] += 1
+            let flatBands = band...topBand
+            depths.append(flatBands.reduce(Float(0)) { $0 + (whole[$1]?.deviation[frame] ?? 0) } / Float(flatBands.count))
+        }
+        var medianDepth: Double?
+        if !depths.isEmpty {
+            vDSP.sort(&depths, sortOrder: .ascending)
+            medianDepth = Double(depths[depths.count / 2])
+        }
+        return OpusIntensityStereoEvidence(
+            startBandCounts: counts,
+            firstBand: celtFirstIntensityBand,
+            medianFlatDeviationDb: medianDepth
+        )
+    }
+
+    static let opusMinimumEvaluatedFrames = 200
+    static let opusFlatDifferenceDb: Float = 1.0
+    static let opusStereoDifferenceDb: Float = 2.5
+
     // MARK: - Utility Functions
 
     private static func stabilityScore(_ values: [Double]) -> Double {
@@ -2787,6 +3018,79 @@ nonisolated struct SpectralBandReplicationEvidence: Equatable, Sendable {
         let strength = 0.5 * unit(replicatedBandFraction, 0.60, 0.90)
             + 0.5 * unit(correlationMargin, 0.13, 0.35)
         return 0.55 + 0.40 * strength
+    }
+}
+
+/// Per-frame CELT intensity-stereo layout. `startBandCounts[b]` counts
+/// stereo frames whose intensity region starts at CELT band `b`; the last
+/// slot (band 21) counts stereo frames with no intensity region at all.
+nonisolated struct OpusIntensityStereoEvidence: Equatable, Sendable {
+    let startBandCounts: [Int]
+    let firstBand: Int
+    /// Median, over intensity frames, of the inter-channel level-difference
+    /// deviation inside the flat bands (dB): near zero for a shared shape.
+    var medianFlatDeviationDb: Double? = nil
+
+    static let none = OpusIntensityStereoEvidence(startBandCounts: [], firstBand: 0)
+
+    /// Index of the "no intensity region" slot.
+    var noIntensityBand: Int { max(0, startBandCounts.count - 1) }
+    var evaluatedFrames: Int { startBandCounts.reduce(0, +) }
+    var intensityFrames: Int { evaluatedFrames - (startBandCounts.last ?? 0) }
+    var intensityFraction: Double {
+        evaluatedFrames > 0 ? Double(intensityFrames) / Double(evaluatedFrames) : 0
+    }
+
+    /// Median intensity start band over frames that have one.
+    var medianIntensityBand: Int? {
+        guard intensityFrames > 0 else { return nil }
+        var remaining = (intensityFrames - 1) / 2
+        for band in firstBand..<noIntensityBand {
+            remaining -= startBandCounts[band]
+            if remaining < 0 { return band }
+        }
+        return nil
+    }
+
+    var medianIntensityStartHz: Double? {
+        medianIntensityBand.map { NativeTrueBitrateAnalyzer.celtBandEdgesHz[$0] }
+    }
+
+    /// Enough stereo frames to judge the layout at all.
+    var isMeasurable: Bool { evaluatedFrames >= NativeTrueBitrateAnalyzer.opusMinimumEvaluatedFrames }
+
+    /// Share of stereo frames whose intensity region starts at or below
+    /// 6.8 kHz (CELT band 16), which the reference encoder only does below
+    /// ~72 kbps. Low-rate encodes also leave many frames without a usable
+    /// shared top band, so this share stands in for `intensityFraction`.
+    var lowIntensityFraction: Double {
+        guard evaluatedFrames > 0, firstBand <= Self.lowIntensityTopBand else { return 0 }
+        let low = startBandCounts[firstBand...Self.lowIntensityTopBand].reduce(0, +)
+        return Double(low) / Double(evaluatedFrames)
+    }
+
+    /// Stereo frames share one shape across channels above a CELT band edge,
+    /// in most frames or in a low-rate layout, and the shared bands are flat
+    /// to well below what coincidentally similar channels reach.
+    var isDetected: Bool {
+        isMeasurable
+            && (intensityFraction >= Self.detectionFraction || lowIntensityFraction >= Self.lowIntensityDetectionFraction)
+            && (medianFlatDeviationDb ?? 0) <= Self.maximumFlatDeviationDb
+    }
+
+    static let detectionFraction = 0.50
+    static let lowIntensityTopBand = 16
+    static let lowIntensityDetectionFraction = 0.20
+    static let maximumFlatDeviationDb = 0.60
+
+    var confidence: Double {
+        guard isDetected else { return 0 }
+        let share = max(
+            (intensityFraction - Self.detectionFraction) / 0.35,
+            (lowIntensityFraction - Self.lowIntensityDetectionFraction) / 0.30
+        )
+        let flatness = 1 - (medianFlatDeviationDb ?? 0) / Self.maximumFlatDeviationDb
+        return 0.60 + 0.35 * max(0, min(1, 0.5 * max(0, min(1, share)) + 0.5 * flatness))
     }
 }
 
@@ -2949,12 +3253,22 @@ nonisolated enum CodecProfile: Equatable {
         cutoffHz: Double,
         sampleRate: Int,
         spectralBandReplication: SpectralBandReplicationEvidence? = nil,
-        aacProfile: AACProfile? = nil
+        aacProfile: AACProfile? = nil,
+        opusIntensityStereo: OpusIntensityStereoEvidence? = nil
     ) -> (label: String, score: Double) {
         _ = sampleRate
         if let spectralBandReplication, spectralBandReplication.isDetected,
            let crossoverHz = spectralBandReplication.crossoverHz {
             return Self.classifyHighEfficiencyAAC(crossoverHz: crossoverHz, aacProfile: aacProfile)
+        }
+        // Opus stays fullband from moderate bitrates upward, so its cutoff
+        // carries no tier; the CELT stereo layout does. A declared Opus
+        // stream uses it whenever enough stereo frames were measured; any
+        // other container only once the intensity signature is detected.
+        if let opusIntensityStereo,
+           opusIntensityStereo.isDetected || (self == .opus && opusIntensityStereo.isMeasurable),
+           let tier = Self.classifyOpusIntensityStereo(opusIntensityStereo) {
+            return self == .opus ? tier : ("\(tier.label) Opus", tier.score)
         }
         if aacProfile?.usesSpectralBandReplication == true {
             // Declared HE-AAC without a measurable crossover (for example
@@ -3021,6 +3335,41 @@ nonisolated enum CodecProfile: Equatable {
         let distance = abs(crossoverHz - bucket.center)
         let score = max(0.30, min(0.99, exp(-distance / 690)))
         return ("\(bucket.label) \(profileName)", score)
+    }
+
+    /// Opus tier for the median intensity start band. The reference encoder
+    /// places the intensity band by comparing a frame's bitrate with fixed
+    /// thresholds (… 44, 50, 56, 62, 67, 72, 79, 88, 106, 134 kbps for bands
+    /// 11–20), so band b means the frame ran between thresholds b−1 and b.
+    /// Variable-bitrate encodes spend fewer bits on easy frames, which pulls
+    /// the median one band below the target at 96 kbps; the table is the one
+    /// measured on the training split (see CALCULATIONS.md).
+    static let opusTierKbpsByIntensityBand: [Int: Int] = [
+        12: 48, 13: 56, 14: 64, 15: 64, 16: 64, 17: 80, 18: 96, 19: 96, 20: 128,
+    ]
+    /// Stereo frames mostly without an intensity region ran above 134 kbps.
+    static let opusNoIntensityTierKbps = 160
+
+    static func opusTierKbps(_ evidence: OpusIntensityStereoEvidence) -> Int? {
+        guard evidence.isMeasurable else { return nil }
+        guard evidence.isDetected, let band = evidence.medianIntensityBand else { return opusNoIntensityTierKbps }
+        return opusTierKbpsByIntensityBand[band]
+    }
+
+    private static func classifyOpusIntensityStereo(_ evidence: OpusIntensityStereoEvidence) -> (label: String, score: Double)? {
+        guard let tier = opusTierKbps(evidence) else { return nil }
+        // The share of intensity frames at the median band measures how
+        // consistently the layout points at one tier.
+        let score: Double
+        if evidence.isDetected, let band = evidence.medianIntensityBand, evidence.intensityFrames > 0 {
+            let neighbours = (band - 1...band + 1).reduce(0) { total, item in
+                total + (item >= evidence.firstBand && item < evidence.noIntensityBand ? evidence.startBandCounts[item] : 0)
+            }
+            score = 0.45 + 0.50 * Double(neighbours) / Double(evidence.intensityFrames)
+        } else {
+            score = 0.45 + 0.50 * (1 - evidence.intensityFraction)
+        }
+        return ("\(tier) kbps", max(0.30, min(0.99, score)))
     }
 
     private func distanceScore(_ value: Double, center: Double, spread: Double) -> Double {
@@ -3124,6 +3473,7 @@ nonisolated struct BitrateEstimate {
     var losslessEvidence: LosslessBandwidthEvidence? = nil
     var losslessAssessment: LosslessBandwidthAssessment? = nil
     var spectralBandReplication: SpectralBandReplicationEvidence = .none
+    var opusIntensityStereo: OpusIntensityStereoEvidence = .none
 
     private var roundedCutoffKHz: Int {
         Int(cutoffHz / 1_000.0)
@@ -3188,6 +3538,10 @@ nonisolated struct BitrateEstimate {
             sbrCrossoverKHz: (spectralBandReplication.crossoverHz ?? 0) / 1_000.0,
             sbrReplicatedBandFraction: spectralBandReplication.replicatedBandFraction,
             sbrCorrelationMargin: spectralBandReplication.correlationMargin,
+            opusIntensityDetected: opusIntensityStereo.isDetected,
+            opusIntensityFraction: opusIntensityStereo.intensityFraction,
+            opusIntensityStartKHz: (opusIntensityStereo.medianIntensityStartHz ?? 0) / 1_000.0,
+            opusEstimatedKbps: Double(CodecProfile.opusTierKbps(opusIntensityStereo) ?? 0),
             cutoffRatio: cutoffRatio,
             dropScore: dropScore,
             stability: stability,
@@ -3338,6 +3692,10 @@ nonisolated struct AnalysisFeatures: Sendable {
     let sbrCrossoverKHz: Double
     let sbrReplicatedBandFraction: Double
     let sbrCorrelationMargin: Double
+    let opusIntensityDetected: Bool
+    let opusIntensityFraction: Double
+    let opusIntensityStartKHz: Double
+    let opusEstimatedKbps: Double
     let cutoffRatio: Double
     let dropScore: Double
     let stability: Double
@@ -3363,6 +3721,9 @@ nonisolated struct AnalysisFeatures: Sendable {
     var sbrCrossoverKHzText: String { Self.format(sbrCrossoverKHz) }
     var sbrReplicatedBandFractionText: String { Self.format(sbrReplicatedBandFraction) }
     var sbrCorrelationMarginText: String { Self.format(sbrCorrelationMargin) }
+    var opusIntensityFractionText: String { Self.format(opusIntensityFraction) }
+    var opusIntensityStartKHzText: String { Self.format(opusIntensityStartKHz) }
+    var opusEstimatedKbpsText: String { Self.format(opusEstimatedKbps) }
     var cutoffRatioText: String { Self.format(cutoffRatio) }
     var dropScoreText: String { Self.format(dropScore) }
     var stabilityText: String { Self.format(stability) }
