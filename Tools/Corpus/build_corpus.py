@@ -166,7 +166,9 @@ def lossy_variants() -> list[Variant]:
             args=("-f", "m4af", "-d", "aacp", "-b", str(kbps * 1000)),
             codec="he_aac_v2", container_class="lossy", nominal_kbps=kbps, mode="cbr", encoder="apple-aac",
         ))
-    for kbps in (96, 160):
+    # libopus switches the high CELT bands to intensity stereo below fixed
+    # per-frame bitrates, so 64/128 kbps cover distinct stereo layouts.
+    for kbps in (64, 96, 128, 160):
         variants.append(Variant(
             id=f"opus_vbr{kbps}", extension="opus", tool="ffmpeg",
             args=("-c:a", "libopus", "-b:a", f"{kbps}k", "-vbr", "on"),
