@@ -437,6 +437,9 @@ struct BitCheckTests {
         var authentic = estimate(inferredBitrate: "lossless", cutoffHz: 4_000, confidence: 0.1, isLossless: true)
         authentic.losslessAssessment = .authentic
         #expect(authentic.verdict == .likelyAuthentic)
+        // Bandwidth evidence cannot exclude near-transparent lossy sources,
+        // so the label must not claim more than lossless-or-transparent.
+        #expect(authentic.verdict.label == "Lossless or high-bitrate lossy")
 
         var lossy = estimate(inferredBitrate: "128 kbps", cutoffHz: 16_000, confidence: 0.8, isLossless: false)
         lossy.losslessAssessment = .transcoded

@@ -3821,7 +3821,11 @@ nonisolated enum AnalysisVerdict: Equatable, Sendable {
     var label: String {
         switch self {
         case .likelyAuthentic:
-            return "Likely lossless"
+            // Near-transparent encoders (AAC at 256 kbps, LAME V0) keep content
+            // to about 21.7 kHz at 44.1 kHz, leaving no spectral evidence that
+            // separates their decodes from genuine lossless audio. The label
+            // therefore claims only what the evidence shows.
+            return "Lossless or high-bitrate lossy"
         case .likelyTranscoded(let estimatedSource):
             return "Fake lossless — upconverted from ~\(estimatedSource)"
         case .lossyAsExpected(let estimatedSource):
