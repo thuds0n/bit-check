@@ -66,6 +66,16 @@ def verdict_matrix(rows: list[dict]) -> str:
     return table(["truth \\ predicted", "n"] + present, body)
 
 
+# Lossy sources that keep content to about 21.7 kHz at 44.1 kHz. Their decodes
+# carry no spectral evidence that separates them from genuine lossless audio,
+# which is why the authentic verdict reads "lossless or high-bitrate lossy".
+NEAR_TRANSPARENT_PARENTS = {"aac_apple_cbr256", "aac_ffmpeg_cbr256", "mp3_lame_v0"}
+
+
+def is_near_transparent(row: dict) -> bool:
+    return row["variant"].split("__")[0] in NEAR_TRANSPARENT_PARENTS
+
+
 def lossless_container_metrics(rows: list[dict]) -> str:
     genuine = [row for row in rows if row["truth_class"] in ("genuine_lossless", "upsampled_lossless")]
     transcoded = [row for row in rows if row["truth_class"] == "transcoded_lossless"]
@@ -79,6 +89,10 @@ def lossless_container_metrics(rows: list[dict]) -> str:
         f"- Genuine files confirmed authentic: {pct(authentic, len(genuine))}",
         f"- Transcodes detected (recall): **{pct(detected, len(transcoded))}**",
         f"- Transcodes passed as authentic (missed): {pct(missed, len(transcoded))}",
+        f"  - from near-transparent sources (consistent with the 'lossless or high-bitrate lossy' label): "
+        f"{pct(sum(row['predicted_verdict'] == 'likely_authentic' for row in transcoded if is_near_transparent(row)), sum(is_near_transparent(row) for row in transcoded))}",
+        f"  - from all other sources (errors): **"
+        f"{pct(sum(row['predicted_verdict'] == 'likely_authentic' for row in transcoded if not is_near_transparent(row)), sum(not is_near_transparent(row) for row in transcoded))}**",
         f"- Precision of a 'transcoded' verdict: {pct(detected, flagged)}",
     ]
     return "\n".join(lines)
