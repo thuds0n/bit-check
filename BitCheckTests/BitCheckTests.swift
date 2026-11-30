@@ -292,6 +292,80 @@ struct BitCheckTests {
         #expect(assessment == .transcoded)
     }
 
+    @Test func edgeWallSeparatesCodecLowPassFromProgrammeRollOff() {
+        // A 20.3 kHz codec low-pass onto a flat floor, versus programme that
+        // fades into the same floor at 8 dB/kHz and meets it near 20.7 kHz.
+        let (wall, _) = bandwidthAssessment(sampleRate: 44_100) { $0 <= 20_300 ? -30 : -90 }
+        let (rollOff, _) = bandwidthAssessment(sampleRate: 44_100) { hz in
+            hz <= 14_000 ? -30 : max(-90, -30 - 8 * (hz - 14_000) / 1_000)
+        }
+        #expect(wall.edgeWallDropDb > 40)
+        #expect(rollOff.edgeWallDropDb < NativeTrueBitrateAnalyzer.edgeWallMaximumDropDb)
+    }
+
+    @Test func transientFramesPastTheEdgeShowProgrammeBandwidth() {
+        let sampleRate = 44_100
+        func evidence(transientTopHz: Double?) -> TransientBandwidthEvidence {
+            let signal = Self.syntheticTransientSignal(
+                sampleRate: sampleRate, seconds: 12, steadyTopHz: 19_000, transientTopHz: transientTopHz
+            )
+            return NativeTrueBitrateAnalyzer.transientBandwidthEvidence(
+                channels: [signal, signal],
+                regionRanges: [0..<signal.count],
+                sampleRate: sampleRate,
+                edgeHz: 19_000,
+                limitHz: Double(sampleRate) / 2
+            )
+        }
+
+        // Cymbal-like bursts carry content to 21.8 kHz although the long-term edge is 19 kHz.
+        let programme = evidence(transientTopHz: 21_800)
+        #expect(programme.activeFrameCount >= NativeTrueBitrateAnalyzer.transientMinimumActiveFrames)
+        #expect(programme.exceedingFraction > 0.10)
+        #expect(programme.upperFrameEdgeHz > 21_300)
+        #expect(programme.showsProgrammeBandwidth)
+
+        // A codec low-pass at 20 kHz caps the same bursts: they exceed the
+        // long-term edge but never reach beyond lossy-encoder bandwidth.
+        let ceiling = evidence(transientTopHz: 19_900)
+        #expect(ceiling.upperFrameEdgeHz < NativeTrueBitrateAnalyzer.authenticBandEdgeHz)
+        #expect(!ceiling.showsProgrammeBandwidth)
+
+        let steady = evidence(transientTopHz: nil)
+        #expect(steady.exceedingFraction < 0.01)
+        #expect(!steady.showsProgrammeBandwidth)
+    }
+
+    @Test func transientEvidenceConfirmsOnlyUndecidableEdgesWithoutAWall() {
+        func edge(edgeHz: Double, wallDb: Double, shelfDropDb: Double? = 4) -> LosslessBandwidthEvidence {
+            LosslessBandwidthEvidence(
+                analysisLimitHz: 22_050, floorDb: -90, edgeHz: edgeHz, shelfDropDb: shelfDropDb,
+                headroomDb: 60, edgeIsBroadband: true, reachesBandLimit: false,
+                abruptShelfHz: 9_000, abruptShelfDropDb: 3, abruptShelfContrastDb: 3,
+                edgeWallDropDb: wallDb
+            )
+        }
+        let transients = TransientBandwidthEvidence(activeFrameCount: 500, exceedingFraction: 0.25, upperFrameEdgeHz: 21_600)
+        let capped = TransientBandwidthEvidence(activeFrameCount: 500, exceedingFraction: 0.25, upperFrameEdgeHz: 20_400)
+
+        // Near-limit and natural roll-off edges are confirmed by transients past 21 kHz.
+        let nearLimit = edge(edgeHz: 20_600, wallDb: 5)
+        guard case .undecidable = NativeTrueBitrateAnalyzer.assessLosslessBandwidth(nearLimit) else {
+            Issue.record("Expected the long-term edge alone to be undecidable")
+            return
+        }
+        #expect(NativeTrueBitrateAnalyzer.assessLosslessBandwidth(nearLimit, transient: transients) == .authentic)
+        #expect(NativeTrueBitrateAnalyzer.assessLosslessBandwidth(edge(edgeHz: 18_800, wallDb: 6), transient: transients) == .authentic)
+
+        // A wall at the edge, or transients capped below 21 kHz, leave it undecidable.
+        #expect(NativeTrueBitrateAnalyzer.assessLosslessBandwidth(edge(edgeHz: 20_300, wallDb: 45), transient: transients) != .authentic)
+        #expect(NativeTrueBitrateAnalyzer.assessLosslessBandwidth(nearLimit, transient: capped) != .authentic)
+
+        // A codec shelf is never overridden.
+        let shelf = edge(edgeHz: 16_000, wallDb: 5, shelfDropDb: 40)
+        #expect(NativeTrueBitrateAnalyzer.assessLosslessBandwidth(shelf, transient: transients) == .transcoded)
+    }
+
     @Test func bandwidthAssessmentDecidesTheLosslessContainerVerdict() {
         var undecided = estimate(inferredBitrate: "lossless", cutoffHz: 21_500, confidence: 0.8, isLossless: true)
         undecided.losslessAssessment = .undecidable(reason: "Inconclusive — test")
@@ -869,6 +943,58 @@ struct BitCheckTests {
     /// Overlapping 0.25 s segments of random, non-harmonic tones below
     /// `crossoverHz`. Above it, either a frequency-shifted copy of the low
     /// band (an idealised SBR patch) or a fresh, independent tone set.
+    /// Overlap-added 50 ms segments of random-phase tones: a 2 kHz–`steadyTopHz`
+    /// programme band in every segment, a band from `steadyTopHz` to
+    /// `transientTopHz` in every fifth segment, and a low white floor.
+    static func syntheticTransientSignal(
+        sampleRate: Int,
+        seconds: Double,
+        steadyTopHz: Double,
+        transientTopHz: Double?,
+        seed: UInt64 = 0x7A11_B0A7
+    ) -> [Float] {
+        let count = Int(seconds * Double(sampleRate))
+        let segmentLength = sampleRate / 20
+        let hop = segmentLength / 2
+        var output = [Float](repeating: 0, count: count + segmentLength)
+        var envelope = [Float](repeating: 0, count: segmentLength)
+        vDSP_hann_window(&envelope, vDSP_Length(segmentLength), Int32(vDSP_HANN_DENORM))
+        var state = seed
+        func random() -> Double {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Double(state >> 11) / Double(1 << 53)
+        }
+        var phase = [Float](repeating: 0, count: segmentLength)
+        var tone = [Float](repeating: 0, count: segmentLength)
+        var segment = [Float](repeating: 0, count: segmentLength)
+        var length = Int32(segmentLength)
+        for (index, start) in stride(from: 0, to: count, by: hop).enumerated() {
+            vDSP.fill(&segment, with: 0)
+            var tones: [(hz: Double, amplitude: Float)] = (0..<60).map { _ in
+                (2_000 + random() * (steadyTopHz - 2_000), Float(0.002 + 0.006 * random()))
+            }
+            if let transientTopHz, index % 5 == 0 {
+                for _ in 0..<40 {
+                    tones.append((steadyTopHz + random() * (transientTopHz - steadyTopHz), Float(0.004 + 0.004 * random())))
+                }
+            }
+            for item in tones {
+                let increment = Float(2 * Double.pi * item.hz / Double(sampleRate))
+                vDSP.formRamp(withInitialValue: Float(random() * 2 * Double.pi), increment: increment, result: &phase)
+                vvsinf(&tone, phase, &length)
+                vDSP.add(multiplication: (tone, item.amplitude), segment, result: &segment)
+            }
+            vDSP.multiply(segment, envelope, result: &segment)
+            output.withUnsafeMutableBufferPointer { destination in
+                segment.withUnsafeBufferPointer { source in
+                    vDSP_vadd(destination.baseAddress! + start, 1, source.baseAddress!, 1,
+                              destination.baseAddress! + start, 1, vDSP_Length(segmentLength))
+                }
+            }
+        }
+        return (0..<count).map { output[$0] + Float((random() - 0.5) * 2.0e-5) }
+    }
+
     static func syntheticReplicationSignal(
         sampleRate: Int,
         seconds: Double,
@@ -1077,6 +1203,7 @@ nonisolated private enum ControlledCorpusEvaluator {
             "temporal_cutoff_p10_khz", "temporal_cutoff_median_khz", "temporal_cutoff_p90_khz",
             "temporal_shelf_persistence", "evidence_confidence", "classification_confidence",
             "sbr_detected", "sbr_crossover_khz", "sbr_band_fraction", "sbr_correlation_margin",
+            "lossless_edge_khz", "edge_wall_drop_db", "transient_exceeding_fraction", "transient_upper_edge_khz",
         ]
 
         let lock = NSLock()
@@ -1108,6 +1235,8 @@ nonisolated private enum ControlledCorpusEvaluator {
                 features.map { $0.sbrDetected ? "true" : "false" } ?? "",
                 features?.sbrCrossoverKHzText ?? "", features?.sbrReplicatedBandFractionText ?? "",
                 features?.sbrCorrelationMarginText ?? "",
+                features?.losslessEdgeKHzText ?? "", features?.edgeWallDropDbText ?? "",
+                features?.transientExceedingFractionText ?? "", features?.transientUpperEdgeKHzText ?? "",
             ]
             lock.lock()
             rows[index] = row

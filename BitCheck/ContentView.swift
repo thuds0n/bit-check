@@ -1806,6 +1806,7 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         // --- Lossless-container bandwidth evidence ---
         var losslessEvidence: LosslessBandwidthEvidence?
         var losslessAssessment: LosslessBandwidthAssessment?
+        var transientBandwidth: TransientBandwidthEvidence?
         if profile == .lossless {
             let edgeSmoothingBins = max(3, Int((110.0 / frequencyResolution).rounded()) | 1)
             let edgeEvidence = losslessBandwidthEvidence(
@@ -1815,6 +1816,18 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             )
             losslessEvidence = edgeEvidence
             losslessAssessment = assessLosslessBandwidth(edgeEvidence)
+            // Only an undecidable long-term edge needs the frame-level check.
+            if case .undecidable = losslessAssessment, edgeEvidence.headroomDb >= minimumFloorHeadroomDb {
+                let transient = transientBandwidthEvidence(
+                    channels: audio.channels,
+                    regionRanges: audio.regionRanges,
+                    sampleRate: sampleRate,
+                    edgeHz: edgeEvidence.edgeHz,
+                    limitHz: edgeEvidence.analysisLimitHz
+                )
+                transientBandwidth = transient
+                losslessAssessment = assessLosslessBandwidth(edgeEvidence, transient: transient)
+            }
         }
 
         // --- Spectral Band Replication ---
@@ -1916,9 +1929,19 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         if let losslessEvidence, let losslessAssessment {
             switch losslessAssessment {
             case .authentic:
-                confidence = 0.60
-                    + 0.25 * normalized(value: losslessEvidence.edgeHz - authenticBandEdgeHz, minValue: 0, maxValue: 800)
-                    + 0.15 * normalized(value: losslessEvidence.headroomDb, minValue: 20, maxValue: 50)
+                if let transientBandwidth, losslessEvidence.edgeHz < authenticBandEdgeHz || !losslessEvidence.edgeIsBroadband {
+                    // Confirmed by loud frames rather than by the long-term edge.
+                    confidence = 0.55
+                        + 0.20 * normalized(
+                            value: transientBandwidth.upperFrameEdgeHz - authenticBandEdgeHz, minValue: 0, maxValue: 800
+                        )
+                        + 0.10 * normalized(value: transientBandwidth.exceedingFraction, minValue: 0.05, maxValue: 0.30)
+                        + 0.10 * normalized(value: losslessEvidence.headroomDb, minValue: 20, maxValue: 50)
+                } else {
+                    confidence = 0.60
+                        + 0.25 * normalized(value: losslessEvidence.edgeHz - authenticBandEdgeHz, minValue: 0, maxValue: 800)
+                        + 0.15 * normalized(value: losslessEvidence.headroomDb, minValue: 20, maxValue: 50)
+                }
             case .transcoded:
                 confidence = 0.50
                     + 0.30 * normalized(
@@ -1956,7 +1979,8 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             temporalCutoffEvidence: temporalCutoffEvidence,
             losslessEvidence: losslessEvidence,
             losslessAssessment: losslessAssessment,
-            spectralBandReplication: spectralBandReplication
+            spectralBandReplication: spectralBandReplication,
+            transientBandwidth: transientBandwidth
         )
     }
 
@@ -2171,6 +2195,13 @@ nonisolated enum NativeTrueBitrateAnalyzer {
     /// slowly decaying residue instead of a flat floor.
     static let abruptShelfSearchCeilingHz = 19_500.0
     static let abruptShelfDropDb = 25.0
+    /// Transient-bandwidth confirmation: the long-term edge must not be a wall
+    /// steeper than this, and loud frames must exceed it as described in
+    /// `TransientBandwidthEvidence.showsProgrammeBandwidth`.
+    static let edgeWallMaximumDropDb = 15.0
+    static let transientFrameExcessHz = 500.0
+    static let transientMinimumExceedingFraction = 0.05
+    static let transientMinimumActiveFrames = 40
 
     /// Measures where programme content meets the spectral floor and how abruptly.
     ///
@@ -2256,7 +2287,155 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             reachesBandLimit: reachesBandLimit,
             abruptShelfHz: abruptShelf.hz,
             abruptShelfDropDb: abruptShelf.dropDb,
-            abruptShelfContrastDb: abruptShelf.contrastDb
+            abruptShelfContrastDb: abruptShelf.contrastDb,
+            edgeWallDropDb: edgeWallDrop(
+                spectrumDb: spectrumDb,
+                frequencyResolution: frequencyResolution,
+                edgeHz: edgeHz,
+                limitHz: limitHz
+            )
+        )
+    }
+
+    /// Steepest drop across the long-term band edge: for every frequency from
+    /// 1.5 kHz below the edge to 300 Hz above it, the mean level 700–200 Hz
+    /// below minus the mean level 200–700 Hz above. Codec low-passes reach
+    /// 25–60 dB here; programme roll-offs and most converter skirts stay
+    /// below 10 dB at this resolution.
+    static func edgeWallDrop(
+        spectrumDb: [Float],
+        frequencyResolution: Double,
+        edgeHz: Double,
+        limitHz: Double
+    ) -> Double {
+        let count = spectrumDb.count
+        guard count > 0, frequencyResolution > 0 else { return 0 }
+        var prefix = [Double](repeating: 0, count: count + 1)
+        for index in 0..<count {
+            prefix[index + 1] = prefix[index] + Double(spectrumDb[index])
+        }
+        func meanLevel(_ fromHz: Double, _ toHz: Double) -> Double {
+            let start = max(0, min(count - 1, Int(fromHz / frequencyResolution)))
+            let end = max(start + 1, min(count, Int(toHz / frequencyResolution)))
+            return (prefix[end] - prefix[start]) / Double(end - start)
+        }
+        let firstIndex = max(1, Int(((edgeHz - 1_500) / frequencyResolution).rounded(.up)))
+        let lastIndex = Int((min(edgeHz + 300, limitHz - 700) / frequencyResolution).rounded(.down))
+        guard lastIndex >= firstIndex else { return 0 }
+        var steepest = -Double.infinity
+        for index in firstIndex...lastIndex {
+            let hz = Double(index) * frequencyResolution
+            steepest = max(steepest, meanLevel(hz - 700, hz - 200) - meanLevel(hz + 200, hz + 700))
+        }
+        return steepest
+    }
+
+    /// Per-frame band edges of the loud frames, compared with the long-term edge.
+    ///
+    /// A lossy encoder's low-pass is a hard ceiling: no decoded frame carries
+    /// content above it, however loud. A programme roll-off is an average —
+    /// transients such as cymbals, sibilants and plucked attacks reach well
+    /// past it. Frames are 2048-sample (4096 above 48 kHz) Hann windows with
+    /// 50% overlap, power-summed across channels and split into ~250 Hz tiles
+    /// from 12 kHz to the analysed band limit. The floor is the median level of
+    /// tiles more than 300 Hz above the long-term edge over all frames, and a
+    /// frame's edge is the centre of its highest tile more than 6 dB above it.
+    static func transientBandwidthEvidence(
+        channels: [[Float]],
+        regionRanges: [Range<Int>],
+        sampleRate: Int,
+        edgeHz: Double,
+        limitHz: Double,
+        maxFrames: Int = 1_500
+    ) -> TransientBandwidthEvidence {
+        guard sampleRate > 0, !channels.isEmpty else { return .none }
+        let fftLength = sampleRate > 48_000 ? 4_096 : 2_048
+        let bins = fftLength / 2
+        let resolution = Double(sampleRate) / Double(fftLength)
+        let tileWidth = max(1, Int((250 / resolution).rounded()))
+        let tileLow = Int(12_000 / resolution)
+        let tileHigh = min(bins, Int((limitHz - 100) / resolution))
+        let tileCount = max(0, (tileHigh - tileLow) / tileWidth)
+        let tileCentres = (0..<tileCount).map { (Double(tileLow) + (Double($0) + 0.5) * Double(tileWidth)) * resolution }
+        let floorTiles = tileCentres.indices.filter { tileCentres[$0] > edgeHz + 300 }
+        let referenceLow = Int(3_000 / resolution)
+        let referenceHigh = min(bins, Int(9_000 / resolution))
+        guard tileCount >= 3, floorTiles.count >= 2, referenceHigh > referenceLow else { return .none }
+
+        let starts = analysisWindowStarts(
+            regionRanges: regionRanges,
+            fftLength: fftLength,
+            hopLength: fftLength / 2,
+            maxWindows: maxFrames
+        )
+        guard starts.count >= transientMinimumActiveFrames,
+              let fft = vDSP.FFT(log2n: vDSP_Length(log2(Double(fftLength))), radix: .radix2, ofType: DSPSplitComplex.self)
+        else { return .none }
+
+        var window = [Float](repeating: 0, count: fftLength)
+        vDSP_hann_window(&window, vDSP_Length(fftLength), Int32(vDSP_HANN_NORM))
+        var windowed = [Float](repeating: 0, count: fftLength)
+        var real = [Float](repeating: 0, count: bins)
+        var imag = [Float](repeating: 0, count: bins)
+        var channelPower = [Float](repeating: 0, count: bins)
+        var power = [Float](repeating: 0, count: bins)
+        var tileLevels = [Float](repeating: 0, count: starts.count * tileCount)
+        var referenceLevels = [Float](repeating: 0, count: starts.count)
+
+        func levelDb(_ values: [Float], _ start: Int, _ length: Int) -> Float {
+            var mean: Float = 0
+            values.withUnsafeBufferPointer { vDSP_meanv($0.baseAddress! + start, 1, &mean, vDSP_Length(length)) }
+            return 10 * log10f(mean + 1.0e-30)
+        }
+
+        for (frame, start) in starts.enumerated() {
+            vDSP.fill(&power, with: 0)
+            for channel in channels where start + fftLength <= channel.count {
+                channel.withUnsafeBufferPointer { source in
+                    vDSP_vmul(source.baseAddress! + start, 1, window, 1, &windowed, 1, vDSP_Length(fftLength))
+                }
+                real.withUnsafeMutableBufferPointer { rp in
+                    imag.withUnsafeMutableBufferPointer { ip in
+                        var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
+                        windowed.withUnsafeBufferPointer { wp in
+                            wp.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: bins) { cp in
+                                vDSP_ctoz(cp, 2, &split, 1, vDSP_Length(bins))
+                            }
+                        }
+                        fft.forward(input: split, output: &split)
+                        vDSP_zvmags(&split, 1, &channelPower, 1, vDSP_Length(bins))
+                    }
+                }
+                vDSP.add(power, channelPower, result: &power)
+            }
+            referenceLevels[frame] = levelDb(power, referenceLow, referenceHigh - referenceLow)
+            for tile in 0..<tileCount {
+                tileLevels[frame * tileCount + tile] = levelDb(power, tileLow + tile * tileWidth, tileWidth)
+            }
+        }
+
+        var floorLevels = [Float]()
+        floorLevels.reserveCapacity(starts.count * floorTiles.count)
+        for frame in starts.indices {
+            for tile in floorTiles {
+                floorLevels.append(tileLevels[frame * tileCount + tile])
+            }
+        }
+        let hotLevel = percentileDb(floorLevels, fraction: 0.5) + 6
+        let activeLevel = percentileDb(referenceLevels, fraction: 0.90) - 30
+
+        var frameEdges: [Double] = []
+        for frame in starts.indices where referenceLevels[frame] > activeLevel {
+            let base = frame * tileCount
+            let highest = (0..<tileCount).last { tileLevels[base + $0] > hotLevel }
+            frameEdges.append(highest.map { tileCentres[$0] } ?? 0)
+        }
+        guard !frameEdges.isEmpty else { return .none }
+        let exceeding = frameEdges.filter { $0 > edgeHz + transientFrameExcessHz }.count
+        return TransientBandwidthEvidence(
+            activeFrameCount: frameEdges.count,
+            exceedingFraction: Double(exceeding) / Double(frameEdges.count),
+            upperFrameEdgeHz: percentile(frameEdges.sorted(), fraction: 0.99)
         )
     }
 
@@ -2329,8 +2508,23 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         return nyquistHz
     }
 
-    /// Lossless-container decision from bandwidth evidence alone.
-    static func assessLosslessBandwidth(_ evidence: LosslessBandwidthEvidence) -> LosslessBandwidthAssessment {
+    /// Lossless-container decision from bandwidth evidence. Transient evidence,
+    /// when supplied, can confirm a file whose long-term edge alone is
+    /// undecidable; it never overrides a codec-shelf decision.
+    static func assessLosslessBandwidth(
+        _ evidence: LosslessBandwidthEvidence,
+        transient: TransientBandwidthEvidence? = nil
+    ) -> LosslessBandwidthAssessment {
+        let assessment = assessLongTermBandwidth(evidence)
+        guard case .undecidable = assessment,
+              evidence.headroomDb >= minimumFloorHeadroomDb,
+              evidence.edgeWallDropDb <= edgeWallMaximumDropDb,
+              transient?.showsProgrammeBandwidth == true
+        else { return assessment }
+        return .authentic
+    }
+
+    private static func assessLongTermBandwidth(_ evidence: LosslessBandwidthEvidence) -> LosslessBandwidthAssessment {
         if evidence.reachesBandLimit {
             return .authentic
         }
@@ -2814,6 +3008,10 @@ nonisolated struct LosslessBandwidthEvidence: Equatable, Sendable {
     let abruptShelfHz: Double
     let abruptShelfDropDb: Double
     let abruptShelfContrastDb: Double
+    /// Steepest drop (mean 700–200 Hz below minus 200–700 Hz above a frequency)
+    /// within 1.5 kHz below to 300 Hz above the edge: a codec low-pass is a
+    /// wall here, a content roll-off is not.
+    var edgeWallDropDb: Double = 0
 
     var hasAbruptCodecShelf: Bool {
         abruptShelfHz > 0
@@ -2825,6 +3023,27 @@ nonisolated struct LosslessBandwidthEvidence: Equatable, Sendable {
     /// Best estimate of the codec low-pass for a transcode verdict.
     var codecCutoffHz: Double {
         hasAbruptCodecShelf ? abruptShelfHz : edgeHz
+    }
+}
+
+/// Short-time bandwidth of the loud frames, measured against the long-term edge.
+nonisolated struct TransientBandwidthEvidence: Equatable, Sendable {
+    /// Frames whose 3–9 kHz level is within 30 dB of the loud (90th-percentile) frames.
+    let activeFrameCount: Int
+    /// Share of active frames whose own band edge lies more than 500 Hz above the long-term edge.
+    let exceedingFraction: Double
+    /// 99th-percentile per-frame band edge over active frames.
+    let upperFrameEdgeHz: Double
+
+    static let none = TransientBandwidthEvidence(activeFrameCount: 0, exceedingFraction: 0, upperFrameEdgeHz: 0)
+
+    /// Loud frames repeatedly carry content past the long-term edge and reach
+    /// beyond the coded bandwidth of mainstream lossy encoders, so the edge is
+    /// a programme roll-off rather than a codec ceiling.
+    var showsProgrammeBandwidth: Bool {
+        activeFrameCount >= NativeTrueBitrateAnalyzer.transientMinimumActiveFrames
+            && exceedingFraction >= NativeTrueBitrateAnalyzer.transientMinimumExceedingFraction
+            && upperFrameEdgeHz >= NativeTrueBitrateAnalyzer.authenticBandEdgeHz
     }
 }
 
@@ -3124,6 +3343,8 @@ nonisolated struct BitrateEstimate {
     var losslessEvidence: LosslessBandwidthEvidence? = nil
     var losslessAssessment: LosslessBandwidthAssessment? = nil
     var spectralBandReplication: SpectralBandReplicationEvidence = .none
+    /// Present when a lossless container's long-term edge was undecidable.
+    var transientBandwidth: TransientBandwidthEvidence? = nil
 
     private var roundedCutoffKHz: Int {
         Int(cutoffHz / 1_000.0)
@@ -3188,6 +3409,10 @@ nonisolated struct BitrateEstimate {
             sbrCrossoverKHz: (spectralBandReplication.crossoverHz ?? 0) / 1_000.0,
             sbrReplicatedBandFraction: spectralBandReplication.replicatedBandFraction,
             sbrCorrelationMargin: spectralBandReplication.correlationMargin,
+            losslessEdgeKHz: (losslessEvidence?.edgeHz ?? 0) / 1_000.0,
+            edgeWallDropDb: losslessEvidence?.edgeWallDropDb ?? 0,
+            transientExceedingFraction: transientBandwidth?.exceedingFraction ?? 0,
+            transientUpperEdgeKHz: (transientBandwidth?.upperFrameEdgeHz ?? 0) / 1_000.0,
             cutoffRatio: cutoffRatio,
             dropScore: dropScore,
             stability: stability,
@@ -3338,6 +3563,10 @@ nonisolated struct AnalysisFeatures: Sendable {
     let sbrCrossoverKHz: Double
     let sbrReplicatedBandFraction: Double
     let sbrCorrelationMargin: Double
+    let losslessEdgeKHz: Double
+    let edgeWallDropDb: Double
+    let transientExceedingFraction: Double
+    let transientUpperEdgeKHz: Double
     let cutoffRatio: Double
     let dropScore: Double
     let stability: Double
@@ -3363,6 +3592,10 @@ nonisolated struct AnalysisFeatures: Sendable {
     var sbrCrossoverKHzText: String { Self.format(sbrCrossoverKHz) }
     var sbrReplicatedBandFractionText: String { Self.format(sbrReplicatedBandFraction) }
     var sbrCorrelationMarginText: String { Self.format(sbrCorrelationMargin) }
+    var losslessEdgeKHzText: String { Self.format(losslessEdgeKHz) }
+    var edgeWallDropDbText: String { Self.format(edgeWallDropDb) }
+    var transientExceedingFractionText: String { Self.format(transientExceedingFraction) }
+    var transientUpperEdgeKHzText: String { Self.format(transientUpperEdgeKHz) }
     var cutoffRatioText: String { Self.format(cutoffRatio) }
     var dropScoreText: String { Self.format(dropScore) }
     var stabilityText: String { Self.format(stability) }

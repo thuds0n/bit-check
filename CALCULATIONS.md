@@ -309,7 +309,66 @@ Evaluated in order:
 | `edge ≥ 20.3 kHz` | undecidable: bandwidth near lossy-encoder limits |
 | otherwise | undecidable: natural roll-off, no codec shelf |
 
-The shelf-based transcode test runs before the authentic test because passing a transcode as authentic is the costliest error. Material whose content ends between 20.3 and 21 kHz stays inconclusive. Steep mastering filters there are indistinguishable by shape from 20 kHz-class codec low-passes, including HE-AAC's SBR band limit. Bass-heavy or very quiet material with no shelf is inconclusive, not a transcode.
+The shelf-based transcode test runs before the authentic test because passing a transcode as authentic is the costliest error. On the long-term spectrum alone, material whose content ends between 20.3 and 21 kHz is ambiguous: steep mastering filters there can match 20 kHz-class codec low-passes, including HE-AAC's SBR band limit. Bass-heavy or very quiet material with no shelf is inconclusive, not a transcode.
+
+When the long-term decision is undecidable because of the band edge (the two final rows; the headroom row is never revisited), the transient-bandwidth test below may confirm the file:
+
+| Condition | Assessment |
+|-----------|------------|
+| `edgeWall ≤ 15 dB` and transient bandwidth shows programme content | authentic |
+| otherwise | the long-term undecidable reason stands |
+
+It can never override a transcoded or authentic long-term decision, and SBR detection still overrides it.
+
+### Transient bandwidth (`transientBandwidthEvidence`, `edgeWallDrop`)
+
+A lossy encoder's low-pass is a hard ceiling: no decoded frame carries content above it, however loud the frame. A programme roll-off is only an average. Cymbals, sibilants and plucked attacks reach well past it in the frames where they occur. Two independent measurements test which kind of edge a file has.
+
+**Edge wall** (on the same 110 Hz-smoothed long-term spectrum):
+
+```
+edgeWall = max over f in [edge − 1500, min(edge + 300, L − 700)] of
+           mean(f − 700 … f − 200 Hz) − mean(f + 200 … f + 700 Hz)
+```
+
+**Transient bandwidth** (computed only for undecidable lossless containers):
+
+```
+frames     = up to 1500 Hann windows, 2048 samples (4096 above 48 kHz), 50% overlap,
+             power summed across channels
+tiles      = ~250 Hz bands from 12 kHz to L − 100 Hz
+floor      = median tile level over all frames, for tiles centred > edge + 300 Hz
+active     = frames whose 3–9 kHz level > P90(3–9 kHz level) − 30 dB
+frameEdge  = centre of the highest tile > floor + 6 dB (0 if none)
+exceeding  = share of active frames with frameEdge > edge + 500 Hz
+upperEdge  = P99 of frameEdge over active frames
+
+showsProgrammeBandwidth = active ≥ 40 and exceeding ≥ 0.05 and upperEdge ≥ 21 kHz
+```
+
+The 21 kHz threshold is the same `authenticBandEdgeHz` used for the long-term edge. A file is confirmed when loud frames repeatedly carry content beyond the coded bandwidth of mainstream lossy encoders, and the long-term edge has no wall. Both conditions come from codec physics. A low-pass caps every frame, so `upperEdge` stays at or below it, and it leaves a wall that the edge measurement sees. Neither depends on absolute floor level or dither.
+
+Separation on the training split, measured on the files the long-term spectrum leaves undecidable (synthetic signals excluded). The edge-wall, frames-past-edge and `upperEdge` columns cover long-term edges of 18.5–21.5 kHz, where the ambiguous material sits; the confirmed column covers all edges. The decoded-lossy rows are the corpus's lossy files decoded and requantised to 16 bits, i.e. what a lossless transcode from each of them would contain:
+
+| Group | edge wall (median, P5–P95) | frames past edge (median) | `upperEdge ≥ 21 kHz` | confirmed |
+|---|---|---|---|---|
+| Genuine and upsampled | 4.4 dB (2.1–28) | 0.30 | 157/171 | 148/202 |
+| MP3 320 → FLAC | 55.5 dB (22–63) | 0.00 | 0/36 | 0/41 |
+| Opus 96 → FLAC | 46.8 dB (32–52) | 0.00 | 14/120 | 0/120 |
+| Other corpus transcodes (MP3 128/V2, AAC 128, HE-AAC) | — | — | — | 0/170 |
+| Decoded MP3 128–320 / V2 / V5, AAC 128, Opus 64–160, HE-AAC | — | — | — | 0/723 |
+| Decoded AAC 256 (Apple, FFmpeg) and LAME V0 | 4.4–7.3 dB | 0.30 | 207/239 | 205/294 |
+
+The last row is the important limit. These encoders are near-transparent and do not low-pass in the 20–21.5 kHz region, so their decodes carry the same transient bandwidth as genuine material. The long-term `edge ≥ 21 kHz` rule already passes about a third of them as authentic (see *Known Limitations*).
+
+### Authenticity signals investigated, not used
+
+Each was measured on the same split and set aside because high-rate encoders overlap genuine material:
+
+- **Within-frame spectral sparsity** (median over active frames of the 10th-percentile to median bin-power ratio, 3.5 kHz below the edge): genuine −6.7 dB; MP3 128 → FLAC −25 dB and AAC 128 −24 dB, but MP3 320 −8.5 dB and Apple AAC 256 −7.4 dB.
+- **Time–frequency holes** (500 Hz tiles 12 dB below both neighbours in a frame): genuine ≈ 0, LAME V0 a median of 6.7% of frames, but AAC and Opus show none.
+- **Top-band stereo collapse** (share of active frames with 0.98+ left–right coherence in the top band): Opus 64–128 median 0.80, genuine 0.02, but near-mono genuine recordings reach 0.98. This is a codec-specific Opus intensity-stereo signature rather than general authenticity evidence.
+- **Top-band level tracking** (correlation between top-band and 3–9 kHz frame levels) and **top-band temporal jitter**: no separation (all groups ≈ 0.6 correlation).
 
 ### Source label for transcodes
 
@@ -540,7 +599,7 @@ The estimate is converted into an explicit `AnalysisVerdict` rather than relying
 
 | Verdict | Current trigger |
 |---------|-----------------|
-| `likelyAuthentic` | Lossless profile and bandwidth assessment `authentic` |
+| `likelyAuthentic` | Lossless profile and bandwidth assessment `authentic`, from the long-term edge or from transient bandwidth |
 | `likelyTranscoded` | Lossless profile and bandwidth assessment `transcoded`, labelled with the source-bitrate estimate |
 | `lossyAsExpected` | Known lossy profile; the source-bitrate estimate is omitted when model confidence is below 0.30 |
 | `inconclusive` | Lossless profile with an undecidable bandwidth assessment, carrying its reason |
@@ -569,8 +628,9 @@ On the spectrogram, a fake lossless file shows a horizontal "wall" — a sharp, 
 
 - **HE-AAC / SBR**: Spectral Band Replication synthesises the high band from the low band, so the decoded cutoff reflects the SBR stop frequency rather than the bitrate. SBR detection (see *Spectral Band Replication*) now locates the crossover and classifies that instead. Crossover tiers are calibrated on Apple's encoder at 44.1 kHz only; Parametric Stereo is not detected from the signal, so transcodes cannot be attributed to v1 or v2; and quiet material re-quantised to 16 bits can bury the replicated detail.
 - **Opus fullband encodes**: Opus remains fullband (about 20 kHz) from moderate bitrates upward, so 96 kbps maps to the 192 kbps tier. Band folding is measurable but not yet mapped (see *Opus band folding*).
-- **Genuine lossless on acoustic material**: The earlier cutoff-ratio decision confirmed no genuine training file as authentic and flagged 12.4% as transcodes. Bandwidth-edge evidence now confirms 34.9% (45/129) of genuine and upsampled training files and flags 2.3% (3/129). All three flags come from one recording (EBU SQAM 32 and its upsampled copy), which carries a genuine 15.5 kHz shelf that is indistinguishable from a codec low-pass. Most remaining genuine files are inconclusive because their content ends between 20.3 and 21 kHz or rolls off without a shelf.
-- **20–20.5 kHz band limits**: HE-AAC v1 64 kbps, Opus 96 kbps, and some MP3 320 kbps transcodes end at the same 20.2–20.5 kHz as steep genuine mastering filters. Spectral shape alone cannot separate them, so these are left inconclusive rather than flagged: HE-AAC v1 transcode detection fell from 30/43 to 1/43 and Opus 96 kbps from 30/43 to 24/43, while overall recall rose. SBR detection now recovers the HE-AAC cases (see *Spectral Band Replication*); Opus and MP3 320 kbps remain inconclusive.
+- **Genuine lossless on acoustic material**: The earlier cutoff-ratio decision confirmed no genuine training file as authentic and flagged 12.4% as transcodes. Bandwidth-edge evidence confirmed 34.9% (45/129) of SQAM genuine and upsampled training files and flagged 2.3% (3/129). All three flags come from one recording (EBU SQAM 32 and its upsampled copy), which carries a genuine 15.5 kHz shelf that is indistinguishable from a codec low-pass. With transient bandwidth, 76.6% (333/435) of genuine and upsampled training files across all sets are confirmed (SQAM 47.3%, MUSDB18-HQ 88.7%, Freischütz 100%). The remaining genuine files are mostly solo instruments, voice and short excerpts whose loud frames never reach 21 kHz, or whose band edge is a steep converter or resampler filter.
+- **Near-transparent lossy sources**: AAC 256 kbps (Apple and FFmpeg) and LAME V0 do not low-pass in the 20–21.5 kHz region at 44.1 kHz, so their decodes carry the same long-term and transient bandwidth as genuine material. The long-term `edge ≥ 21 kHz` rule would pass about a third of such transcodes as authentic. Transient bandwidth raises that to roughly three quarters, measured on decoded lossy files because the corpus has no AAC 256 or V0 lossless transcodes. Every encoder in the corpus that low-passes at or below ~20.5 kHz stays excluded. Within-frame sparsity and time–frequency holes separate part of the V0 and FFmpeg AAC 256 decodes, but not reliably enough to gate on.
+- **20–20.5 kHz band limits**: HE-AAC v1 64 kbps, Opus 96 kbps, and some MP3 320 kbps transcodes end at the same 20.2–20.5 kHz as steep genuine mastering filters. Long-term spectral shape alone cannot separate them, so these are left inconclusive rather than flagged: HE-AAC v1 transcode detection fell from 30/43 to 1/43 and Opus 96 kbps from 30/43 to 24/43, while overall recall rose. SBR detection now recovers the HE-AAC cases (see *Spectral Band Replication*); Opus and MP3 320 kbps remain inconclusive. Genuine material in this region is now confirmed when its loud frames exceed 21 kHz and its edge has no wall; MP3 320 kbps shows a 22–63 dB wall and no frame past 20.7 kHz, and Opus a 32–52 dB wall.
 - **Undithered requantisation**: Genuine SQAM files sit on a TPDF-dither floor about 4–5 dB above the undithered requantisation floor of the corpus transcodes. The method deliberately does not use absolute floor level, because a transcoder that dithers would defeat it.
 - **Undecodable streams**: Apple's FLAC decoder cannot read streams with very small fixed block sizes. These files fail analysis with a read error rather than receiving a verdict.
 - **Very short files**: Files under ~8 seconds yield fewer than 6 Welch segments, reducing stability and suppression evidence. Confidence is appropriately reduced via `sampleSupport`.
