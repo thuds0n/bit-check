@@ -710,7 +710,10 @@ struct BitCheckTests {
 
     @MainActor
     @Test func cancellingABatchStopsSchedulingAndMarksUnfinishedRows() async throws {
-        let recorder = AnalysisConcurrencyRecorder(delay: 0.20, observesCancellation: true)
+        // Each analysis outlasts the cancellation by a wide margin and returns
+        // early once cancelled, so the first batch cannot finish (and free a
+        // slot) before cancellation even when the test host is heavily loaded.
+        let recorder = AnalysisConcurrencyRecorder(delay: 5.0, observesCancellation: true)
         let viewModel = ValidationViewModel(maxConcurrentAnalyses: 2) { file, _ in
             recorder.analyse(file)
         }
@@ -719,7 +722,10 @@ struct BitCheckTests {
         }
 
         viewModel.startValidation()
-        try await Task.sleep(for: .milliseconds(40))
+        let startDeadline = Date().addingTimeInterval(5)
+        while recorder.startedCount == 0, Date() < startDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
         viewModel.cancelValidation()
 
         while viewModel.isRunning {
