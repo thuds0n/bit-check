@@ -215,6 +215,16 @@ def derived_variants() -> list[Variant]:
             args=("-c:a", "alac", "-sample_fmt", "s16p", "-ar", "{rate}"),
             codec="alac", container_class="lossless", parent="aac_apple_cbr128", truth_class="transcoded_lossless",
         ),
+        # Near-transparent sources that keep content into the 20–21.5 kHz region.
+        Variant(
+            id="aac_apple_cbr256__alac", extension="m4a", tool="ffmpeg",
+            args=("-c:a", "alac", "-sample_fmt", "s16p", "-ar", "{rate}"),
+            codec="alac", container_class="lossless", parent="aac_apple_cbr256", truth_class="transcoded_lossless",
+        ),
+        Variant(
+            id="mp3_lame_v0__flac", extension="flac", tool="ffmpeg", args=flac_args,
+            codec="flac", container_class="lossless", parent="mp3_lame_v0", truth_class="transcoded_lossless",
+        ),
         Variant(
             id="aac_ffmpeg_cbr128__flac", extension="flac", tool="ffmpeg", args=flac_args,
             codec="flac", container_class="lossless", parent="aac_ffmpeg_cbr128", truth_class="transcoded_lossless",
