@@ -6,6 +6,7 @@
 //
 
 import Accelerate
+import AppKit
 import AudioToolbox
 import AVFoundation
 import Foundation
@@ -506,6 +507,42 @@ struct BitCheckTests {
         #expect(metadata.displayFormat == "WAV · Lossless")
     }
 
+    @Test func spectrogramWidthIsCappedForLongInput() throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appending(path: "bit-check-spectrogram-long-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        try writeSpectrogramSource(to: fileURL, sampleRate: 44_100, durationSeconds: 90)
+
+        let output = try SpectrogramRenderer.render(fileURL: fileURL)
+        let uncappedFrames = 1 + ((44_100 * 90 - SpectrogramRenderer.fftLength) / SpectrogramRenderer.hopLength)
+
+        #expect(uncappedFrames > SpectrogramRenderer.maxDisplayColumns)
+        for image in [output.logImage, output.linearImage] {
+            let cgImage = try #require(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+            #expect(cgImage.width == SpectrogramRenderer.maxDisplayColumns)
+            #expect(cgImage.height == SpectrogramRenderer.maxDisplayHeight)
+            // Every merged column is drawn, including the last one.
+            let pixels = try #require(cgImage.dataProvider?.data as Data?)
+            let lastColumnAlpha = (0..<cgImage.height).map { pixels[($0 * cgImage.bytesPerRow) + (cgImage.width - 1) * 4 + 3] }
+            #expect(lastColumnAlpha.contains { $0 > 0 })
+        }
+        #expect(abs(output.durationSeconds - 90) < 0.01)
+        #expect(output.sampleRateHz == 44_100)
+    }
+
+    @Test func spectrogramKeepsOneColumnPerFrameForShortInput() throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appending(path: "bit-check-spectrogram-short-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        try writeSpectrogramSource(to: fileURL, sampleRate: 44_100, durationSeconds: 2)
+
+        let output = try SpectrogramRenderer.render(fileURL: fileURL)
+        let cgImage = try #require(output.logImage.cgImage(forProposedRect: nil, context: nil, hints: nil))
+
+        #expect(cgImage.width == 1 + ((44_100 * 2 - SpectrogramRenderer.fftLength) / SpectrogramRenderer.hopLength))
+        #expect(cgImage.height == SpectrogramRenderer.maxDisplayHeight)
+    }
+
     @Test func fullStreamReadCapturesClippingAndSilenceEvidence() throws {
         let fileURL = FileManager.default.temporaryDirectory
             .appending(path: "bit-check-technical-quality-\(UUID().uuidString).wav")
@@ -963,6 +1000,26 @@ struct BitCheckTests {
         "\"\(value.replacingOccurrences(of: "\"", with: "\"\""))\""
     }
 
+    /// Mono 1 kHz tone with low-level noise, written in chunks.
+    private func writeSpectrogramSource(to fileURL: URL, sampleRate: Int, durationSeconds: Int) throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: 1))
+        let file = try AVAudioFile(forWriting: fileURL, settings: format.settings)
+        let chunkFrames = sampleRate
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(chunkFrames)))
+        buffer.frameLength = AVAudioFrameCount(chunkFrames)
+        let channel = try #require(buffer.floatChannelData?[0])
+        var state: UInt64 = 0x5EC7_0001
+        for second in 0..<durationSeconds {
+            for index in 0..<chunkFrames {
+                state = state &* 6_364_136_223_846_793_005 &+ 1
+                let noise = (Float((state >> 40) & 0xFFFFFF) / Float(0xFFFFFF) * 2 - 1) * 0.01
+                let time = Double(second * chunkFrames + index) / Double(sampleRate)
+                channel[index] = Float(0.5 * sin(2 * .pi * 1_000 * time)) + noise
+            }
+            try file.write(from: buffer)
+        }
+    }
+
     private func writeBroadbandSource(to fileURL: URL, durationSeconds: Int) throws {
         let sampleRate = 48_000
         let format = try #require(
@@ -1312,6 +1369,73 @@ struct BitCheckTests {
             + "drop=\(features.dropScoreText), "
             + "stability=\(features.stabilityText), suppression=\(features.suppressionScoreText), "
             + "evidence=\(features.evidenceConfidenceText), model=\(features.modelConfidenceText)"
+    }
+
+    /// Opt-in performance benchmark. Set `BITCHECK_BENCH_SPECTROGRAM` to an
+    /// audio file, or `BITCHECK_BENCH_FOLDER` to a folder of audio files, and
+    /// run this test alone so the process peak footprint belongs to one case.
+    /// One JSON line is appended to `bitcheck-benchmark.jsonl` in the sandbox
+    /// temporary directory.
+    @MainActor @Test func performanceBenchmark() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        let spectrogramPath = environment["BITCHECK_BENCH_SPECTROGRAM"].flatMap { $0.isEmpty ? nil : $0 }
+        let folderPath = environment["BITCHECK_BENCH_FOLDER"].flatMap { $0.isEmpty ? nil : $0 }
+        guard spectrogramPath != nil || folderPath != nil else { return }
+
+        let startFootprint = Self.footprint().current
+        let clock = ContinuousClock()
+        let started = clock.now
+        var fields: [String: String] = [:]
+
+        if let spectrogramPath {
+            let output = try SpectrogramRenderer.render(fileURL: URL(fileURLWithPath: spectrogramPath))
+            fields["case"] = "\"spectrogram\""
+            fields["file"] = "\"\((spectrogramPath as NSString).lastPathComponent)\""
+            fields["image_width"] = "\(Int(output.logImage.size.width))"
+            fields["image_height"] = "\(Int(output.logImage.size.height))"
+            fields["duration_s"] = String(format: "%.1f", output.durationSeconds)
+            fields["sample_rate"] = "\(output.sampleRateHz)"
+        } else if let folderPath {
+            let folderURL = URL(fileURLWithPath: folderPath, isDirectory: true)
+            let files = try FileManager.default.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: nil)
+                .filter { ["flac", "wav", "m4a", "mp3"].contains($0.pathExtension.lowercased()) }
+                .sorted { $0.path < $1.path }
+            let viewModel = ValidationViewModel()
+            viewModel.queuedFiles = files
+            await viewModel.validateQueuedFiles()
+            fields["case"] = "\"folder\""
+            fields["files"] = "\(files.count)"
+            fields["succeeded"] = "\(viewModel.results.filter { $0.state == .done }.count)"
+        }
+
+        let elapsed = started.duration(to: clock.now)
+        let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+        let footprint = Self.footprint()
+        fields["wall_s"] = String(format: "%.2f", seconds)
+        fields["start_footprint_mb"] = String(format: "%.1f", Double(startFootprint) / 1_048_576)
+        fields["peak_footprint_mb"] = String(format: "%.1f", Double(footprint.peak) / 1_048_576)
+        let line = "{" + fields.sorted { $0.key < $1.key }.map { "\"\($0.key)\":\($0.value)" }
+            .joined(separator: ",") + "}\n"
+        let outputURL = FileManager.default.temporaryDirectory.appending(path: "bitcheck-benchmark.jsonl")
+        if let handle = try? FileHandle(forWritingTo: outputURL) {
+            handle.seekToEndOfFile()
+            handle.write(Data(line.utf8))
+            try handle.close()
+        } else {
+            try Data(line.utf8).write(to: outputURL)
+        }
+    }
+
+    private static func footprint() -> (current: UInt64, peak: UInt64) {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let status = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard status == KERN_SUCCESS else { return (0, 0) }
+        return (info.phys_footprint, UInt64(info.ledger_phys_footprint_peak))
     }
 
     private enum CorpusError: Error {

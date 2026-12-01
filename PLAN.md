@@ -68,11 +68,12 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 - Heat-map colour scale and dB legend
 - Detected-cutoff overlay
 - Optional grid and dark background
+- Streamed decoding with images capped at 4,096 columns; long recordings merge FFT frames by per-bin maximum
 
 ### Verification status
 
 - The application builds successfully with the current Xcode toolchain.
-- The focused unit suite executes successfully: 37 tests covering the current foundation contracts, native and externally encoded codec corpora, granular tier mapping, temporal evidence, lossless bandwidth-edge assessment, edge-wall and transient-bandwidth evidence, full-stream technical evidence, bounded concurrency, and cancellation.
+- The focused unit suite executes successfully: 43 tests covering the current foundation contracts, spectrogram width bounds, native and externally encoded codec corpora, granular tier mapping, temporal evidence, lossless bandwidth-edge assessment, edge-wall and transient-bandwidth evidence, full-stream technical evidence, bounded concurrency, and cancellation.
 - The unit-test target now contains deterministic coverage for codec routing, absolute bandwidth mapping, independent training labels, distributed window selection, all-channel analysis, cutoff fusion, generated PCM metadata, native AAC/ALAC/FLAC encoding and transcoding, verdicts, confidence caps, stable result identity, and technical-quality measurements. The UI-test target remains template-only.
 - A read-only external corpus currently contributes 137 tracks: 56 filename-labelled bitrate mismatches, 39 composite technical-defect labels, and 42 unlabelled tracks. These are useful silver labels, not independent ground truth; the unlabelled group is excluded from scoring because it may include material added after the reference scan.
 - The original gap-based mapping matched 14 of 56 precise bitrate labels. Reclassifying the retained cutoffs by the nearest granular tier maps 37 of 56 to the same tier, but performance remains highly uneven by label and is not a held-out result.
@@ -112,7 +113,7 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 
 - Folder discovery and metadata inspection can block the main actor.
 - Batch analysis is bounded to at most four concurrent files and supports cancellation, but it does not yet persist interrupted queue state across application launches.
-- Spectrogram rendering reads the complete file and creates two duration-proportional images, causing unbounded memory growth.
+- Spectrogram rendering streams the file in chunks and caps each image at 4,096 × 320 pixels, so memory no longer grows with duration or sample rate. Render time still grows linearly with duration because every FFT frame is computed.
 - Full-stream technical checks now participate in the normal result path by default and can be disabled from the Analysis menu. Read errors and material duration shortfalls can override the verdict; clipping and silence remain raw measurements until independent thresholds exist.
 
 ### Product and project consistency
@@ -171,9 +172,22 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 - [x] Add bounded task-group concurrency appropriate to Apple silicon
 - [x] Add progress, cancellation, and per-file failure isolation
 - [x] Update individual results without replacing stable collection identity
-- [ ] Bound spectrogram width and aggregate FFT frames into display columns
-- [ ] Avoid retaining duplicate full-resolution intensity and pixel buffers
-- [ ] Benchmark large folders, long recordings, and high-sample-rate material
+- [x] Bound spectrogram width and aggregate FFT frames into display columns
+- [x] Avoid retaining duplicate full-resolution intensity and pixel buffers
+- [x] Benchmark large folders, long recordings, and high-sample-rate material
+
+Benchmark, 2026-12-01, Apple M4 (10 cores, 16 GB), measured with the opt-in `performanceBenchmark()` test in the Debug test build, one process per case. Material is synthetic stereo pink noise low-passed at 16 kHz, encoded as FLAC (16-bit at 44.1 kHz, 24-bit at 96 and 192 kHz). Peak is the process's peak physical footprint, including about 63 MB for the test host.
+
+| Case | Before: wall / peak / image width | After: wall / peak / image width |
+|---|---|---|
+| Spectrogram, 3 min, 44.1 kHz | 5.8 s / 250 MB / 15,500 px | 1.2 s / 75 MB / 4,096 px |
+| Spectrogram, 70 min, 44.1 kHz | 136.7 s / 4,394 MB / 361,754 px | 4.2 s / 75 MB / 4,096 px |
+| Spectrogram, 30 min, 96 kHz | 125.8 s / 4,109 MB / 337,497 px | 5.2 s / 75 MB / 4,096 px |
+| Spectrogram, 15 min, 192 kHz | 123.4 s / 4,104 MB / 337,497 px | 4.9 s / 75 MB / 4,096 px |
+| Spectrogram, 60 min, 192 kHz | not run (projected above 16 GB) | 16.7 s / 77 MB / 4,096 px |
+| Batch, 200 × 3 min, 44.1 kHz, default deep pass | 86.5 s / 298 MB | 87.3 s / 292 MB |
+
+The spectrogram changes do not touch analysis, so batch time and memory are unchanged within noise. Batch throughput (about 2.3 files/s at four concurrent files) is dominated by the full-stream deep pass.
 
 ### Stage 4 — Native macOS workflow
 
