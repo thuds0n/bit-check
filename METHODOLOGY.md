@@ -694,6 +694,24 @@ The enum owns the current user-facing labels, while the underlying class and ass
 
 ---
 
+## Spectrogram Rendering
+
+The spectrogram is display-only: no verdict, confidence, or evidence value depends on it.
+
+```
+channel      = first decoded channel, read in 65,536-frame chunks (the stream is never held whole)
+frame        = 2048-sample Hann window, hop 512 (75% overlap), real FFT → 1024 magnitude bins
+timeBins     = 1 + (frames − 2048) / 512
+columns      = min(4096, timeBins)
+column(f)    = ⌊f × columns / timeBins⌋                       // frames spread evenly over columns
+peak[c][k]   = max over frames f in column c of |X_f[k]|      // per-bin maximum, not mean
+dBFS         = 20 × log₁₀(max(peak, 10⁻¹²) / (2048 / 4))      // N/4 = full-scale sine through a Hann window
+intensity    = clamp((dBFS + 120) / 120, 0, 1)
+rows         = 320; log view maps row y to 20 Hz × (Nyquist / 20 Hz)^(y/319), linear view to Nyquist × y/319
+```
+
+Recordings shorter than about 47.6 s at 44.1 kHz (4,096 frames) keep one column per FFT frame. Longer recordings merge frames, so each image stays at most 4,096 × 320 RGBA pixels (5 MiB) regardless of duration or sample rate. Taking the per-bin maximum keeps short high-frequency bursts and the top edge of a shelf visible after merging; a mean would dilute them by the number of merged frames. Each column is converted to colour as soon as its last frame arrives, so only one column of magnitudes is kept, and the pixel bytes are handed to the image without a copy. A container that reports more frames than it decodes leaves trailing columns empty; those are cropped.
+
 ## Spectrogram Visual Guide
 
 On the spectrogram, a fake lossless file shows a horizontal "wall" — a sharp, flat line where all energy suddenly cuts off below Nyquist. Genuine lossless content extends with diminishing energy all the way to the top of the display (Nyquist frequency).

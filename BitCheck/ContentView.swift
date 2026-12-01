@@ -518,33 +518,42 @@ final class SpectrogramWindowManager: NSObject, NSWindowDelegate {
     }
 }
 
-private nonisolated enum SpectrogramRenderer {
-    static func render(fileURL: URL, maxSeconds: Int? = nil) throws -> SpectrogramRenderOutput {
+nonisolated enum SpectrogramRenderer {
+    static let fftLength = 2048
+    static let hopLength = 512
+    static let maxDisplayHeight = 320
+    /// Upper bound on image width. Longer inputs merge consecutive FFT frames
+    /// into one display column, so image memory no longer grows with duration.
+    static let maxDisplayColumns = 4096
+    /// Frames decoded per read, so the whole stream is never held in memory.
+    static let decodeChunkFrames: AVAudioFrameCount = 65_536
+
+    static func render(
+        fileURL: URL,
+        maxSeconds: Int? = nil,
+        maxColumns: Int = maxDisplayColumns
+    ) throws -> SpectrogramRenderOutput {
         let file = try AVAudioFile(forReading: fileURL)
         let format = file.processingFormat
         let sampleRate = Int(format.sampleRate.rounded())
         guard sampleRate > 0 else { throw SpectrogramError.invalidSampleRate }
 
-        let safetyMaxFrames = AVAudioFramePosition(UInt32.max)
         let requestedMaxFrames: AVAudioFramePosition = {
             guard let maxSeconds else { return file.length }
             return AVAudioFramePosition(sampleRate * maxSeconds)
         }()
-        let framesToRead = AVAudioFrameCount(min(file.length, min(safetyMaxFrames, requestedMaxFrames)))
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: framesToRead) else {
+        let framesToRead = Int(max(0, min(file.length, requestedMaxFrames)))
+        guard framesToRead > 0 else { throw SpectrogramError.noAudioData }
+        guard framesToRead > fftLength else { throw SpectrogramError.notEnoughSamples }
+
+        let expectedTimeBins = 1 + ((framesToRead - fftLength) / hopLength)
+        let columns = max(1, min(maxColumns, expectedTimeBins))
+        let freqBins = fftLength / 2
+        let displayHeight = min(maxDisplayHeight, freqBins)
+
+        guard let chunk = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: decodeChunkFrames) else {
             throw SpectrogramError.bufferCreationFailed
         }
-        try file.read(into: buffer, frameCount: framesToRead)
-        guard buffer.frameLength > 0 else { throw SpectrogramError.noAudioData }
-
-        let samples = try extractChannelData(from: buffer)
-        let fftLength = 2048
-        let hopLength = 512
-        guard samples.count > fftLength else { throw SpectrogramError.notEnoughSamples }
-        let timeBins = 1 + ((samples.count - fftLength) / hopLength)
-        let freqBins = fftLength / 2
-        let displayHeight = min(320, freqBins)
-        let durationSeconds = Double(buffer.frameLength) / Double(sampleRate)
 
         var hannWindow = [Float](repeating: 0, count: fftLength)
         vDSP_hann_window(&hannWindow, vDSP_Length(fftLength), Int32(vDSP_HANN_NORM))
@@ -553,134 +562,226 @@ private nonisolated enum SpectrogramRenderer {
             throw SpectrogramError.fftSetupFailed
         }
 
-        var real = [Float](repeating: 0, count: freqBins)
-        var imag = [Float](repeating: 0, count: freqBins)
-        var magnitudes = [Float](repeating: 0, count: freqBins)
-        var logIntensities = [Float](repeating: 0, count: timeBins * displayHeight)
-        var linearIntensities = [Float](repeating: 0, count: timeBins * displayHeight)
+        // Row → FFT bin lookups for both frequency scales.
         let nyquistHz = Double(sampleRate) / 2.0
         let minFreqHz = 20.0
         let logMin = log(minFreqHz)
         let logMax = log(nyquistHz)
-
-        for frame in 0..<timeBins {
-            let start = frame * hopLength
-            let end = start + fftLength
-            var windowed = Array(samples[start..<end])
-            vDSP.multiply(windowed, hannWindow, result: &windowed)
-
-            real.withUnsafeMutableBufferPointer { realPointer in
-                imag.withUnsafeMutableBufferPointer { imagPointer in
-                    guard let realBase = realPointer.baseAddress, let imagBase = imagPointer.baseAddress else { return }
-                    var split = DSPSplitComplex(realp: realBase, imagp: imagBase)
-                    windowed.withUnsafeBufferPointer { windowedPtr in
-                        windowedPtr.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: freqBins) { complexPtr in
-                            vDSP_ctoz(complexPtr, 2, &split, 1, vDSP_Length(freqBins))
-                        }
-                    }
-                    fft.forward(input: split, output: &split)
-                    vDSP_zvabs(&split, 1, &magnitudes, 1, vDSP_Length(freqBins))
-                }
-            }
-
-            // Reference level: expected peak magnitude for a full-scale sine through a Hann window
-            // equals N/4 (where N = fftLength). Dividing normalises to dBFS so 0 dBFS → white.
-            let refLevel = Double(fftLength / 4)
-
-            // Log-scale image (20 Hz → Nyquist, logarithmic)
-            for y in 0..<displayHeight {
-                let freqHz = exp(logMin + (logMax - logMin) * Double(y) / Double(max(displayHeight - 1, 1)))
-                let bin = max(0, min(freqBins - 1, Int((freqHz / nyquistHz * Double(freqBins - 1)).rounded())))
-                let dbFS = 20.0 * log10(Double(max(magnitudes[bin], 1.0e-12)) / refLevel)
-                let normalized = Float(max(0.0, min(1.0, (dbFS + 120.0) / 120.0)))
-                logIntensities[(y * timeBins) + frame] = normalized
-            }
-
-            // Linear-scale image (0 Hz → Nyquist, linear)
-            for y in 0..<displayHeight {
-                let bin = max(0, min(freqBins - 1, Int((Double(y) / Double(max(displayHeight - 1, 1)) * Double(freqBins - 1)).rounded())))
-                let dbFS = 20.0 * log10(Double(max(magnitudes[bin], 1.0e-12)) / refLevel)
-                let normalized = Float(max(0.0, min(1.0, (dbFS + 120.0) / 120.0)))
-                linearIntensities[(y * timeBins) + frame] = normalized
-            }
+        let rowSpan = Double(max(displayHeight - 1, 1))
+        let logBins: [Int] = (0..<displayHeight).map { y in
+            let freqHz = exp(logMin + (logMax - logMin) * Double(y) / rowSpan)
+            return max(0, min(freqBins - 1, Int((freqHz / nyquistHz * Double(freqBins - 1)).rounded())))
+        }
+        let linearBins: [Int] = (0..<displayHeight).map { y in
+            max(0, min(freqBins - 1, Int((Double(y) / rowSpan * Double(freqBins - 1)).rounded())))
         }
 
+        let logPixels = try PixelBuffer(width: columns, height: displayHeight)
+        let linearPixels = try PixelBuffer(width: columns, height: displayHeight)
+
+        var samples = [Float]()
+        samples.reserveCapacity(fftLength + Int(decodeChunkFrames))
+        var converted = [Float](repeating: 0, count: Int(decodeChunkFrames))
+        var windowed = [Float](repeating: 0, count: fftLength)
+        var real = [Float](repeating: 0, count: freqBins)
+        var imag = [Float](repeating: 0, count: freqBins)
+        var magnitudes = [Float](repeating: 0, count: freqBins)
+        var columnPeak = [Float](repeating: 0, count: freqBins)
+        var intensities = [Float](repeating: 0, count: freqBins)
+
+        var frameIndex = 0
+        var currentColumn = -1
+        var lastWrittenColumn = -1
+        var framesRead = 0
+
+        func flushColumn() {
+            guard currentColumn >= 0 else { return }
+            normalise(peak: columnPeak, into: &intensities)
+            for y in 0..<displayHeight {
+                logPixels.set(x: currentColumn, y: y, intensity: intensities[logBins[y]])
+                linearPixels.set(x: currentColumn, y: y, intensity: intensities[linearBins[y]])
+            }
+            lastWrittenColumn = currentColumn
+        }
+
+        while framesRead < framesToRead {
+            let remaining = AVAudioFrameCount(min(Int(decodeChunkFrames), framesToRead - framesRead))
+            try file.read(into: chunk, frameCount: remaining)
+            let decoded = Int(chunk.frameLength)
+            if decoded == 0 { break }
+            framesRead += decoded
+            try firstChannel(of: chunk, into: &converted)
+            samples.append(contentsOf: converted[0..<decoded])
+
+            var offset = 0
+            while offset + fftLength <= samples.count, frameIndex < expectedTimeBins {
+                samples.withUnsafeBufferPointer { samplePointer in
+                    vDSP_vmul(samplePointer.baseAddress! + offset, 1, hannWindow, 1, &windowed, 1, vDSP_Length(fftLength))
+                }
+                real.withUnsafeMutableBufferPointer { realPointer in
+                    imag.withUnsafeMutableBufferPointer { imagPointer in
+                        guard let realBase = realPointer.baseAddress, let imagBase = imagPointer.baseAddress else { return }
+                        var split = DSPSplitComplex(realp: realBase, imagp: imagBase)
+                        windowed.withUnsafeBufferPointer { windowedPtr in
+                            windowedPtr.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: freqBins) { complexPtr in
+                                vDSP_ctoz(complexPtr, 2, &split, 1, vDSP_Length(freqBins))
+                            }
+                        }
+                        fft.forward(input: split, output: &split)
+                        vDSP_zvabs(&split, 1, &magnitudes, 1, vDSP_Length(freqBins))
+                    }
+                }
+
+                // Frames map evenly onto columns; each column keeps the
+                // per-bin maximum magnitude of the frames it covers.
+                let column = min(columns - 1, (frameIndex * columns) / expectedTimeBins)
+                if column != currentColumn {
+                    flushColumn()
+                    currentColumn = column
+                    columnPeak.withUnsafeMutableBufferPointer { peak in
+                        peak.baseAddress!.update(from: magnitudes, count: freqBins)
+                    }
+                } else {
+                    vDSP.maximum(columnPeak, magnitudes, result: &columnPeak)
+                }
+                frameIndex += 1
+                offset += hopLength
+            }
+            samples.removeFirst(offset)
+        }
+        flushColumn()
+
+        guard framesRead > 0 else { throw SpectrogramError.noAudioData }
+        guard lastWrittenColumn >= 0 else { throw SpectrogramError.notEnoughSamples }
+        // A container that over-reports its length leaves trailing columns
+        // empty; crop them rather than draw a blank band.
+        let width = lastWrittenColumn + 1
         return SpectrogramRenderOutput(
-            logImage: try makeImage(intensities: logIntensities, width: timeBins, height: displayHeight),
-            linearImage: try makeImage(intensities: linearIntensities, width: timeBins, height: displayHeight),
+            logImage: try logPixels.makeImage(width: width),
+            linearImage: try linearPixels.makeImage(width: width),
             sampleRateHz: sampleRate,
-            durationSeconds: durationSeconds
+            durationSeconds: Double(framesRead) / Double(sampleRate)
         )
     }
 
-    private static func extractChannelData(from buffer: AVAudioPCMBuffer) throws -> [Float] {
+    /// Converts per-bin peak magnitudes to 0…1 display intensity over −120…0 dBFS.
+    /// The reference is the peak magnitude of a full-scale sine through a Hann
+    /// window, N/4 (N = fftLength), so 0 dBFS maps to white.
+    private static func normalise(peak: [Float], into intensities: inout [Float]) {
+        var floor: Float = 1.0e-12
+        var reference = Float(fftLength / 4)
+        var scale: Float = 1.0 / 120.0
+        var offset: Float = 1.0
+        var low: Float = 0
+        var high: Float = 1
+        let count = vDSP_Length(peak.count)
+        intensities.withUnsafeMutableBufferPointer { buffer in
+            let values = buffer.baseAddress!
+            vDSP_vthr(peak, 1, &floor, values, 1, count)
+            vDSP_vdbcon(values, 1, &reference, values, 1, count, 1)
+            vDSP_vsmsa(values, 1, &scale, &offset, values, 1, count)
+            vDSP_vclip(values, 1, &low, &high, values, 1, count)
+        }
+    }
+
+    private static func firstChannel(of buffer: AVAudioPCMBuffer, into output: inout [Float]) throws {
         let frameCount = Int(buffer.frameLength)
+        let length = vDSP_Length(frameCount)
         switch buffer.format.commonFormat {
         case .pcmFormatFloat32:
             guard let channels = buffer.floatChannelData else { throw SpectrogramError.noAudioData }
-            return Array(UnsafeBufferPointer(start: channels[0], count: frameCount))
+            output.withUnsafeMutableBufferPointer { $0.baseAddress!.update(from: channels[0], count: frameCount) }
         case .pcmFormatInt16:
             guard let channels = buffer.int16ChannelData else { throw SpectrogramError.noAudioData }
-            return (0..<frameCount).map { Float(channels[0][$0]) / Float(Int16.max) }
+            var divisor = Float(Int16.max)
+            output.withUnsafeMutableBufferPointer { destination in
+                vDSP_vflt16(channels[0], 1, destination.baseAddress!, 1, length)
+                vDSP_vsdiv(destination.baseAddress!, 1, &divisor, destination.baseAddress!, 1, length)
+            }
         case .pcmFormatInt32:
             guard let channels = buffer.int32ChannelData else { throw SpectrogramError.noAudioData }
-            return (0..<frameCount).map { Float(channels[0][$0]) / Float(Int32.max) }
+            var divisor = Float(Int32.max)
+            output.withUnsafeMutableBufferPointer { destination in
+                vDSP_vflt32(channels[0], 1, destination.baseAddress!, 1, length)
+                vDSP_vsdiv(destination.baseAddress!, 1, &divisor, destination.baseAddress!, 1, length)
+            }
         default:
             throw SpectrogramError.unsupportedPCMFormat
         }
     }
 
-    private static func makeImage(intensities: [Float], width: Int, height: Int) throws -> NSImage {
-        var pixels = [UInt8](repeating: 0, count: width * height * 4)
-        for y in 0..<height {
-            for x in 0..<width {
-                let value = intensities[(y * width) + x]
-                let colour = colourMap(value)
-                let offset = ((y * width) + x) * 4
-                // Alpha fades near-silence to transparent; fully opaque at value >= 0.1 (≈ −108 dBFS)
-                let alpha = min(1.0, value * 10.0)
-                // Premultiply RGB by alpha for correct compositing
-                pixels[offset] = UInt8((Float(colour.r) * alpha).rounded())
-                pixels[offset + 1] = UInt8((Float(colour.g) * alpha).rounded())
-                pixels[offset + 2] = UInt8((Float(colour.b) * alpha).rounded())
-                pixels[offset + 3] = UInt8((alpha * 255.0).rounded())
+    /// One RGBA image's pixels. The bytes are handed to Core Graphics without a
+    /// copy, so each finished image owns the only full-size buffer.
+    private final class PixelBuffer {
+        private let data: NSMutableData
+        private let bytes: UnsafeMutablePointer<UInt8>
+        private let capacityWidth: Int
+        private let height: Int
+
+        init(width: Int, height: Int) throws {
+            guard let data = NSMutableData(length: width * height * 4) else {
+                throw SpectrogramError.imageCreationFailed
             }
+            self.data = data
+            self.bytes = data.mutableBytes.assumingMemoryBound(to: UInt8.self)
+            self.capacityWidth = width
+            self.height = height
         }
 
-        let data = Data(pixels)
-        guard let provider = CGDataProvider(data: data as CFData) else { throw SpectrogramError.imageCreationFailed }
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        guard
-            let cgImage = CGImage(
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bitsPerPixel: 32,
-                bytesPerRow: width * 4,
-                space: colorSpace,
-                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                provider: provider,
-                decode: nil,
-                shouldInterpolate: false,
-                intent: .defaultIntent
-            )
-        else {
-            throw SpectrogramError.imageCreationFailed
+        func set(x: Int, y: Int, intensity value: Float) {
+            let colour = SpectrogramRenderer.colourMap(value)
+            let offset = ((y * capacityWidth) + x) * 4
+            // Alpha fades near-silence to transparent; fully opaque at value >= 0.1 (≈ −108 dBFS).
+            let alpha = min(1.0, value * 10.0)
+            // Premultiply RGB by alpha for correct compositing.
+            bytes[offset] = UInt8((Float(colour.r) * alpha).rounded())
+            bytes[offset + 1] = UInt8((Float(colour.g) * alpha).rounded())
+            bytes[offset + 2] = UInt8((Float(colour.b) * alpha).rounded())
+            bytes[offset + 3] = UInt8((alpha * 255.0).rounded())
         }
-        return NSImage(cgImage: cgImage, size: NSSize(width: width, height: height))
+
+        func makeImage(width: Int) throws -> NSImage {
+            if width < capacityWidth {
+                // Compact rows in place to the cropped stride.
+                for y in 1..<height {
+                    memmove(bytes + (y * width * 4), bytes + (y * capacityWidth * 4), width * 4)
+                }
+                data.length = width * height * 4
+            }
+            guard let provider = CGDataProvider(data: data as CFData) else { throw SpectrogramError.imageCreationFailed }
+            guard
+                let cgImage = CGImage(
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bitsPerPixel: 32,
+                    bytesPerRow: width * 4,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                    provider: provider,
+                    decode: nil,
+                    shouldInterpolate: false,
+                    intent: .defaultIntent
+                )
+            else {
+                throw SpectrogramError.imageCreationFailed
+            }
+            return NSImage(cgImage: cgImage, size: NSSize(width: width, height: height))
+        }
     }
 
-    private static func colourMap(_ value: Float) -> (r: UInt8, g: UInt8, b: UInt8) {
+    // Heat palette: black (-120 dB) → dark purple → orange → yellow → white (0 dB)
+    private static let colourStops: [(pos: Float, r: Float, g: Float, b: Float)] = [
+        (0.000,   0,   0,   0),   // black
+        (0.333,  88,   0,  88),   // dark purple
+        (0.556, 255, 100,   0),   // orange
+        (0.778, 255, 255,   0),   // yellow
+        (1.000, 255, 255, 255),   // white
+    ]
+
+    fileprivate static func colourMap(_ value: Float) -> (r: UInt8, g: UInt8, b: UInt8) {
         let v = max(0.0, min(1.0, value))
-        // Heat palette: black (-120 dB) → dark purple → orange → yellow → white (0 dB)
-        typealias Stop = (pos: Float, r: Float, g: Float, b: Float)
-        let stops: [Stop] = [
-            (0.000,   0,   0,   0),   // black
-            (0.333,  88,   0,  88),   // dark purple
-            (0.556, 255, 100,   0),   // orange
-            (0.778, 255, 255,   0),   // yellow
-            (1.000, 255, 255, 255),   // white
-        ]
+        let stops = colourStops
         var lo = stops[0]
         var hi = stops[stops.count - 1]
         for i in 0..<(stops.count - 1) where v >= stops[i].pos && v <= stops[i + 1].pos {
@@ -697,7 +798,7 @@ private nonisolated enum SpectrogramRenderer {
     }
 }
 
-private struct SpectrogramRenderOutput {
+struct SpectrogramRenderOutput {
     let logImage: NSImage
     let linearImage: NSImage
     let sampleRateHz: Int
