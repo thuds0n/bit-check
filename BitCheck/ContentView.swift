@@ -1270,7 +1270,11 @@ final class ValidationViewModel: ObservableObject {
             "clipped_samples",
             "clipping_ratio",
             "peak_amplitude",
-            "longest_silence_seconds"
+            "longest_silence_seconds",
+            "clipped_runs",
+            "true_peak_dbtp",
+            "true_peak_overs",
+            "integrity_findings"
         ]
         var lines = [header.map(Self.csvEscape).joined(separator: ",")]
         for sample in trainingSamples {
@@ -1319,6 +1323,10 @@ final class ValidationViewModel: ObservableObject {
             row.append(technical.map { String(format: "%.9f", $0.clippingRatio) } ?? "")
             row.append(technical.map { String(format: "%.6f", $0.peakAmplitude) } ?? "")
             row.append(technical.map { String(format: "%.6f", $0.longestSilenceSeconds) } ?? "")
+            row.append(technical.map { String($0.clippedRuns) } ?? "")
+            row.append(technical?.truePeakDBTP.map { String(format: "%.3f", $0) } ?? "")
+            row.append(technical.map { String($0.truePeakOvers) } ?? "")
+            row.append(technical?.findingKeys ?? "")
             lines.append(row.map(Self.csvEscape).joined(separator: ","))
         }
         return lines.joined(separator: "\n")
@@ -1354,124 +1362,9 @@ nonisolated enum NativeTrueBitrateAnalyzer {
     }
 
     static func inspectStreamIntegrity(file: URL) -> StreamIntegrityEvidence {
+        let audioFile: AVAudioFile
         do {
-            let audioFile = try AVAudioFile(forReading: file)
-            let format = audioFile.processingFormat
-            let sampleRate = format.sampleRate
-            guard sampleRate > 0 else {
-                return StreamIntegrityEvidence(
-                    declaredFrames: audioFile.length,
-                    decodedFrames: 0,
-                    sampleRate: sampleRate,
-                    channelCount: Int(format.channelCount),
-                    clippedSamples: 0,
-                    longestSilentFrames: 0,
-                    peakAmplitude: 0,
-                    readError: "Unsupported sample rate"
-                )
-            }
-
-            let declaredFrames = max(0, audioFile.length)
-            let chunkFrames: AVAudioFrameCount = 32_768
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkFrames) else {
-                return StreamIntegrityEvidence(
-                    declaredFrames: declaredFrames,
-                    decodedFrames: 0,
-                    sampleRate: sampleRate,
-                    channelCount: Int(format.channelCount),
-                    clippedSamples: 0,
-                    longestSilentFrames: 0,
-                    peakAmplitude: 0,
-                    readError: "Failed to allocate integrity buffer"
-                )
-            }
-
-            var decodedFrames: AVAudioFramePosition = 0
-            var clippedSamples: Int64 = 0
-            var currentSilentFrames: AVAudioFramePosition = 0
-            var longestSilentFrames: AVAudioFramePosition = 0
-            var peakAmplitude: Float = 0
-            var readError: String?
-
-            while declaredFrames == 0 || decodedFrames < declaredFrames {
-                if Task.isCancelled {
-                    readError = "Cancelled"
-                    break
-                }
-                let requestedFrames: AVAudioFrameCount
-                if declaredFrames == 0 {
-                    requestedFrames = chunkFrames
-                } else {
-                    requestedFrames = AVAudioFrameCount(
-                        min(AVAudioFramePosition(chunkFrames), declaredFrames - decodedFrames)
-                    )
-                }
-
-                do {
-                    try audioFile.read(into: buffer, frameCount: requestedFrames)
-                } catch {
-                    readError = error.localizedDescription
-                    break
-                }
-
-                guard buffer.frameLength > 0 else { break }
-                let channels = try extractChannelData(from: buffer)
-                let frameCount = Int(buffer.frameLength)
-                var framePeaks = [Float](repeating: 0, count: frameCount)
-                var magnitudes = [Float](repeating: 0, count: frameCount)
-                var thresholdFlags = [Float](repeating: 0, count: frameCount)
-                var clippingThreshold: Float = 0.999
-                var marker: Float = 1
-
-                for channel in channels {
-                    vDSP_vabs(channel, 1, &magnitudes, 1, vDSP_Length(frameCount))
-                    vDSP_vmax(
-                        framePeaks,
-                        1,
-                        magnitudes,
-                        1,
-                        &framePeaks,
-                        1,
-                        vDSP_Length(frameCount)
-                    )
-                    vDSP_vthrsc(
-                        magnitudes,
-                        1,
-                        &clippingThreshold,
-                        &marker,
-                        &thresholdFlags,
-                        1,
-                        vDSP_Length(frameCount)
-                    )
-                    var signedSum: Float = 0
-                    vDSP_sve(thresholdFlags, 1, &signedSum, vDSP_Length(frameCount))
-                    clippedSamples += Int64(((signedSum + Float(frameCount)) * 0.5).rounded())
-                }
-
-                var bufferPeak: Float = 0
-                vDSP_maxv(framePeaks, 1, &bufferPeak, vDSP_Length(frameCount))
-                peakAmplitude = max(peakAmplitude, bufferPeak)
-                for framePeak in framePeaks {
-                    if framePeak < 0.001 {
-                        currentSilentFrames += 1
-                        longestSilentFrames = max(longestSilentFrames, currentSilentFrames)
-                    } else {
-                        currentSilentFrames = 0
-                    }
-                }
-                decodedFrames += AVAudioFramePosition(buffer.frameLength)
-            }
-
-            return StreamIntegrityEvidence(
-                declaredFrames: declaredFrames,
-                decodedFrames: decodedFrames,
-                sampleRate: sampleRate,
-                channelCount: Int(format.channelCount),
-                clippedSamples: clippedSamples,
-                longestSilentFrames: longestSilentFrames,
-                peakAmplitude: peakAmplitude,
-                readError: readError
-            )
+            audioFile = try AVAudioFile(forReading: file)
         } catch {
             return StreamIntegrityEvidence(
                 declaredFrames: 0,
@@ -1481,8 +1374,270 @@ nonisolated enum NativeTrueBitrateAnalyzer {
                 clippedSamples: 0,
                 longestSilentFrames: 0,
                 peakAmplitude: 0,
-                readError: error.localizedDescription
+                readError: error.localizedDescription,
+                openFailed: true
             )
+        }
+
+        let format = audioFile.processingFormat
+        let sampleRate = format.sampleRate
+        let channelCount = Int(format.channelCount)
+        let declaredFrames = max(0, audioFile.length)
+        let chunkFrames: AVAudioFrameCount = 32_768
+        guard sampleRate > 0, channelCount > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkFrames) else {
+            return StreamIntegrityEvidence(
+                declaredFrames: declaredFrames,
+                decodedFrames: 0,
+                sampleRate: sampleRate,
+                channelCount: channelCount,
+                clippedSamples: 0,
+                longestSilentFrames: 0,
+                peakAmplitude: 0,
+                readError: sampleRate > 0 ? "Failed to allocate integrity buffer" : "Unsupported sample rate"
+            )
+        }
+
+        let thresholds = StreamIntegrityEvidence.Thresholds.self
+        var decodedFrames: AVAudioFramePosition = 0
+        var clippedSamples: Int64 = 0
+        var clippedRuns: Int64 = 0
+        var clippedRunSamples: Int64 = 0
+        var openRunLengths = [Int64](repeating: 0, count: channelCount)
+        var truePeak = TruePeakAccumulator(channelCount: channelCount)
+        var currentSilentFrames: AVAudioFramePosition = 0
+        var longestSilentFrames: AVAudioFramePosition = 0
+        var peakAmplitude: Float = 0
+        var readError: String?
+        var reachedEndOfFileEarly = false
+        var cancelled = false
+
+        while declaredFrames == 0 || decodedFrames < declaredFrames {
+            if Task.isCancelled {
+                cancelled = true
+                break
+            }
+            let requestedFrames: AVAudioFrameCount
+            if declaredFrames == 0 {
+                requestedFrames = chunkFrames
+            } else {
+                requestedFrames = AVAudioFrameCount(
+                    min(AVAudioFramePosition(chunkFrames), declaredFrames - decodedFrames)
+                )
+            }
+
+            do {
+                try audioFile.read(into: buffer, frameCount: requestedFrames)
+            } catch {
+                // Core Audio reports the end of the decodable stream as an
+                // end-of-file status rather than a zero-length read. Before the
+                // declared length that is shortfall evidence, not a decode error.
+                if isEndOfFile(error) {
+                    reachedEndOfFileEarly = declaredFrames > 0
+                } else {
+                    readError = error.localizedDescription
+                }
+                break
+            }
+
+            guard buffer.frameLength > 0 else { break }
+            let channels: [[Float]]
+            do {
+                channels = try extractChannelData(from: buffer)
+            } catch {
+                readError = error.localizedDescription
+                break
+            }
+            let frameCount = Int(buffer.frameLength)
+            var framePeaks = [Float](repeating: 0, count: frameCount)
+            var magnitudes = [Float](repeating: 0, count: frameCount)
+
+            for (channelIndex, channel) in channels.enumerated() {
+                vDSP_vabs(channel, 1, &magnitudes, 1, vDSP_Length(frameCount))
+                vDSP_vmax(framePeaks, 1, magnitudes, 1, &framePeaks, 1, vDSP_Length(frameCount))
+                let fullScale = countMagnitudes(magnitudes, atLeast: thresholds.clippingLevel)
+                clippedSamples += fullScale
+                if fullScale > 0 || openRunLengths[channelIndex] > 0 {
+                    accumulateClippedRuns(
+                        magnitudes,
+                        openRunLength: &openRunLengths[channelIndex],
+                        runs: &clippedRuns,
+                        runSamples: &clippedRunSamples
+                    )
+                }
+                truePeak.add(channel: channel, magnitudes: magnitudes, channelIndex: channelIndex)
+            }
+
+            var bufferPeak: Float = 0
+            vDSP_maxv(framePeaks, 1, &bufferPeak, vDSP_Length(frameCount))
+            peakAmplitude = max(peakAmplitude, bufferPeak)
+            for framePeak in framePeaks {
+                if framePeak < thresholds.silenceLevel {
+                    currentSilentFrames += 1
+                    longestSilentFrames = max(longestSilentFrames, currentSilentFrames)
+                } else {
+                    currentSilentFrames = 0
+                }
+            }
+            decodedFrames += AVAudioFramePosition(buffer.frameLength)
+        }
+
+        for openRun in openRunLengths where openRun >= thresholds.clippedRunMinimumSamples {
+            clippedRuns += 1
+            clippedRunSamples += openRun
+        }
+
+        return StreamIntegrityEvidence(
+            declaredFrames: declaredFrames,
+            decodedFrames: decodedFrames,
+            sampleRate: sampleRate,
+            channelCount: channelCount,
+            clippedSamples: clippedSamples,
+            longestSilentFrames: longestSilentFrames,
+            peakAmplitude: peakAmplitude,
+            readError: readError,
+            reachedEndOfFileEarly: reachedEndOfFileEarly,
+            cancelled: cancelled,
+            clippedRuns: clippedRuns,
+            clippedRunSamples: clippedRunSamples,
+            truePeakAmplitude: truePeak.peak,
+            truePeakOvers: truePeak.overs
+        )
+    }
+
+    /// `eofErr` (-39) from `AVAudioFile.read(into:)`.
+    private static func isEndOfFile(_ error: Error) -> Bool {
+        let error = error as NSError
+        return error.domain == NSOSStatusErrorDomain && error.code == -39
+    }
+
+    /// Counts values in a non-negative magnitude vector at or above `threshold`.
+    /// `vDSP_vthrsc` maps each value to +1 or -1, so the sum is `2 × count − n`.
+    static func countMagnitudes(_ magnitudes: [Float], atLeast threshold: Float) -> Int64 {
+        let count = magnitudes.count
+        guard count > 0 else { return 0 }
+        var flags = [Float](repeating: 0, count: count)
+        var level = threshold
+        var marker: Float = 1
+        vDSP_vthrsc(magnitudes, 1, &level, &marker, &flags, 1, vDSP_Length(count))
+        var signedSum: Float = 0
+        vDSP_sve(flags, 1, &signedSum, vDSP_Length(count))
+        return Int64(((signedSum + Float(count)) * 0.5).rounded())
+    }
+
+    /// Counts runs of at least `clippedRunMinimumSamples` consecutive
+    /// full-scale samples. `openRunLength` carries a run across chunk
+    /// boundaries; the caller closes it after the last chunk.
+    static func accumulateClippedRuns(
+        _ magnitudes: [Float],
+        openRunLength: inout Int64,
+        runs: inout Int64,
+        runSamples: inout Int64
+    ) {
+        let level = StreamIntegrityEvidence.Thresholds.clippingLevel
+        let minimum = StreamIntegrityEvidence.Thresholds.clippedRunMinimumSamples
+        var run = openRunLength
+        for magnitude in magnitudes {
+            if magnitude >= level {
+                run += 1
+            } else {
+                if run >= minimum {
+                    runs += 1
+                    runSamples += run
+                }
+                run = 0
+            }
+        }
+        openRunLength = run
+    }
+
+    /// Phase filters of a 4× polyphase interpolator for the true-peak
+    /// estimate. Phase `p` (1...3) evaluates the signal `p/4` of a sample past
+    /// the centre tap with a Hann-windowed sinc spanning ±6 input samples,
+    /// normalised to unit DC gain. Phase 0 is the input sample itself.
+    static let truePeakTapsPerPhase = 12
+    static let truePeakPhaseFilters: [[Float]] = {
+        let taps = truePeakTapsPerPhase
+        let halfSpan = Double(taps / 2)
+        return (1..<4).map { phase -> [Float] in
+            let offset = Double(phase) / 4
+            var filter = (0..<taps).map { tap -> Double in
+                let t = Double(tap - (taps / 2 - 1)) - offset
+                let sinc = t == 0 ? 1 : sin(Double.pi * t) / (Double.pi * t)
+                let window = 0.5 * (1 + cos(Double.pi * t / halfSpan))
+                return sinc * window
+            }
+            let gain = filter.reduce(0, +)
+            filter = filter.map { $0 / gain }
+            return filter.map(Float.init)
+        }
+    }()
+
+    /// The largest absolute gain any phase filter can apply, which bounds how
+    /// far an interpolated value can exceed the input peak.
+    static let truePeakFilterBound: Float = truePeakPhaseFilters
+        .map { $0.reduce(0) { $0 + abs($1) } }
+        .max() ?? 1
+
+    /// Streams the 4× oversampled peak and the count of oversampled points
+    /// above 0 dBTP across decode chunks. Each channel keeps the last
+    /// `taps − 1` input samples so interpolation is continuous across chunk
+    /// boundaries. A chunk is skipped when its input peak times the filter
+    /// bound can neither raise the running peak nor exceed 0 dBTP.
+    nonisolated struct TruePeakAccumulator {
+        private(set) var peak: Float = 0
+        private(set) var overs: Int64 = 0
+        private var histories: [[Float]]
+        private var combined: [Float] = []
+        private var output: [Float] = []
+
+        init(channelCount: Int) {
+            histories = [[Float]](
+                repeating: [Float](repeating: 0, count: NativeTrueBitrateAnalyzer.truePeakTapsPerPhase - 1),
+                count: channelCount
+            )
+        }
+
+        mutating func add(channel: [Float], magnitudes: [Float], channelIndex: Int) {
+            let frameCount = channel.count
+            guard frameCount > 0, histories.indices.contains(channelIndex) else { return }
+            let overLevel = StreamIntegrityEvidence.Thresholds.truePeakOverLevel
+            let history = histories[channelIndex]
+
+            var samplePeak: Float = 0
+            vDSP_maxv(magnitudes, 1, &samplePeak, vDSP_Length(frameCount))
+            var historyPeak: Float = 0
+            vDSP_maxmgv(history, 1, &historyPeak, vDSP_Length(history.count))
+            peak = max(peak, samplePeak)
+            if samplePeak > overLevel {
+                overs += NativeTrueBitrateAnalyzer.countMagnitudes(magnitudes, atLeast: overLevel.nextUp)
+            }
+
+            combined.removeAll(keepingCapacity: true)
+            combined.append(contentsOf: history)
+            combined.append(contentsOf: channel)
+            histories[channelIndex] = Array(combined.suffix(history.count))
+
+            let bound = max(samplePeak, historyPeak) * NativeTrueBitrateAnalyzer.truePeakFilterBound
+            guard bound > peak || bound > overLevel else { return }
+
+            if output.count != frameCount {
+                output = [Float](repeating: 0, count: frameCount)
+            }
+            let taps = NativeTrueBitrateAnalyzer.truePeakTapsPerPhase
+            for filter in NativeTrueBitrateAnalyzer.truePeakPhaseFilters {
+                // Positive filter stride makes vDSP_conv a correlation:
+                // output[n] = Σ combined[n + k] · filter[k].
+                vDSP_conv(combined, 1, filter, 1, &output, 1, vDSP_Length(frameCount), vDSP_Length(taps))
+                var phasePeak: Float = 0
+                vDSP_maxmgv(output, 1, &phasePeak, vDSP_Length(frameCount))
+                peak = max(peak, phasePeak)
+                if phasePeak > overLevel {
+                    var phaseMagnitudes = [Float](repeating: 0, count: frameCount)
+                    vDSP_vabs(output, 1, &phaseMagnitudes, 1, vDSP_Length(frameCount))
+                    overs += NativeTrueBitrateAnalyzer.countMagnitudes(phaseMagnitudes, atLeast: overLevel.nextUp)
+                }
+            }
         }
     }
 
@@ -1501,7 +1656,8 @@ nonisolated enum NativeTrueBitrateAnalyzer {
                     bitrateMode: samples.bitrateMode,
                     features: nil,
                     cutoffHz: nil,
-                    verdict: nil
+                    verdict: nil,
+                    technicalEvidence: includeTechnicalEvidence ? inspectStreamIntegrity(file: file) : nil
                 )
             }
 
@@ -1509,10 +1665,10 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             let technicalEvidence = includeTechnicalEvidence ? inspectStreamIntegrity(file: file) : nil
             try Task.checkCancellation()
             let verdict: AnalysisVerdict
-            if let technicalEvidence, technicalEvidence.isTechnicallyDefective {
-                verdict = .technicallyDefective(
-                    reason: technicalEvidence.defectReason ?? "stream integrity failure"
-                )
+            // Only defect findings override the spectral verdict; warnings and
+            // informational findings travel with the result as evidence.
+            if let defectReason = technicalEvidence?.defectReason {
+                verdict = .technicallyDefective(reason: defectReason)
             } else {
                 verdict = estimate.verdict
             }
@@ -1543,17 +1699,33 @@ nonisolated enum NativeTrueBitrateAnalyzer {
                 verdict: nil
             )
         } catch {
+            // Spectral analysis failed. The full-stream pass still runs so the
+            // row can say why: unreadable, truncated, or failing to decode.
+            let technicalEvidence = includeTechnicalEvidence && !Task.isCancelled
+                ? inspectStreamIntegrity(file: file)
+                : nil
+            // A stream the system decoder cannot open or decode may still be a
+            // valid file, so it is not labelled defective.
+            let status: String
+            if let defect = technicalEvidence?.defects.first {
+                status = defect.kind == .unreadable
+                    ? "Could not decode — \(error.localizedDescription)"
+                    : AnalysisVerdict.technicallyDefective(reason: defect.summary).label
+            } else {
+                status = "Error: \(error.localizedDescription)"
+            }
             return RunResult(
                 success: false,
                 actualBitrate: "N/A",
                 frequency: "N/A",
                 confidence: "0%",
-                analysisStatus: "Error: \(error.localizedDescription)",
+                analysisStatus: status,
                 reportedBitrate: "N/A",
                 bitrateMode: "Unknown",
                 features: nil,
                 cutoffHz: nil,
-                verdict: nil
+                verdict: nil,
+                technicalEvidence: technicalEvidence
             )
         }
     }
@@ -3700,18 +3872,125 @@ nonisolated enum CodecProfile: Equatable {
     }
 }
 
+/// One integrity observation from the full-stream pass. Defects override the
+/// spectral verdict; warnings and informational findings are shown alongside
+/// it and never change it.
+nonisolated struct IntegrityFinding: Equatable, Sendable, Identifiable {
+    nonisolated enum Kind: String, Equatable, Sendable, CaseIterable {
+        /// The file could not be opened, or no audio decoded before an error.
+        /// The system decoder may simply not support a valid stream.
+        case unreadable
+        /// Decoding failed part-way through the stream.
+        case decodeFailure
+        /// The stream opened and decoded no frames.
+        case emptyStream
+        /// Fewer frames decoded than the container declares.
+        case durationShortfall
+        /// Runs of consecutive full-scale samples.
+        case clipping
+        /// The 4× oversampled signal exceeds 0 dBTP.
+        case interSamplePeaks
+        /// A long stretch below the silence level.
+        case longSilence
+    }
+
+    nonisolated enum Severity: Int, Comparable, Sendable {
+        case info = 0
+        case warning = 1
+        case defect = 2
+
+        static func < (lhs: Severity, rhs: Severity) -> Bool { lhs.rawValue < rhs.rawValue }
+
+        var label: String {
+            switch self {
+            case .info: return "Info"
+            case .warning: return "Warning"
+            case .defect: return "Defect"
+            }
+        }
+    }
+
+    let kind: Kind
+    let severity: Severity
+    /// Short name, e.g. "Truncated".
+    let title: String
+    /// Compact value for a table cell or verdict reason, e.g. "12.3 s missing".
+    let summary: String
+    /// One or two sentences with the measurement and the threshold it crossed.
+    let detail: String
+
+    var id: Kind { kind }
+}
+
 nonisolated struct StreamIntegrityEvidence: Equatable, Sendable {
+    /// Documented thresholds for every integrity finding. Values are chosen
+    /// from first principles and checked against the controlled corpus, where
+    /// none of the defect thresholds fires on an intact file.
+    nonisolated enum Thresholds {
+        /// A sample at or above this magnitude is full scale (−0.0087 dBFS).
+        /// Integer PCM peaks at 32767/32768 (−0.0003 dBFS), so this level
+        /// catches full scale at any bit depth with a small margin.
+        static let clippingLevel: Float = 0.999
+        /// Consecutive full-scale samples on one channel that make a clipping
+        /// event. One or two can be a legitimate peak; three or more form the
+        /// flat top of a waveform that was cut off.
+        static let clippedRunMinimumSamples: Int64 = 3
+        /// Clipping events that make clipping a warning. Fewer are informational.
+        static let clippingWarningEvents: Int64 = 10
+        /// 0 dBTP. Oversampled points above it would clip in a D/A converter,
+        /// a sample-rate converter, or a lossy encoder's decoder.
+        static let truePeakOverLevel: Float = 1.0
+        /// Oversampled points above 0 dBTP that make inter-sample peaks a
+        /// sustained warning. Fewer are informational.
+        static let truePeakWarningOvers: Int64 = 10
+        /// A duration shortfall must exceed this many seconds…
+        static let durationToleranceSeconds = 1.0
+        /// …and this fraction of the declared frames, so codec priming,
+        /// padding and estimated lengths do not count as truncation.
+        static let durationToleranceRatio = 0.005
+        /// A frame is silent when every channel is below this level (−60 dBFS).
+        static let silenceLevel: Float = 0.001
+        /// Silence at least this long is reported for information.
+        static let longSilenceSeconds = 10.0
+    }
+
     let declaredFrames: AVAudioFramePosition
     let decodedFrames: AVAudioFramePosition
     let sampleRate: Double
     let channelCount: Int
+    /// Samples at or above `Thresholds.clippingLevel`, in runs or not.
     let clippedSamples: Int64
     let longestSilentFrames: AVAudioFramePosition
     let peakAmplitude: Float
+    /// A non-end-of-file error that stopped opening or decoding.
     let readError: String?
+    /// The file could not be opened for reading at all.
+    var openFailed = false
+    /// Decoding reached end-of-file before the declared frame count.
+    var reachedEndOfFileEarly = false
+    /// The pass was cancelled; no finding is derived from partial evidence.
+    var cancelled = false
+    /// Runs of at least `Thresholds.clippedRunMinimumSamples` full-scale samples.
+    var clippedRuns: Int64 = 0
+    /// Samples inside those runs.
+    var clippedRunSamples: Int64 = 0
+    /// 4× oversampled peak magnitude (linear, 1.0 = 0 dBTP).
+    var truePeakAmplitude: Float = 0
+    /// Oversampled points, including input samples, above 0 dBTP.
+    var truePeakOvers: Int64 = 0
 
     var missingFrames: AVAudioFramePosition {
         max(0, declaredFrames - decodedFrames)
+    }
+
+    var declaredSeconds: Double {
+        guard sampleRate > 0 else { return 0 }
+        return Double(declaredFrames) / sampleRate
+    }
+
+    var decodedSeconds: Double {
+        guard sampleRate > 0 else { return 0 }
+        return Double(decodedFrames) / sampleRate
     }
 
     var shortfallSeconds: Double {
@@ -3730,46 +4009,172 @@ nonisolated struct StreamIntegrityEvidence: Equatable, Sendable {
         return Double(clippedSamples) / Double(decodedSamples)
     }
 
+    var clippedRunRatio: Double {
+        let decodedSamples = decodedFrames * AVAudioFramePosition(channelCount)
+        guard decodedSamples > 0 else { return 0 }
+        return Double(clippedRunSamples) / Double(decodedSamples)
+    }
+
     var longestSilenceSeconds: Double {
         guard sampleRate > 0 else { return 0 }
         return Double(longestSilentFrames) / sampleRate
     }
 
-    var defectReason: String? {
-        if let readError {
-            return "stream read failed: \(readError)"
-        }
-        if isDurationTruncated {
-            return String(format: "decoded duration is %.1f seconds short", shortfallSeconds)
-        }
-        return nil
+    var samplePeakDBFS: Double? {
+        peakAmplitude > 0 ? 20 * log10(Double(peakAmplitude)) : nil
     }
 
-    var summary: String {
-        if let defectReason {
-            return defectReason
-        }
-        return String(
-            format: "Clip %.3f%% · silence %.1fs",
-            clippingRatio * 100,
-            longestSilenceSeconds
-        )
+    var truePeakDBTP: Double? {
+        truePeakAmplitude > 0 ? 20 * log10(Double(truePeakAmplitude)) : nil
     }
 
-    private var isDurationTruncated: Bool {
-        guard declaredFrames > 0 else { return false }
+    var isDurationTruncated: Bool {
+        guard declaredFrames > 0, sampleRate > 0 else { return false }
         let toleranceFrames = max(
-            AVAudioFramePosition(sampleRate.rounded()),
-            AVAudioFramePosition((Double(declaredFrames) * 0.005).rounded())
+            AVAudioFramePosition((sampleRate * Thresholds.durationToleranceSeconds).rounded()),
+            AVAudioFramePosition((Double(declaredFrames) * Thresholds.durationToleranceRatio).rounded())
         )
         return missingFrames > toleranceFrames
     }
 
-    /// A full read error is always material. Frame-count shortfalls need to
-    /// exceed both normal codec padding and one second of programme material.
+    /// Every finding, most severe first.
+    var findings: [IntegrityFinding] {
+        guard !cancelled else { return [] }
+        var findings: [IntegrityFinding] = []
+
+        if openFailed || (readError != nil && decodedFrames == 0) {
+            findings.append(IntegrityFinding(
+                kind: .unreadable,
+                severity: .defect,
+                title: "Unreadable",
+                summary: "stream could not be decoded by the system decoder",
+                detail: openFailed
+                    ? "The file could not be opened for decoding: \(readError ?? "unknown error")."
+                    : "No audio decoded before an error: \(readError ?? "unknown error")."
+            ))
+            return findings
+        }
+
+        if let readError {
+            findings.append(IntegrityFinding(
+                kind: .decodeFailure,
+                severity: .defect,
+                title: "Decode failure",
+                summary: String(format: "decoding failed at %.1f s", decodedSeconds),
+                detail: String(
+                    format: "Decoding stopped after %.1f of %.1f declared seconds: %@.",
+                    decodedSeconds,
+                    declaredSeconds,
+                    readError
+                )
+            ))
+        } else if decodedFrames == 0 {
+            findings.append(IntegrityFinding(
+                kind: .emptyStream,
+                severity: .defect,
+                title: "Empty stream",
+                summary: "no audio frames",
+                detail: "The stream opened but contained no audio frames."
+            ))
+        } else if isDurationTruncated {
+            findings.append(IntegrityFinding(
+                kind: .durationShortfall,
+                severity: .defect,
+                title: "Truncated",
+                summary: String(format: "decoded duration is %.1f seconds short", shortfallSeconds),
+                detail: String(
+                    format: "The header declares %.1f s but only %.1f s decodes (%.1f%% missing)%@. "
+                        + "The stream is truncated or its header overstates the length.",
+                    declaredSeconds,
+                    decodedSeconds,
+                    shortfallRatio * 100,
+                    reachedEndOfFileEarly ? ", ending at end-of-file" : ""
+                )
+            ))
+        }
+
+        if clippedRuns > 0 {
+            let sustained = clippedRuns >= Thresholds.clippingWarningEvents
+            findings.append(IntegrityFinding(
+                kind: .clipping,
+                severity: sustained ? .warning : .info,
+                title: sustained ? "Clipping" : "Isolated clipping",
+                summary: "\(clippedRuns) clipped run\(clippedRuns == 1 ? "" : "s")",
+                detail: String(
+                    format: "%lld runs of %lld or more consecutive full-scale samples (%.4f%% of samples).",
+                    clippedRuns,
+                    Thresholds.clippedRunMinimumSamples,
+                    clippedRunRatio * 100
+                )
+            ))
+        }
+
+        if truePeakOvers > 0, let truePeakDBTP {
+            let sustained = truePeakOvers >= Thresholds.truePeakWarningOvers
+            findings.append(IntegrityFinding(
+                kind: .interSamplePeaks,
+                severity: sustained ? .warning : .info,
+                title: sustained ? "Inter-sample peaks" : "Isolated inter-sample peak",
+                summary: String(format: "true peak %+.1f dBTP", truePeakDBTP),
+                detail: String(
+                    format: "The 4× oversampled true peak is %+.2f dBTP against a %.2f dBFS sample peak; "
+                        + "%lld oversampled points exceed 0 dBTP and may clip on conversion or lossy encoding.",
+                    truePeakDBTP,
+                    samplePeakDBFS ?? -.infinity,
+                    truePeakOvers
+                )
+            ))
+        }
+
+        if longestSilenceSeconds >= Thresholds.longSilenceSeconds {
+            findings.append(IntegrityFinding(
+                kind: .longSilence,
+                severity: .info,
+                title: "Long silence",
+                summary: String(format: "%.0f s of silence", longestSilenceSeconds),
+                detail: String(
+                    format: "The longest run below −60 dBFS lasts %.1f s.",
+                    longestSilenceSeconds
+                )
+            ))
+        }
+
+        return findings.sorted { $0.severity > $1.severity }
+    }
+
+    /// `severity:kind` pairs separated by semicolons, e.g. `warning:clipping`,
+    /// for CSV export.
+    var findingKeys: String {
+        findings
+            .map { "\($0.severity.label.lowercased()):\($0.kind.rawValue)" }
+            .joined(separator: ";")
+    }
+
+    var defects: [IntegrityFinding] { findings.filter { $0.severity == .defect } }
+    var warnings: [IntegrityFinding] { findings.filter { $0.severity == .warning } }
+
+    /// The reason the spectral verdict is overridden, when any defect exists.
+    var defectReason: String? {
+        defects.first?.summary
+    }
+
     var isTechnicallyDefective: Bool {
-        if readError != nil { return true }
-        return isDurationTruncated
+        defectReason != nil
+    }
+
+    /// Compact text for the results table: defects, else warnings, else a
+    /// clean line with the true peak.
+    var summary: String {
+        if cancelled { return "Cancelled" }
+        let current = findings
+        let shown = current.filter { $0.severity == .defect }.isEmpty
+            ? current.filter { $0.severity == .warning }
+            : current.filter { $0.severity == .defect }
+        if !shown.isEmpty {
+            return shown.map { "\($0.title): \($0.summary)" }.joined(separator: " · ")
+        }
+        guard let truePeakDBTP else { return "No issues" }
+        return String(format: "No issues · TP %.1f dBTP", truePeakDBTP)
     }
 }
 
@@ -4002,6 +4407,12 @@ nonisolated struct RunResult: Sendable {
         self.cutoffHz = cutoffHz
         self.verdict = verdict
         self.technicalEvidence = technicalEvidence
+    }
+
+    /// Integrity findings from the full-stream pass, most severe first. Empty
+    /// when the pass did not run.
+    var integrityFindings: [IntegrityFinding] {
+        technicalEvidence?.findings ?? []
     }
 }
 

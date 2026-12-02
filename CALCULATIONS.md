@@ -567,27 +567,92 @@ CELT also fills under-allocated bands by folding lower-band spectral shape, whic
 
 ## Full-Stream Technical Evidence
 
-A default-on full-stream pass exposes raw evidence for technical-quality evaluation and can be disabled from the Analysis menu. It shares the bounded, cancellable batch scheduler with spectral analysis; cancellation is checked between decode chunks.
+A default-on full-stream pass decodes the whole stream, grades what it finds, and can be disabled from the Analysis menu. It shares the bounded, cancellable batch scheduler with spectral analysis. Cancellation is checked between decode chunks, and a cancelled pass reports no findings.
+
+### Measurements
 
 ```
 chunkFrames = 32768
+declaredFrames = container length reported by the decoder
 
-while decoded frames remain:
-    decode one PCM chunk for every channel
+while declaredFrames == 0 or decodedFrames < declaredFrames:
+    read min(chunkFrames, declaredFrames - decodedFrames) frames
+        end-of-file status (-39)  → stop; reachedEndOfFileEarly = declaredFrames > 0
+        any other error          → stop; readError = message
     decodedFrames += chunk.frameLength
-    peakAmplitude = max(peakAmplitude, max(abs(samples)))
-    clippedSamples += count(abs(sample) ≥ 0.999)
 
-    framePeak = maximum absolute sample across channels for each frame
-    longestSilentFrames = longest consecutive run where framePeak < 0.001  // below -60 dBFS
+    for each channel:
+        m = |x|
+        peakAmplitude   = max(peakAmplitude, max(m))
+        clippedSamples += count(m ≥ 0.999)
+        clippedRuns    += runs of ≥ 3 consecutive samples with m ≥ 0.999 (runs continue across chunks)
+        update true peak (below)
 
-clippingRatio        = clippedSamples / (decodedFrames × channelCount)
-longestSilence       = longestSilentFrames / sampleRate
-durationShortfall    = max(0, declaredFrames - decodedFrames) / sampleRate
-durationShortfallPct = max(0, declaredFrames - decodedFrames) / declaredFrames
+    framePeak = max |x| across channels for each frame
+    longestSilentFrames = longest run with framePeak < 0.001   // −60 dBFS
 ```
 
-A full-read error is technical defect evidence. A duration shortfall must exceed both one second and 0.5% of the declared frames to avoid normal codec padding. Either condition can override the spectral verdict. Clipping and silence are retained as measurements rather than converted directly into a defect verdict: both are programme-dependent, and the available composite labels do not reveal which user-configurable check produced them.
+Core Audio signals the end of the decodable stream with an end-of-file status, not a zero-length read. Before the declared length, that status is shortfall evidence and not a decode error.
+
+### True peak
+
+The true peak is estimated by 4× polyphase interpolation. Phase 0 is the input sample. Phases p = 1, 2, 3 evaluate the signal p/4 of a sample past each input sample with a 12-tap Hann-windowed sinc:
+
+```
+t_k(p)  = (k − 5) − p/4,             k = 0 … 11
+h_p[k]  = sinc(t_k) · ½(1 + cos(π t_k / 6)),   then normalised so Σ_k h_p[k] = 1
+y_p[n]  = Σ_k x[n + k] · h_p[k]      // vDSP_conv with a positive filter stride (correlation)
+
+truePeak       = max over phases 0…3 of |y|
+truePeakOvers  = count of |y| > 1.0 over phases 0…3      // points above 0 dBTP
+truePeakDBTP   = 20 · log₁₀(truePeak)
+```
+
+Each channel keeps its last 11 input samples, so interpolation is continuous across chunk boundaries. The stream starts from zeros, and the last five inter-sample positions are not evaluated. Let `B = max_p Σ_k |h_p[k]|` bound the filter gain. A chunk is skipped when `max(chunk peak, carried-history peak) · B` can neither raise the running true peak nor exceed 0 dBTP, so skipping never changes the result. A short windowed sinc slightly under-reads content close to Nyquist. A quarter-sample-rate sine sampled 45° off its crests is recovered within 0.25 dB.
+
+### Derived values
+
+```
+missingFrames        = max(0, declaredFrames − decodedFrames)
+shortfallSeconds     = missingFrames / sampleRate
+shortfallRatio       = missingFrames / declaredFrames
+clippingRatio        = clippedSamples / (decodedFrames × channelCount)
+clippedRunRatio      = clippedRunSamples / (decodedFrames × channelCount)
+longestSilence       = longestSilentFrames / sampleRate
+durationTruncated    = missingFrames > max(1.0 s × sampleRate, 0.005 × declaredFrames)
+```
+
+### Findings and thresholds
+
+Each finding has a severity. Defects override the spectral verdict with `technicallyDefective(reason:)`. Warnings and informational findings travel with the result and never change the verdict.
+
+| Finding | Severity | Trigger |
+|---------|----------|---------|
+| `unreadable` | defect | The file cannot be opened, or an error occurs before any frame decodes |
+| `decodeFailure` | defect | A non-end-of-file read error after at least one frame |
+| `emptyStream` | defect | The stream opens and decodes no frames without an error |
+| `durationShortfall` | defect | `durationTruncated`: the stream is truncated or its header overstates the length |
+| `clipping` | warning at ≥ 10 clipped runs, info at 1–9 | Runs of ≥ 3 consecutive samples at or above 0.999 (−0.0087 dBFS) on one channel |
+| `interSamplePeaks` | warning at ≥ 10 points above 0 dBTP, info at 1–9 | 4× oversampled points above 1.0 |
+| `longSilence` | info | Longest run below −60 dBFS lasts at least 10 s |
+
+Rationale:
+
+- **Full scale.** 0.999 sits just below integer full scale (32767/32768 = −0.0003 dBFS at 16 bits). It catches full scale at every bit depth without counting peaks limited to −0.1 dBFS.
+- **Clipping runs.** One or two full-scale samples can be a legitimate peak. Three or more consecutive samples form the flat top of a cut-off waveform. Clipping is a mastering property of the programme and not a stream defect, so it is never more than a warning. Clipping that was later scaled below full scale is not detected.
+- **Inter-sample peaks.** Points above 0 dBTP clip in a D/A converter, a sample-rate converter, or a lossy encoder's decoder. Ten points separate sustained overs from a single transient. Decoded lossy files can carry sample values above 1.0, which count as overs.
+- **Duration.** The shortfall must exceed both one second and 0.5% of the declared length. This leaves headroom for codec priming, padding and estimated lengths. A file whose decodable audio ends early, or whose header claims more frames than exist, ends at end-of-file before the declared length.
+- **Silence.** Long silence is common in hidden tracks and classical recordings, so it is informational only.
+
+Limits of what the system decoder exposes:
+
+- A header that understates the length is invisible, because decoding stops at the declared length.
+- Truncated WAV and ADTS files report a length derived from the bytes present, so they look intact.
+- An MP4 that has lost its sample tables cannot be opened and reports `unreadable`.
+
+When spectral analysis fails, the full-stream pass still runs and the result keeps no verdict. A truncation or decode failure found there gives the row the defect label. An `unreadable` stream reads "Could not decode" instead, because a valid stream can use features the system decoder does not support, such as the very small fixed FLAC block sizes some encoders write.
+
+Results expose the findings, most severe first, as `RunResult.integrityFindings`. Each finding carries a kind, a severity, a title, a compact summary, and a sentence of detail. The results table shows defects, else warnings, else `No issues · TP x dBTP`. CSV exports add `clipped_runs`, `true_peak_dbtp`, `true_peak_overs`, and `integrity_findings`, a list of `severity:kind` pairs separated by semicolons.
 
 ---
 
@@ -688,7 +753,7 @@ The estimate is converted into an explicit `AnalysisVerdict` rather than relying
 | `likelyTranscoded` | Lossless profile and bandwidth assessment `transcoded`, labelled with the source-bitrate estimate |
 | `lossyAsExpected` | Known lossy profile; the source-bitrate estimate is omitted when model confidence is below 0.30 |
 | `inconclusive` | Lossless profile with an undecidable bandwidth assessment, carrying its reason |
-| `technicallyDefective` | Reserved for decoded integrity and defect evidence introduced in a later analysis stage |
+| `technicallyDefective` | A defect finding from the full-stream pass (unreadable, decode failure, empty stream, or duration shortfall), carrying the finding's summary as its reason. It overrides every spectral verdict; warnings never do |
 
 The enum owns the current user-facing labels, while the underlying class and associated source estimate remain independently testable.
 

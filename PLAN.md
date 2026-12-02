@@ -56,7 +56,8 @@ The work is deliberately staged. Repository accuracy, testability, correctness, 
 - Nearest-tier granular bitrate output for every valid cutoff, with continuous distance-weighted confidence instead of unlabelled gaps between reference ranges
 - Explicit verdict classes for likely authentic, likely transcoded, lossy as expected, technically defective, and inconclusive results
 - Runtime-generated native AAC, ALAC, FLAC, and AAC-to-ALAC corpus cases derived from a known deterministic broadband source
-- A read-only external-corpus evaluator plus a default-on, user-controllable, memory-bounded full-stream pass for decode errors, frame shortfall, sample clipping, peak level, and long silence
+- A read-only external-corpus evaluator plus a default-on, user-controllable, memory-bounded full-stream pass for unreadable, truncated and failing streams, declared-versus-decoded duration, clipping runs, 4× oversampled true peak, and long silence
+- Integrity findings graded as defect, warning, or information, with documented thresholds; only defects override the spectral verdict
 - Bounded concurrent batch analysis with progress, cancellation, stable incremental row updates, and per-file failure isolation
 - Per-window temporal cutoff percentiles, spread, and shelf-persistence evidence retained for encoder- and mode-specific modelling
 
@@ -114,7 +115,8 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 - Folder discovery and metadata inspection can block the main actor.
 - Batch analysis is bounded to at most four concurrent files and supports cancellation, but it does not yet persist interrupted queue state across application launches.
 - Spectrogram rendering streams the file in chunks and caps each image at 4,096 × 320 pixels, so memory no longer grows with duration or sample rate. Render time still grows linearly with duration because every FFT frame is computed.
-- Full-stream technical checks now participate in the normal result path by default and can be disabled from the Analysis menu. Read errors and material duration shortfalls can override the verdict; clipping and silence remain raw measurements until independent thresholds exist.
+- Full-stream technical checks participate in the normal result path by default and can be disabled from the Analysis menu. Unreadable streams, decode failures, empty streams and material duration shortfalls are defects that override the verdict. Clipping and inter-sample peaks are warnings, and long silence is informational; neither changes the verdict. Results carry the findings as data for a detail view, and the Technical column shows defects, else warnings, else the true peak.
+- A header that understates the stream length cannot be detected: the system decoder stops at the declared length. Truncated WAV and ADTS files also look intact, because the decoder derives their length from the bytes present.
 
 ### Product and project consistency
 
@@ -209,9 +211,9 @@ The spectrogram changes do not touch analysis, so batch time and memory are unch
 - [ ] Detect resampling and sample-rate upconversion evidence
 - [ ] Model encoder- and mode-specific artefacts beyond a single cutoff frequency
 - [x] Preserve per-window cutoff percentiles, spread, and shelf persistence across distributed regions
-- [ ] Detect clipping and sustained inter-sample peak risk where practical
-- [ ] Validate declared duration against decoded frame duration
-- [ ] Detect truncated, malformed, unreadable, and internally inconsistent streams
+- [x] Detect clipping and sustained inter-sample peak risk where practical
+- [x] Validate declared duration against decoded frame duration
+- [x] Detect truncated, malformed, unreadable, and internally inconsistent streams where the system decoder exposes them
 - [x] Implement raw full-stream evidence for decode errors, frame shortfall, sample clipping, peak amplitude, and long silence
 - [ ] Investigate codec residue, quantisation-noise, low-pass shape, pre-echo, and spectral-texture features
 - [ ] Combine independent feature families through a calibrated classifier when the corpus supports it

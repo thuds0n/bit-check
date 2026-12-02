@@ -577,6 +577,187 @@ struct BitCheckTests {
         }
     }
 
+    @Test func truncatedFLACAndAACAreTechnicallyDefective() throws {
+        let directory = try makeTemporaryDirectory("bit-check-truncated")
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = directory.appending(path: "source.wav")
+        let flac = directory.appending(path: "intact.flac")
+        let aac = directory.appending(path: "intact.m4a")
+        try writeBroadbandSource(to: source, durationSeconds: 8)
+        try convert(source, to: flac, fileFormat: "flac", dataFormat: "flac")
+        try convert(source, to: aac, fileFormat: "m4af", dataFormat: "aac", bitrate: 128_000)
+
+        // Cutting 40% of the bytes leaves STREAMINFO declaring 8 s while
+        // only the frames that survive decode.
+        let truncatedFLAC = directory.appending(path: "truncated.flac")
+        try truncate(flac, to: truncatedFLAC, keeping: 0.6)
+        let flacEvidence = NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: truncatedFLAC)
+        #expect(flacEvidence.declaredFrames == 8 * 48_000)
+        #expect(flacEvidence.shortfallSeconds > 2)
+        #expect(flacEvidence.findings.first?.kind == .durationShortfall)
+        #expect(flacEvidence.findings.first?.severity == .defect)
+        try expectDefectiveResult(for: truncatedFLAC)
+
+        // An MP4 cut short loses the sample tables, so it cannot be opened.
+        let truncatedAAC = directory.appending(path: "truncated.m4a")
+        try truncate(aac, to: truncatedAAC, keeping: 0.6)
+        let aacEvidence = NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: truncatedAAC)
+        #expect(aacEvidence.openFailed)
+        #expect(aacEvidence.findings.map(\.kind) == [.unreadable])
+        try expectDefectiveResult(for: truncatedAAC)
+    }
+
+    @Test func headerDurationBeyondDecodedFramesIsTechnicallyDefective() throws {
+        let directory = try makeTemporaryDirectory("bit-check-header-mismatch")
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = directory.appending(path: "source.wav")
+        let flac = directory.appending(path: "intact.flac")
+        try writeBroadbandSource(to: source, durationSeconds: 6)
+        try convert(source, to: flac, fileFormat: "flac", dataFormat: "flac")
+
+        // Every audio byte is intact; only STREAMINFO's 36-bit total-samples
+        // field is doubled, so the header promises 12 s of a 6 s stream.
+        var bytes = try Data(contentsOf: flac)
+        #expect(bytes.prefix(4) == Data("fLaC".utf8))
+        let fieldOffset = 18
+        var packed: UInt64 = 0
+        for byte in bytes[fieldOffset..<(fieldOffset + 8)] { packed = packed << 8 | UInt64(byte) }
+        let totalMask: UInt64 = (1 << 36) - 1
+        #expect(packed & totalMask == 6 * 48_000)
+        packed = (packed & ~totalMask) | (packed & totalMask) * 2
+        for index in 0..<8 {
+            bytes[fieldOffset + index] = UInt8(truncatingIfNeeded: packed >> (56 - 8 * UInt64(index)))
+        }
+        let mismatched = directory.appending(path: "header-mismatch.flac")
+        try bytes.write(to: mismatched)
+
+        let evidence = NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: mismatched)
+        #expect(evidence.readError == nil)
+        #expect(evidence.reachedEndOfFileEarly)
+        #expect(evidence.declaredFrames == 12 * 48_000)
+        #expect(evidence.decodedFrames == 6 * 48_000)
+        #expect(evidence.findings.map(\.kind) == [.durationShortfall])
+        try expectDefectiveResult(for: mismatched)
+    }
+
+    @Test func hardClippedSineIsAWarningNotADefect() throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appending(path: "bit-check-clipped-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        // A 1 kHz sine driven to twice full scale and cut at ±1 has a flat top
+        // of about 14 samples on every half cycle.
+        try writeSixteenBitStereo(to: fileURL, sampleRate: 44_100, seconds: 6) { frame in
+            let value = 2 * sin(2 * Double.pi * 1_000 * Double(frame) / 44_100)
+            return Float(max(-1, min(1, value)))
+        }
+
+        let evidence = NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: fileURL)
+        #expect(evidence.clippedRuns >= 2 * 6 * 2_000 - 4)
+        let clipping = try #require(evidence.findings.first { $0.kind == .clipping })
+        #expect(clipping.severity == .warning)
+        #expect(evidence.defects.isEmpty)
+
+        let result = NativeTrueBitrateAnalyzer.analyze(file: fileURL, includeTechnicalEvidence: true)
+        #expect(result.integrityFindings.contains { $0.kind == .clipping && $0.severity == .warning })
+        if case .technicallyDefective = result.verdict {
+            Issue.record("Clipping alone must not make a file technically defective: \(result.analysisStatus)")
+        }
+    }
+
+    @Test func interSamplePeaksAreFoundWithoutSampleClipping() throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appending(path: "bit-check-inter-sample-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        // A quarter-sample-rate sine sampled 45° off its crests: every sample
+        // is ±0.849 (−1.4 dBFS) while the waveform between samples peaks at
+        // 1.2 (+1.6 dBTP).
+        let amplitude = 1.2
+        try writeSixteenBitStereo(to: fileURL, sampleRate: 44_100, seconds: 4) { frame in
+            Float(amplitude * sin(Double.pi / 2 * Double(frame) + Double.pi / 4))
+        }
+
+        let evidence = NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: fileURL)
+        #expect(evidence.peakAmplitude < 0.85)
+        #expect(evidence.clippedSamples == 0)
+        #expect(evidence.clippedRuns == 0)
+        let truePeak = try #require(evidence.truePeakDBTP)
+        #expect(abs(truePeak - 20 * log10(amplitude)) < 0.25, "true peak \(truePeak) dBTP")
+        #expect(evidence.truePeakOvers > 10_000)
+        #expect(evidence.findings.map(\.kind) == [.interSamplePeaks])
+        #expect(evidence.findings.first?.severity == .warning)
+        #expect(!evidence.isTechnicallyDefective)
+    }
+
+    @Test func cleanControlHasNoFindingsAndKeepsItsSpectralVerdict() throws {
+        let directory = try makeTemporaryDirectory("bit-check-clean-control")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "source.wav")
+        let flac = directory.appending(path: "clean.flac")
+        try writeBroadbandSource(to: source, durationSeconds: 6)
+        try convert(source, to: flac, fileFormat: "flac", dataFormat: "flac")
+
+        let evidence = NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: flac)
+        #expect(evidence.findings.isEmpty, "Unexpected findings: \(evidence.findingKeys)")
+        #expect(evidence.missingFrames == 0)
+        let truePeak = try #require(evidence.truePeakDBTP)
+        let samplePeak = try #require(evidence.samplePeakDBFS)
+        #expect(truePeak >= samplePeak)
+        #expect(truePeak < 0)
+        #expect(evidence.summary.hasPrefix("No issues"))
+
+        let withChecks = NativeTrueBitrateAnalyzer.analyze(file: flac, includeTechnicalEvidence: true)
+        let spectralOnly = NativeTrueBitrateAnalyzer.analyze(file: flac)
+        #expect(withChecks.verdict == spectralOnly.verdict)
+        #expect(withChecks.verdict == .likelyAuthentic)
+    }
+
+    @Test func integrityThresholdsSeparateDefectsWarningsAndInformation() {
+        func evidence(
+            declared: AVAudioFramePosition = 480_000,
+            decoded: AVAudioFramePosition = 480_000,
+            readError: String? = nil,
+            cancelled: Bool = false,
+            clippedRuns: Int64 = 0,
+            truePeak: Float = 0.5,
+            overs: Int64 = 0,
+            silentFrames: AVAudioFramePosition = 0
+        ) -> StreamIntegrityEvidence {
+            StreamIntegrityEvidence(
+                declaredFrames: declared, decodedFrames: decoded, sampleRate: 48_000, channelCount: 2,
+                clippedSamples: clippedRuns * 3, longestSilentFrames: silentFrames, peakAmplitude: 0.5,
+                readError: readError, cancelled: cancelled, clippedRuns: clippedRuns,
+                clippedRunSamples: clippedRuns * 3, truePeakAmplitude: truePeak, truePeakOvers: overs
+            )
+        }
+
+        // Shortfall must exceed both one second and 0.5% of the declared length.
+        #expect(!evidence(decoded: 480_000 - 48_000).isTechnicallyDefective)
+        #expect(evidence(decoded: 480_000 - 48_001).isTechnicallyDefective)
+        let long: AVAudioFramePosition = 48_000 * 600
+        #expect(!evidence(declared: long, decoded: long - 144_000).isTechnicallyDefective)
+        #expect(evidence(declared: long, decoded: long - 144_001).isTechnicallyDefective)
+
+        #expect(evidence(decoded: 0, readError: "bad").findings.map(\.kind) == [.unreadable])
+        #expect(evidence(decoded: 100_000, readError: "bad").findings.map(\.kind) == [.decodeFailure])
+        #expect(evidence(declared: 0, decoded: 0).findings.map(\.kind) == [.emptyStream])
+        #expect(evidence(decoded: 0, cancelled: true).findings.isEmpty)
+
+        #expect(evidence(clippedRuns: 9).findings.map(\.severity) == [.info])
+        #expect(evidence(clippedRuns: 10).findings.map(\.severity) == [.warning])
+        #expect(evidence(truePeak: 1.01, overs: 9).findings.map(\.severity) == [.info])
+        #expect(evidence(truePeak: 1.01, overs: 10).findings.map(\.severity) == [.warning])
+        #expect(evidence(silentFrames: 48_000 * 10).findings.map(\.kind) == [.longSilence])
+        #expect(evidence(silentFrames: 48_000 * 10 - 1).findings.isEmpty)
+
+        let mixed = evidence(decoded: 100_000, clippedRuns: 20, truePeak: 1.1, overs: 50)
+        #expect(mixed.findings.map(\.severity) == [.defect, .warning, .warning])
+        #expect(mixed.defectReason == "decoded duration is 7.9 seconds short")
+        #expect(mixed.summary.hasPrefix("Truncated:"))
+        #expect(evidence(clippedRuns: 20).summary.hasPrefix("Clipping:"))
+    }
+
     @Test func nativeCodecCorpusSeparatesGenuineAndTranscodedLossless() throws {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: "bit-check-corpus-\(UUID().uuidString)", directoryHint: .isDirectory)
@@ -1018,6 +1199,69 @@ struct BitCheckTests {
             }
             try file.write(from: buffer)
         }
+    }
+
+    private func makeTemporaryDirectory(_ prefix: String) throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "\(prefix)-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    private func truncate(_ source: URL, to destination: URL, keeping fraction: Double) throws {
+        let bytes = try Data(contentsOf: source)
+        try bytes.prefix(Int(Double(bytes.count) * fraction)).write(to: destination)
+    }
+
+    /// A defective stream either overrides a successful spectral verdict or,
+    /// when spectral analysis itself fails, explains the failure.
+    private func expectDefectiveResult(for fileURL: URL) throws {
+        let result = NativeTrueBitrateAnalyzer.analyze(file: fileURL, includeTechnicalEvidence: true)
+        let evidence = try #require(result.technicalEvidence)
+        #expect(evidence.isTechnicallyDefective)
+        #expect(result.integrityFindings.first?.severity == .defect)
+        let expectedPrefix = evidence.defects.first?.kind == .unreadable ? "Could not decode" : "Technically defective"
+        #expect(result.analysisStatus.hasPrefix(expectedPrefix), "\(result.analysisStatus)")
+        if result.success {
+            #expect(result.verdict == .technicallyDefective(reason: evidence.defectReason ?? ""))
+        } else {
+            #expect(result.verdict == nil)
+        }
+    }
+
+    private func writeSixteenBitStereo(
+        to fileURL: URL,
+        sampleRate: Int,
+        seconds: Int,
+        sample: (Int) -> Float
+    ) throws {
+        let format = try #require(
+            AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: 2)
+        )
+        let frameCount = AVAudioFrameCount(sampleRate * seconds)
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount))
+        buffer.frameLength = frameCount
+        let channelData = try #require(buffer.floatChannelData)
+        for frame in 0..<Int(frameCount) {
+            let value = sample(frame)
+            channelData[0][frame] = value
+            channelData[1][frame] = value
+        }
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: Double(sampleRate),
+            AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+        ]
+        let file = try AVAudioFile(
+            forWriting: fileURL,
+            settings: settings,
+            commonFormat: .pcmFormatFloat32,
+            interleaved: false
+        )
+        try file.write(from: buffer)
     }
 
     private func writeBroadbandSource(to fileURL: URL, durationSeconds: Int) throws {
@@ -1464,6 +1708,7 @@ nonisolated private enum ControlledCorpusEvaluator {
             "sbr_detected", "sbr_crossover_khz", "sbr_band_fraction", "sbr_correlation_margin",
             "opus_intensity_detected", "opus_intensity_fraction", "opus_intensity_start_khz", "opus_estimated_kbps",
             "lossless_edge_khz", "edge_wall_drop_db", "transient_exceeding_fraction", "transient_upper_edge_khz",
+            "sample_peak_dbfs", "true_peak_dbtp", "true_peak_overs", "clipped_runs", "integrity_findings",
         ]
 
         let lock = NSLock()
@@ -1474,6 +1719,7 @@ nonisolated private enum ControlledCorpusEvaluator {
             let fileURL = corpusURL.appending(path: entry.path)
             let result = NativeTrueBitrateAnalyzer.analyze(file: fileURL, includeTechnicalEvidence: true)
             let features = result.features
+            let technical = result.technicalEvidence
             let row: [String] = [
                 entry.id, entry.sourceID, entry.split, entry.category, entry.variant, entry.codec,
                 entry.encoder ?? "", entry.mode ?? "", entry.nominalKbps.map(String.init) ?? "",
@@ -1500,6 +1746,11 @@ nonisolated private enum ControlledCorpusEvaluator {
                 features?.opusEstimatedKbpsText ?? "",
                 features?.losslessEdgeKHzText ?? "", features?.edgeWallDropDbText ?? "",
                 features?.transientExceedingFractionText ?? "", features?.transientUpperEdgeKHzText ?? "",
+                technical?.samplePeakDBFS.map { String(format: "%.3f", $0) } ?? "",
+                technical?.truePeakDBTP.map { String(format: "%.3f", $0) } ?? "",
+                technical.map { String($0.truePeakOvers) } ?? "",
+                technical.map { String($0.clippedRuns) } ?? "",
+                technical?.findingKeys ?? "",
             ]
             lock.lock()
             rows[index] = row
