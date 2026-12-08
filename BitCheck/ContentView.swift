@@ -1274,7 +1274,12 @@ final class ValidationViewModel: ObservableObject {
             "clipped_runs",
             "true_peak_dbtp",
             "true_peak_overs",
-            "integrity_findings"
+            "integrity_findings",
+            "clipped_time_fraction",
+            "longest_clipped_run_ms",
+            "peaks_lower_bound",
+            "mpeg_resyncs",
+            "mpeg_missing_frames"
         ]
         var lines = [header.map(Self.csvEscape).joined(separator: ",")]
         for sample in trainingSamples {
@@ -1327,6 +1332,11 @@ final class ValidationViewModel: ObservableObject {
             row.append(technical?.truePeakDBTP.map { String(format: "%.3f", $0) } ?? "")
             row.append(technical.map { String($0.truePeakOvers) } ?? "")
             row.append(technical?.findingKeys ?? "")
+            row.append(technical.map { String(format: "%.6f", $0.clippedTimeFraction) } ?? "")
+            row.append(technical.map { String(format: "%.3f", $0.longestClippedRunSeconds * 1000) } ?? "")
+            row.append(technical.map { $0.peaksAreLowerBounds ? "true" : "false" } ?? "")
+            row.append(technical?.mpegFrames.map { String($0.resyncs.count) } ?? "")
+            row.append(technical?.mpegFrames.map { String($0.missingFrames) } ?? "")
             lines.append(row.map(Self.csvEscape).joined(separator: ","))
         }
         return lines.joined(separator: "\n")
@@ -1384,6 +1394,13 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         let channelCount = Int(format.channelCount)
         let declaredFrames = max(0, audioFile.length)
         let chunkFrames: AVAudioFrameCount = 32_768
+        let formatID = audioFile.fileFormat.streamDescription.pointee.mFormatID
+        // A WAV or AIFF extension can hold ADPCM or µ-law; only linear PCM,
+        // ALAC and FLAC are graded as lossless.
+        let detectedCodec = CodecProfile.detect(formatID: formatID, fileExtension: file.pathExtension)
+        let losslessFormats: Set<AudioFormatID> = [kAudioFormatLinearPCM, kAudioFormatAppleLossless, kAudioFormatFLAC]
+        let codec = detectedCodec == .lossless && !losslessFormats.contains(formatID) ? .generic : detectedCodec
+        let isMPEGAudio = isMPEGAudioStream(formatID: formatID, fileExtension: file.pathExtension)
         guard sampleRate > 0, channelCount > 0,
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkFrames) else {
             return StreamIntegrityEvidence(
@@ -1394,16 +1411,19 @@ nonisolated enum NativeTrueBitrateAnalyzer {
                 clippedSamples: 0,
                 longestSilentFrames: 0,
                 peakAmplitude: 0,
-                readError: sampleRate > 0 ? "Failed to allocate integrity buffer" : "Unsupported sample rate"
+                readError: sampleRate > 0 ? "Failed to allocate integrity buffer" : "Unsupported sample rate",
+                codec: codec,
+                isMPEGAudio: isMPEGAudio
             )
         }
 
         let thresholds = StreamIntegrityEvidence.Thresholds.self
         var decodedFrames: AVAudioFramePosition = 0
         var clippedSamples: Int64 = 0
-        var clippedRuns: Int64 = 0
-        var clippedRunSamples: Int64 = 0
-        var openRunLengths = [Int64](repeating: 0, count: channelCount)
+        var clipping = ClippingAccumulator(
+            channelCount: channelCount,
+            blockFrames: max(1, Int64((sampleRate * thresholds.clippingBlockSeconds).rounded()))
+        )
         var truePeak = TruePeakAccumulator(channelCount: channelCount)
         var currentSilentFrames: AVAudioFramePosition = 0
         var longestSilentFrames: AVAudioFramePosition = 0
@@ -1457,13 +1477,8 @@ nonisolated enum NativeTrueBitrateAnalyzer {
                 vDSP_vmax(framePeaks, 1, magnitudes, 1, &framePeaks, 1, vDSP_Length(frameCount))
                 let fullScale = countMagnitudes(magnitudes, atLeast: thresholds.clippingLevel)
                 clippedSamples += fullScale
-                if fullScale > 0 || openRunLengths[channelIndex] > 0 {
-                    accumulateClippedRuns(
-                        magnitudes,
-                        openRunLength: &openRunLengths[channelIndex],
-                        runs: &clippedRuns,
-                        runSamples: &clippedRunSamples
-                    )
+                if fullScale > 0 || clipping.hasOpenRun(channelIndex: channelIndex) {
+                    clipping.add(magnitudes, channelIndex: channelIndex, chunkStartFrame: Int64(decodedFrames))
                 }
                 truePeak.add(channel: channel, magnitudes: magnitudes, channelIndex: channelIndex)
             }
@@ -1482,10 +1497,11 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             decodedFrames += AVAudioFramePosition(buffer.frameLength)
         }
 
-        for openRun in openRunLengths where openRun >= thresholds.clippedRunMinimumSamples {
-            clippedRuns += 1
-            clippedRunSamples += openRun
-        }
+        clipping.finish(atFrame: Int64(decodedFrames))
+        // The frame walk reads only container bytes. The system decoder
+        // conceals MPEG sync loss and trusts a truncated stream's own length,
+        // so neither shows up in the decode above.
+        let mpegFrames = isMPEGAudio && !cancelled ? inspectMPEGFrames(file: file) : nil
 
         return StreamIntegrityEvidence(
             declaredFrames: declaredFrames,
@@ -1498,10 +1514,311 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             readError: readError,
             reachedEndOfFileEarly: reachedEndOfFileEarly,
             cancelled: cancelled,
-            clippedRuns: clippedRuns,
-            clippedRunSamples: clippedRunSamples,
+            clippedRuns: clipping.runs,
+            clippedRunSamples: clipping.runSamples,
             truePeakAmplitude: truePeak.peak,
-            truePeakOvers: truePeak.overs
+            truePeakOvers: truePeak.overs,
+            codec: codec,
+            isMPEGAudio: isMPEGAudio,
+            clippedBlocks: clipping.clippedBlockCount,
+            totalBlocks: clipping.totalBlocks,
+            longestClippedRunFrames: clipping.longestRun,
+            mpegFrames: mpegFrames
+        )
+    }
+
+    /// MPEG-1/2/2.5 Layer I–III audio, by stream format or extension.
+    static func isMPEGAudioStream(formatID: AudioFormatID, fileExtension: String) -> Bool {
+        switch formatID {
+        case kAudioFormatMPEGLayer1, kAudioFormatMPEGLayer2, kAudioFormatMPEGLayer3:
+            return true
+        default:
+            return ["mp3", "mp2", "mp1", "mpga"].contains(fileExtension.lowercased())
+        }
+    }
+
+    // MARK: - MPEG audio frame integrity
+
+    /// One MPEG audio frame header. `key` (version, layer, sample rate) must
+    /// stay constant through a stream.
+    nonisolated struct MPEGFrameHeader: Equatable {
+        struct Key: Equatable { let version: Int; let layer: Int; let sampleRate: Int }
+        let key: Key
+        let byteLength: Int
+        let samplesPerFrame: Int
+        let hasCRC: Bool
+        let isMono: Bool
+        var isMPEG1: Bool { key.version == 3 }
+    }
+
+    private static let mpegSampleRates: [Int: [Int]] = [
+        3: [44_100, 48_000, 32_000],
+        2: [22_050, 24_000, 16_000],
+        0: [11_025, 12_000, 8_000],
+    ]
+    private static let mpeg1Bitrates: [Int: [Int]] = [
+        1: [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
+        2: [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
+        3: [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+    ]
+    private static let mpeg2Bitrates: [Int: [Int]] = [
+        1: [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
+        2: [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+        3: [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    ]
+
+    /// Parses a frame header at `offset`. Free-format, reserved and invalid
+    /// headers return nil.
+    static func mpegFrameHeader(in bytes: UnsafeRawBufferPointer, at offset: Int, end: Int) -> MPEGFrameHeader? {
+        guard offset >= 0, offset + 4 <= end else { return nil }
+        let b0 = bytes[offset], b1 = bytes[offset + 1], b2 = bytes[offset + 2], b3 = bytes[offset + 3]
+        guard b0 == 0xFF, b1 & 0xE0 == 0xE0 else { return nil }
+        let version = Int((b1 >> 3) & 0x3)
+        let layerBits = Int((b1 >> 1) & 0x3)
+        let bitrateIndex = Int(b2 >> 4)
+        let sampleRateIndex = Int((b2 >> 2) & 0x3)
+        let padding = Int((b2 >> 1) & 0x1)
+        guard version != 1, layerBits != 0, bitrateIndex != 0, bitrateIndex != 15,
+              sampleRateIndex != 3, b3 & 0x3 != 2,
+              let sampleRate = mpegSampleRates[version]?[sampleRateIndex] else { return nil }
+        let layer = 4 - layerBits
+        let isMPEG1 = version == 3
+        guard let kbps = (isMPEG1 ? mpeg1Bitrates : mpeg2Bitrates)[layer]?[bitrateIndex] else { return nil }
+        let bitrate = kbps * 1000
+        let byteLength: Int
+        let samplesPerFrame: Int
+        switch layer {
+        case 1:
+            byteLength = (12 * bitrate / sampleRate + padding) * 4
+            samplesPerFrame = 384
+        case 2:
+            byteLength = 144 * bitrate / sampleRate + padding
+            samplesPerFrame = 1152
+        default:
+            byteLength = (isMPEG1 ? 144 : 72) * bitrate / sampleRate + padding
+            samplesPerFrame = isMPEG1 ? 1152 : 576
+        }
+        guard byteLength > 4 else { return nil }
+        return MPEGFrameHeader(
+            key: .init(version: version, layer: layer, sampleRate: sampleRate),
+            byteLength: byteLength,
+            samplesPerFrame: samplesPerFrame,
+            hasCRC: b1 & 0x1 == 0,
+            isMono: (b3 >> 6) & 0x3 == 3
+        )
+    }
+
+    /// True when `count` consecutive headers chain from `offset` with the same
+    /// key, or the chain runs into the end of the audio region.
+    private static func mpegFramesChain(
+        in bytes: UnsafeRawBufferPointer,
+        from offset: Int,
+        key: MPEGFrameHeader.Key?,
+        end: Int,
+        count: Int = 3
+    ) -> Bool {
+        var position = offset
+        var expected = key
+        for index in 0..<count {
+            guard let header = mpegFrameHeader(in: bytes, at: position, end: end),
+                  expected == nil || header.key == expected else { return false }
+            expected = header.key
+            position += header.byteLength
+            // Running into the end counts only after a second header, or when
+            // the frame ends exactly there: one random header is not a chain.
+            if position >= end { return index > 0 || position == end }
+        }
+        return true
+    }
+
+    /// Size of an ID3v2 tag at `offset`, including any footer.
+    private static func id3v2Length(in bytes: UnsafeRawBufferPointer, at offset: Int, end: Int) -> Int? {
+        guard offset + 10 <= end,
+              bytes[offset] == 0x49, bytes[offset + 1] == 0x44, bytes[offset + 2] == 0x33 else { return nil }
+        let size = (Int(bytes[offset + 6] & 0x7F) << 21) | (Int(bytes[offset + 7] & 0x7F) << 14)
+            | (Int(bytes[offset + 8] & 0x7F) << 7) | Int(bytes[offset + 9] & 0x7F)
+        return 10 + size + (bytes[offset + 5] & 0x10 != 0 ? 10 : 0)
+    }
+
+    /// Size of a tag embedded between frames, as joined files carry: ID3v2,
+    /// a 128-byte ID3v1 block, or an APEv2 tag that starts with its header.
+    private static func midStreamTagLength(in bytes: UnsafeRawBufferPointer, at offset: Int, end: Int) -> Int? {
+        if let length = id3v2Length(in: bytes, at: offset, end: end) { return length }
+        if offset + 128 <= end, matches(bytes, at: offset, "TAG") { return 128 }
+        if offset + 32 <= end, matches(bytes, at: offset, "APETAGEX"),
+           let size = littleEndianUInt32(bytes, at: offset + 12), size > 0 {
+            return 32 + size
+        }
+        return nil
+    }
+
+    private static func matches(_ bytes: UnsafeRawBufferPointer, at offset: Int, _ ascii: String) -> Bool {
+        let pattern = Array(ascii.utf8)
+        guard offset >= 0, offset + pattern.count <= bytes.count else { return false }
+        return pattern.indices.allSatisfy { bytes[offset + $0] == pattern[$0] }
+    }
+
+    private static func bigEndianUInt32(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> Int? {
+        guard offset >= 0, offset + 4 <= bytes.count else { return nil }
+        return (Int(bytes[offset]) << 24) | (Int(bytes[offset + 1]) << 16)
+            | (Int(bytes[offset + 2]) << 8) | Int(bytes[offset + 3])
+    }
+
+    private static func littleEndianUInt32(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> Int? {
+        guard offset >= 0, offset + 4 <= bytes.count else { return nil }
+        return Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8)
+            | (Int(bytes[offset + 2]) << 16) | (Int(bytes[offset + 3]) << 24)
+    }
+
+    /// End of the audio region once trailing ID3v1, APEv2 and Lyrics3v2 tags
+    /// are removed.
+    private static func mpegAudioEnd(in bytes: UnsafeRawBufferPointer) -> Int {
+        var end = bytes.count
+        var changed = true
+        while changed {
+            changed = false
+            if end >= 128, matches(bytes, at: end - 128, "TAG") {
+                end -= 128
+                changed = true
+            }
+            if end >= 32, matches(bytes, at: end - 32, "APETAGEX"),
+               let size = littleEndianUInt32(bytes, at: end - 20),
+               let flags = littleEndianUInt32(bytes, at: end - 12) {
+                let total = size + (flags & 0x8000_0000 != 0 ? 32 : 0)
+                if total > 0, total <= end {
+                    end -= total
+                    changed = true
+                }
+            }
+            if end >= 15, matches(bytes, at: end - 9, "LYRICS200") {
+                let digits = (0..<6).map { bytes[end - 15 + $0] }
+                if digits.allSatisfy({ (0x30...0x39).contains($0) }),
+                   let size = Int(String(decoding: digits, as: UTF8.self)),
+                   size + 15 <= end {
+                    end -= size + 15
+                    changed = true
+                }
+            }
+        }
+        return end
+    }
+
+    /// The frame count a Xing, Info or VBRI header in the first frame declares.
+    private static func mpegHeaderFrameCount(
+        in bytes: UnsafeRawBufferPointer,
+        frameOffset offset: Int,
+        header: MPEGFrameHeader
+    ) -> (tag: String, frames: Int?)? {
+        guard header.key.layer == 3 else { return nil }
+        let sideInfo = header.isMPEG1 ? (header.isMono ? 17 : 32) : (header.isMono ? 9 : 17)
+        // Encoders write the tag straight after the side information and do
+        // not count a CRC; the CRC-shifted position is accepted as well.
+        let candidates = [offset + 4 + sideInfo] + (header.hasCRC ? [offset + 6 + sideInfo] : [])
+        for tagOffset in candidates {
+            for tag in ["Xing", "Info"] where matches(bytes, at: tagOffset, tag) {
+                guard let flags = bigEndianUInt32(bytes, at: tagOffset + 4) else { return (tag, nil) }
+                return (tag, flags & 0x1 != 0 ? bigEndianUInt32(bytes, at: tagOffset + 8) : nil)
+            }
+        }
+        if matches(bytes, at: offset + 36, "VBRI") {
+            // The VBRI count includes the VBRI frame itself.
+            return ("VBRI", bigEndianUInt32(bytes, at: offset + 50).map { max(0, $0 - 1) })
+        }
+        return nil
+    }
+
+    /// Walks MPEG audio frame headers through the file's bytes. A stream locks
+    /// on the first header that chains to two more with the same version,
+    /// layer and sample rate; leading junk before it is ignored. After that,
+    /// every place where the next header is not where the previous frame's
+    /// length says, and no embedded tag is there either, is a resync. A Xing, Info or VBRI first frame is not
+    /// counted as audio, and its frame count is kept for comparison.
+    static func inspectMPEGFrames(file: URL) -> MPEGFrameIntegrity? {
+        guard let data = try? Data(contentsOf: file, options: .alwaysMapped) else { return nil }
+        return data.withUnsafeBytes { bytes in inspectMPEGFrames(bytes: bytes) }
+    }
+
+    static func inspectMPEGFrames(bytes: UnsafeRawBufferPointer) -> MPEGFrameIntegrity? {
+        var position = 0
+        while let length = id3v2Length(in: bytes, at: position, end: bytes.count) {
+            position += length
+        }
+        let end = mpegAudioEnd(in: bytes)
+
+        var key: MPEGFrameHeader.Key?
+        var samplesPerFrame = 0
+        var frames = 0
+        var samples: Int64 = 0
+        var leadingJunkBytes = 0
+        var midStreamTags = 0
+        var resyncs: [MPEGFrameIntegrity.Resync] = []
+        var headerTag: String?
+        var headerFrameCount: Int?
+
+        while position + 4 <= end {
+            if let header = mpegFrameHeader(in: bytes, at: position, end: end) {
+                let accepted: Bool
+                if let key {
+                    // Once locked, a header with the stream's key at the
+                    // expected boundary is a frame even when damage follows
+                    // it; the resync starts after it.
+                    accepted = header.key == key
+                } else {
+                    accepted = mpegFramesChain(in: bytes, from: position, key: nil, end: end)
+                }
+                if accepted {
+                    if key == nil {
+                        key = header.key
+                        samplesPerFrame = header.samplesPerFrame
+                        if let info = mpegHeaderFrameCount(in: bytes, frameOffset: position, header: header) {
+                            headerTag = info.tag
+                            headerFrameCount = info.frames
+                            position += header.byteLength
+                            continue
+                        }
+                    }
+                    frames += 1
+                    samples += Int64(header.samplesPerFrame)
+                    position += header.byteLength
+                    continue
+                }
+            }
+            if key != nil, let length = midStreamTagLength(in: bytes, at: position, end: end) {
+                midStreamTags += 1
+                position += length
+                continue
+            }
+            var next = position + 1
+            while next + 4 <= end,
+                  !(mpegFrameHeader(in: bytes, at: next, end: end) != nil
+                    && mpegFramesChain(in: bytes, from: next, key: key, end: end)) {
+                next += 1
+            }
+            if let key {
+                if next + 4 <= end {
+                    resyncs.append(.init(
+                        byteOffset: position,
+                        skippedBytes: next - position,
+                        seconds: Double(samples) / Double(key.sampleRate)
+                    ))
+                }
+            } else {
+                leadingJunkBytes += next - position
+            }
+            position = next
+        }
+
+        guard let key else { return nil }
+        return MPEGFrameIntegrity(
+            sampleRate: key.sampleRate,
+            samplesPerFrame: samplesPerFrame,
+            framesFound: frames,
+            samplesFound: samples,
+            headerTag: headerTag,
+            headerFrameCount: headerFrameCount,
+            leadingJunkBytes: leadingJunkBytes,
+            midStreamTags: midStreamTags,
+            resyncs: resyncs
         )
     }
 
@@ -1525,30 +1842,66 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         return Int64(((signedSum + Float(count)) * 0.5).rounded())
     }
 
-    /// Counts runs of at least `clippedRunMinimumSamples` consecutive
-    /// full-scale samples. `openRunLength` carries a run across chunk
-    /// boundaries; the caller closes it after the last chunk.
-    static func accumulateClippedRuns(
-        _ magnitudes: [Float],
-        openRunLength: inout Int64,
-        runs: inout Int64,
-        runSamples: inout Int64
-    ) {
-        let level = StreamIntegrityEvidence.Thresholds.clippingLevel
-        let minimum = StreamIntegrityEvidence.Thresholds.clippedRunMinimumSamples
-        var run = openRunLength
-        for magnitude in magnitudes {
-            if magnitude >= level {
-                run += 1
-            } else {
-                if run >= minimum {
-                    runs += 1
-                    runSamples += run
+    /// Streams clipping runs: at least `clippedRunMinimumSamples`
+    /// consecutive samples at or above `clippingLevel` on one channel. A run
+    /// marks every block of `blockFrames` frames it overlaps, and the clipped
+    /// time fraction counts each block once across channels.
+    nonisolated struct ClippingAccumulator {
+        private(set) var runs: Int64 = 0
+        private(set) var runSamples: Int64 = 0
+        private(set) var longestRun: Int64 = 0
+        private(set) var totalBlocks: Int64 = 0
+        private var openRuns: [Int64]
+        private var clippedBlocks = Set<Int64>()
+        let blockFrames: Int64
+
+        init(channelCount: Int, blockFrames: Int64) {
+            openRuns = [Int64](repeating: 0, count: channelCount)
+            self.blockFrames = max(1, blockFrames)
+        }
+
+        var clippedBlockCount: Int64 { Int64(clippedBlocks.count) }
+
+        func hasOpenRun(channelIndex: Int) -> Bool {
+            openRuns.indices.contains(channelIndex) && openRuns[channelIndex] > 0
+        }
+
+        mutating func add(_ magnitudes: [Float], channelIndex: Int, chunkStartFrame: Int64) {
+            guard openRuns.indices.contains(channelIndex) else { return }
+            let level = StreamIntegrityEvidence.Thresholds.clippingLevel
+            var run = openRuns[channelIndex]
+            for (offset, magnitude) in magnitudes.enumerated() {
+                if magnitude >= level {
+                    run += 1
+                } else {
+                    close(run: run, endingBefore: chunkStartFrame + Int64(offset))
+                    run = 0
                 }
-                run = 0
+            }
+            openRuns[channelIndex] = run
+        }
+
+        /// Closes runs still open at the end of the stream and fixes the
+        /// block count.
+        mutating func finish(atFrame endFrame: Int64) {
+            for index in openRuns.indices {
+                close(run: openRuns[index], endingBefore: endFrame)
+                openRuns[index] = 0
+            }
+            totalBlocks = (endFrame + blockFrames - 1) / blockFrames
+        }
+
+        private mutating func close(run: Int64, endingBefore frame: Int64) {
+            guard run >= StreamIntegrityEvidence.Thresholds.clippedRunMinimumSamples else { return }
+            runs += 1
+            runSamples += run
+            longestRun = max(longestRun, run)
+            let firstBlock = max(0, frame - run) / blockFrames
+            let lastBlock = max(0, frame - 1) / blockFrames
+            for block in firstBlock...max(firstBlock, lastBlock) {
+                clippedBlocks.insert(block)
             }
         }
-        openRunLength = run
     }
 
     /// Phase filters of a 4× polyphase interpolator for the true-peak
@@ -3655,7 +4008,7 @@ nonisolated private struct QueuedFileCandidate: Sendable {
     let metadata: FileMetadata
 }
 
-nonisolated enum CodecProfile: Equatable {
+nonisolated enum CodecProfile: Equatable, Sendable {
     case mp3
     case aac
     case opus
@@ -3872,6 +4225,43 @@ nonisolated enum CodecProfile: Equatable {
     }
 }
 
+/// Frame-level structure of an MPEG audio stream, read from the file's bytes.
+nonisolated struct MPEGFrameIntegrity: Equatable, Sendable {
+    nonisolated struct Resync: Equatable, Sendable {
+        /// Byte offset where the expected next frame header was missing.
+        let byteOffset: Int
+        /// Bytes skipped before frames chained again.
+        let skippedBytes: Int
+        /// Programme time of the resync, from the frames before it.
+        let seconds: Double
+    }
+
+    let sampleRate: Int
+    let samplesPerFrame: Int
+    let framesFound: Int
+    let samplesFound: Int64
+    /// "Xing", "Info" or "VBRI" when the first frame carries one.
+    let headerTag: String?
+    /// Audio frames the Xing, Info or VBRI header declares.
+    let headerFrameCount: Int?
+    let leadingJunkBytes: Int
+    let midStreamTags: Int
+    let resyncs: [Resync]
+
+    /// Header frames not present in the stream. Zero without a header count.
+    var missingFrames: Int {
+        guard let headerFrameCount else { return 0 }
+        return max(0, headerFrameCount - framesFound)
+    }
+
+    var missingSeconds: Double {
+        guard sampleRate > 0 else { return 0 }
+        return Double(missingFrames * samplesPerFrame) / Double(sampleRate)
+    }
+
+    var skippedBytes: Int { resyncs.reduce(0) { $0 + $1.skippedBytes } }
+}
+
 /// One integrity observation from the full-stream pass. Defects override the
 /// spectral verdict; warnings and informational findings are shown alongside
 /// it and never change it.
@@ -3886,9 +4276,14 @@ nonisolated struct IntegrityFinding: Equatable, Sendable, Identifiable {
         case emptyStream
         /// Fewer frames decoded than the container declares.
         case durationShortfall
-        /// Runs of consecutive full-scale samples.
+        /// MPEG audio frames are missing against the Xing, Info or VBRI count.
+        case frameCountShortfall
+        /// MPEG frame headers stop chaining mid-stream: bytes were inserted,
+        /// deleted or overwritten.
+        case frameSyncLoss
+        /// Part of the programme contains runs of full-scale samples.
         case clipping
-        /// The 4× oversampled signal exceeds 0 dBTP.
+        /// The 4× oversampled signal of a lossless stream exceeds 0 dBTP.
         case interSamplePeaks
         /// A long stretch below the silence level.
         case longSilence
@@ -3923,31 +4318,54 @@ nonisolated struct IntegrityFinding: Equatable, Sendable, Identifiable {
 }
 
 nonisolated struct StreamIntegrityEvidence: Equatable, Sendable {
-    /// Documented thresholds for every integrity finding. Values are chosen
-    /// from first principles and checked against the controlled corpus, where
-    /// none of the defect thresholds fires on an intact file.
+    /// Documented thresholds for every integrity finding. The clipping and
+    /// true-peak cut points are judgement calls from synthetic hard-clipping
+    /// tests and one 303-file music library, not listening tests.
     nonisolated enum Thresholds {
         /// A sample at or above this magnitude is full scale (−0.0087 dBFS).
         /// Integer PCM peaks at 32767/32768 (−0.0003 dBFS), so this level
         /// catches full scale at any bit depth with a small margin.
         static let clippingLevel: Float = 0.999
         /// Consecutive full-scale samples on one channel that make a clipping
-        /// event. One or two can be a legitimate peak; three or more form the
+        /// run. One or two can be a legitimate peak; three or more form the
         /// flat top of a waveform that was cut off.
         static let clippedRunMinimumSamples: Int64 = 3
-        /// Clipping events that make clipping a warning. Fewer are informational.
-        static let clippingWarningEvents: Int64 = 10
+        /// Programme time is measured in blocks of this length.
+        static let clippingBlockSeconds = 0.05
+        /// Share of blocks containing a clipping run at which lossy files get
+        /// an informational finding. Below it, decoded lossy files get none:
+        /// in the calibration library a clean master limited near 0 dBFS
+        /// reached about 0.24% after encoding.
+        static let clippingInfoTimeFraction = 0.005
+        /// Share of blocks at which clipping becomes a warning. In the
+        /// calibration measurements, hard clipping 3 dB into full scale gave
+        /// 1.7–4.8% across sources and encoders, so 5% means clearly clipped
+        /// whatever the codec.
+        static let clippingWarningTimeFraction = 0.05
         /// 0 dBTP. Oversampled points above it would clip in a D/A converter,
         /// a sample-rate converter, or a lossy encoder's decoder.
         static let truePeakOverLevel: Float = 1.0
-        /// Oversampled points above 0 dBTP that make inter-sample peaks a
-        /// sustained warning. Fewer are informational.
-        static let truePeakWarningOvers: Int64 = 10
+        /// A lossless true peak at least this high, with at least
+        /// `truePeakNotableOversPerMinute` overs per minute, is described as
+        /// sustained. It stays informational: loud masters routinely sit at
+        /// +1 to +2 dBTP by choice.
+        static let truePeakNotableDBTP = 1.0
+        static let truePeakNotableOversPerMinute = 60.0
+        /// The system MP3 decoder outputs 16-bit samples clamped to
+        /// [−1, 32767/32768]. A decoded MP3 peak at or above this level means
+        /// the true peak is out of reach, so peaks are lower bounds.
+        static let decoderClampLevel: Float = 32_767.0 / 32_768.0
         /// A duration shortfall must exceed this many seconds…
         static let durationToleranceSeconds = 1.0
         /// …and this fraction of the declared frames, so codec priming,
         /// padding and estimated lengths do not count as truncation.
         static let durationToleranceRatio = 0.005
+        /// MPEG frames missing against the Xing, Info or VBRI count that are
+        /// tolerated: VBRI encoders count one frame differently.
+        static let mpegFrameCountTolerance = 1
+        /// Missing MPEG audio beyond this many seconds is a defect; less is a
+        /// warning.
+        static let mpegMissingDefectSeconds = 1.0
         /// A frame is silent when every channel is below this level (−60 dBFS).
         static let silenceLevel: Float = 0.001
         /// Silence at least this long is reported for information.
@@ -3978,6 +4396,18 @@ nonisolated struct StreamIntegrityEvidence: Equatable, Sendable {
     var truePeakAmplitude: Float = 0
     /// Oversampled points, including input samples, above 0 dBTP.
     var truePeakOvers: Int64 = 0
+    /// Codec family of the stream; lossy decodes are graded differently.
+    var codec: CodecProfile = .lossless
+    /// MPEG audio decoded by the system decoder, which clamps at full scale.
+    var isMPEGAudio = false
+    /// `clippingBlockSeconds` blocks that a clipping run overlaps.
+    var clippedBlocks: Int64 = 0
+    var totalBlocks: Int64 = 0
+    var longestClippedRunFrames: Int64 = 0
+    /// Frame-level structure, for MPEG audio files.
+    var mpegFrames: MPEGFrameIntegrity?
+
+    var isLossless: Bool { codec == .lossless }
 
     var missingFrames: AVAudioFramePosition {
         max(0, declaredFrames - decodedFrames)
@@ -4015,9 +4445,27 @@ nonisolated struct StreamIntegrityEvidence: Equatable, Sendable {
         return Double(clippedRunSamples) / Double(decodedSamples)
     }
 
+    /// Share of programme time, in `clippingBlockSeconds` blocks, containing
+    /// a clipping run.
+    var clippedTimeFraction: Double {
+        guard totalBlocks > 0 else { return 0 }
+        return Double(clippedBlocks) / Double(totalBlocks)
+    }
+
+    var longestClippedRunSeconds: Double {
+        guard sampleRate > 0 else { return 0 }
+        return Double(longestClippedRunFrames) / sampleRate
+    }
+
     var longestSilenceSeconds: Double {
         guard sampleRate > 0 else { return 0 }
         return Double(longestSilentFrames) / sampleRate
+    }
+
+    /// True when the decoder clamped the output, so sample peak, true peak
+    /// and overs understate the stream and are lower bounds.
+    var peaksAreLowerBounds: Bool {
+        isMPEGAudio && peakAmplitude >= Thresholds.decoderClampLevel
     }
 
     var samplePeakDBFS: Double? {
@@ -4026,6 +4474,15 @@ nonisolated struct StreamIntegrityEvidence: Equatable, Sendable {
 
     var truePeakDBTP: Double? {
         truePeakAmplitude > 0 ? 20 * log10(Double(truePeakAmplitude)) : nil
+    }
+
+    var truePeakOversPerMinute: Double {
+        decodedSeconds > 0 ? Double(truePeakOvers) / (decodedSeconds / 60) : 0
+    }
+
+    /// True peak for display, with "≥" when the decoder clamped it.
+    var truePeakText: String? {
+        truePeakDBTP.map { String(format: "%@%+.1f dBTP", peaksAreLowerBounds ? "≥ " : "", $0) }
     }
 
     var isDurationTruncated: Bool {
@@ -4093,35 +4550,33 @@ nonisolated struct StreamIntegrityEvidence: Equatable, Sendable {
             ))
         }
 
-        if clippedRuns > 0 {
-            let sustained = clippedRuns >= Thresholds.clippingWarningEvents
-            findings.append(IntegrityFinding(
-                kind: .clipping,
-                severity: sustained ? .warning : .info,
-                title: sustained ? "Clipping" : "Isolated clipping",
-                summary: "\(clippedRuns) clipped run\(clippedRuns == 1 ? "" : "s")",
-                detail: String(
-                    format: "%lld runs of %lld or more consecutive full-scale samples (%.4f%% of samples).",
-                    clippedRuns,
-                    Thresholds.clippedRunMinimumSamples,
-                    clippedRunRatio * 100
-                )
-            ))
+        if let frames = mpegFrames {
+            findings.append(contentsOf: Self.mpegFindings(frames))
         }
 
-        if truePeakOvers > 0, let truePeakDBTP {
-            let sustained = truePeakOvers >= Thresholds.truePeakWarningOvers
+        if let clipping = clippingFinding {
+            findings.append(clipping)
+        }
+
+        // A lossy decode routinely overshoots 0 dBFS, so its true peak is a
+        // measurement only. On lossless streams overs are a mastering choice
+        // and stay informational.
+        if isLossless, truePeakOvers > 0, let truePeakDBTP {
+            let sustained = truePeakDBTP >= Thresholds.truePeakNotableDBTP
+                && truePeakOversPerMinute >= Thresholds.truePeakNotableOversPerMinute
             findings.append(IntegrityFinding(
                 kind: .interSamplePeaks,
-                severity: sustained ? .warning : .info,
-                title: sustained ? "Inter-sample peaks" : "Isolated inter-sample peak",
+                severity: .info,
+                title: sustained ? "Sustained inter-sample peaks" : "Inter-sample peaks",
                 summary: String(format: "true peak %+.1f dBTP", truePeakDBTP),
                 detail: String(
                     format: "The 4× oversampled true peak is %+.2f dBTP against a %.2f dBFS sample peak; "
-                        + "%lld oversampled points exceed 0 dBTP and may clip on conversion or lossy encoding.",
+                        + "%lld oversampled points (%.0f per minute) exceed 0 dBTP and may clip on "
+                        + "conversion or lossy encoding.",
                     truePeakDBTP,
                     samplePeakDBFS ?? -.infinity,
-                    truePeakOvers
+                    truePeakOvers,
+                    truePeakOversPerMinute
                 )
             ))
         }
@@ -4140,6 +4595,98 @@ nonisolated struct StreamIntegrityEvidence: Equatable, Sendable {
         }
 
         return findings.sorted { $0.severity > $1.severity }
+    }
+
+    /// Lossless streams report any clipping run, because a flat top in PCM is
+    /// literal clipping. Lossy decodes report clipping only from
+    /// `clippingInfoTimeFraction`, because codec overshoot on a loud master
+    /// reaches full scale without the source being clipped.
+    private var clippingFinding: IntegrityFinding? {
+        guard clippedRuns > 0 else { return nil }
+        let fraction = clippedTimeFraction
+        let severity: IntegrityFinding.Severity
+        if fraction >= Thresholds.clippingWarningTimeFraction {
+            severity = .warning
+        } else if isLossless || fraction >= Thresholds.clippingInfoTimeFraction {
+            severity = .info
+        } else {
+            return nil
+        }
+        let percent = fraction * 100
+        let summary: String
+        if percent >= 1 {
+            summary = String(format: "%.1f%% of programme time clipped", percent)
+        } else if percent >= 0.01 {
+            summary = String(format: "%.2f%% of programme time clipped", percent)
+        } else {
+            summary = clippedRuns == 1 ? "1 clipping run" : "\(clippedRuns) clipping runs"
+        }
+        var detail = String(
+            format: "%.2f%% of 50 ms blocks contain a run of %lld or more consecutive full-scale samples "
+                + "(%lld runs, longest %.1f ms).",
+            percent,
+            Thresholds.clippedRunMinimumSamples,
+            clippedRuns,
+            longestClippedRunSeconds * 1000
+        )
+        if !isLossless {
+            detail += " In a decoded lossy file this points to a hot or clipped master, not file damage."
+        }
+        if peaksAreLowerBounds {
+            detail += " The system MP3 decoder clamps its output at full scale, so codec overshoot is counted as clipping."
+        }
+        return IntegrityFinding(
+            kind: .clipping,
+            severity: severity,
+            title: severity == .warning ? "Clipping" : "Some clipping",
+            summary: summary,
+            detail: detail
+        )
+    }
+
+    private static func mpegFindings(_ frames: MPEGFrameIntegrity) -> [IntegrityFinding] {
+        var findings: [IntegrityFinding] = []
+        if frames.missingFrames > Thresholds.mpegFrameCountTolerance, let declared = frames.headerFrameCount {
+            let defect = frames.missingSeconds > Thresholds.mpegMissingDefectSeconds
+            // Frames lost inside sync losses are a gap, not a cut-off end.
+            let truncated = defect && frames.resyncs.isEmpty
+            findings.append(IntegrityFinding(
+                kind: .frameCountShortfall,
+                severity: defect ? .defect : .warning,
+                title: truncated ? "Truncated" : "Missing frames",
+                summary: String(format: "MPEG stream is %.1f seconds short of its header", frames.missingSeconds),
+                detail: String(
+                    format: "The %@ header declares %d audio frames but %d are present (%.1f s missing). %@",
+                    frames.headerTag ?? "frame-count",
+                    declared,
+                    frames.framesFound,
+                    frames.missingSeconds,
+                    frames.resyncs.isEmpty
+                        ? "The file is truncated; the system decoder reports the shorter length as complete."
+                        : "Frames were lost where the frame chain breaks; the system decoder conceals the gap."
+                )
+            ))
+        }
+        if let first = frames.resyncs.first {
+            let count = frames.resyncs.count
+            findings.append(IntegrityFinding(
+                kind: .frameSyncLoss,
+                severity: .warning,
+                title: "Frame sync lost",
+                summary: "\(count) MPEG sync loss\(count == 1 ? "" : "es")",
+                detail: String(
+                    format: "MPEG frame headers stop chaining %d time%@, first at %.1f s (byte %d), skipping "
+                        + "%d bytes in total. Bytes were inserted, deleted or overwritten; the system decoder "
+                        + "conceals the damage.",
+                    count,
+                    count == 1 ? "" : "s",
+                    first.seconds,
+                    first.byteOffset,
+                    frames.skippedBytes
+                )
+            ))
+        }
+        return findings
     }
 
     /// `severity:kind` pairs separated by semicolons, e.g. `warning:clipping`,
@@ -4173,8 +4720,8 @@ nonisolated struct StreamIntegrityEvidence: Equatable, Sendable {
         if !shown.isEmpty {
             return shown.map { "\($0.title): \($0.summary)" }.joined(separator: " · ")
         }
-        guard let truePeakDBTP else { return "No issues" }
-        return String(format: "No issues · TP %.1f dBTP", truePeakDBTP)
+        guard let truePeakText else { return "No issues" }
+        return "No issues · TP \(truePeakText)"
     }
 }
 

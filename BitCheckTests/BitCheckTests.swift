@@ -686,7 +686,7 @@ struct BitCheckTests {
         #expect(abs(truePeak - 20 * log10(amplitude)) < 0.25, "true peak \(truePeak) dBTP")
         #expect(evidence.truePeakOvers > 10_000)
         #expect(evidence.findings.map(\.kind) == [.interSamplePeaks])
-        #expect(evidence.findings.first?.severity == .warning)
+        #expect(evidence.findings.first?.severity == .info)
         #expect(!evidence.isTechnicallyDefective)
     }
 
@@ -722,13 +722,16 @@ struct BitCheckTests {
             clippedRuns: Int64 = 0,
             truePeak: Float = 0.5,
             overs: Int64 = 0,
-            silentFrames: AVAudioFramePosition = 0
+            silentFrames: AVAudioFramePosition = 0,
+            clippedBlocks: Int64 = 0,
+            codec: CodecProfile = .lossless
         ) -> StreamIntegrityEvidence {
             StreamIntegrityEvidence(
                 declaredFrames: declared, decodedFrames: decoded, sampleRate: 48_000, channelCount: 2,
                 clippedSamples: clippedRuns * 3, longestSilentFrames: silentFrames, peakAmplitude: 0.5,
                 readError: readError, cancelled: cancelled, clippedRuns: clippedRuns,
-                clippedRunSamples: clippedRuns * 3, truePeakAmplitude: truePeak, truePeakOvers: overs
+                clippedRunSamples: clippedRuns * 3, truePeakAmplitude: truePeak, truePeakOvers: overs,
+                codec: codec, clippedBlocks: clippedBlocks, totalBlocks: 200
             )
         }
 
@@ -744,18 +747,461 @@ struct BitCheckTests {
         #expect(evidence(declared: 0, decoded: 0).findings.map(\.kind) == [.emptyStream])
         #expect(evidence(decoded: 0, cancelled: true).findings.isEmpty)
 
-        #expect(evidence(clippedRuns: 9).findings.map(\.severity) == [.info])
-        #expect(evidence(clippedRuns: 10).findings.map(\.severity) == [.warning])
-        #expect(evidence(truePeak: 1.01, overs: 9).findings.map(\.severity) == [.info])
-        #expect(evidence(truePeak: 1.01, overs: 10).findings.map(\.severity) == [.warning])
+        // Clipping is graded by the share of 50 ms blocks (200 here) holding a run.
+        #expect(evidence(clippedRuns: 1, clippedBlocks: 1).findings.map(\.severity) == [.info])
+        #expect(evidence(clippedRuns: 9, clippedBlocks: 9).findings.map(\.severity) == [.info])
+        #expect(evidence(clippedRuns: 10, clippedBlocks: 10).findings.map(\.severity) == [.warning])
+        #expect(evidence(clippedRuns: 1, clippedBlocks: 0, codec: .mp3).findings.isEmpty)
+        #expect(evidence(clippedRuns: 1, clippedBlocks: 1, codec: .mp3).findings.map(\.severity) == [.info])
+        #expect(evidence(clippedRuns: 10, clippedBlocks: 10, codec: .aac).findings.map(\.severity) == [.warning])
+        // Inter-sample peaks are informational on lossless and not graded on lossy.
+        #expect(evidence(truePeak: 1.01, overs: 10).findings.map(\.severity) == [.info])
+        #expect(evidence(truePeak: 1.2, overs: 10_000, codec: .aac).findings.isEmpty)
         #expect(evidence(silentFrames: 48_000 * 10).findings.map(\.kind) == [.longSilence])
         #expect(evidence(silentFrames: 48_000 * 10 - 1).findings.isEmpty)
 
-        let mixed = evidence(decoded: 100_000, clippedRuns: 20, truePeak: 1.1, overs: 50)
-        #expect(mixed.findings.map(\.severity) == [.defect, .warning, .warning])
+        let mixed = evidence(decoded: 100_000, clippedRuns: 20, truePeak: 1.1, overs: 50, clippedBlocks: 20)
+        #expect(mixed.findings.map(\.severity) == [.defect, .warning, .info])
         #expect(mixed.defectReason == "decoded duration is 7.9 seconds short")
         #expect(mixed.summary.hasPrefix("Truncated:"))
-        #expect(evidence(clippedRuns: 20).summary.hasPrefix("Clipping:"))
+        #expect(evidence(clippedRuns: 20, clippedBlocks: 20).summary.hasPrefix("Clipping:"))
+    }
+
+    // MARK: - Clipping grading by programme time
+
+    /// Programme-like test signal: a steady tonal bed under twenty percussive
+    /// hits of varied strength, normalised so its sample peak is exactly 1,
+    /// then scaled by `gainDB` and hard clipped at ±1 as an overdriven master
+    /// would be. Mild gain clips only the loudest hits; heavy gain clips most.
+    private func writeSwellingProgramme(to fileURL: URL, gainDB: Double, seconds: Int = 10) throws {
+        let sampleRate = 44_100
+        let count = sampleRate * seconds
+        let hitSpacing = sampleRate / 2
+        var values = [Double](repeating: 0, count: count)
+        for frame in 0..<count {
+            let time = Double(frame) / Double(sampleRate)
+            let hit = frame / hitSpacing
+            let sinceHit = Double(frame % hitSpacing) / Double(sampleRate)
+            let strength = 0.45 + 0.55 * (Double(hit) * 0.618_034).truncatingRemainder(dividingBy: 1)
+            values[frame] = 0.15 * sin(2 * Double.pi * 220 * time)
+                + 0.1 * sin(2 * Double.pi * 1_320 * time + 1)
+                + strength * exp(-sinceHit / 0.03) * sin(2 * Double.pi * 180 * sinceHit)
+        }
+        let peak = values.map(abs).max() ?? 1
+        let gain = pow(10, gainDB / 20) / peak
+        try writeSixteenBitStereo(to: fileURL, sampleRate: sampleRate, seconds: seconds) { frame in
+            Float(max(-1, min(1, values[frame] * gain)))
+        }
+    }
+
+    /// A look-ahead peak limiter: gain is set per 2.5 ms block from the peak
+    /// of the five blocks around it and interpolated between block centres,
+    /// so the gain moves smoothly and no sample exceeds `ceiling`.
+    private func lookAheadLimit(_ input: [Double], ceiling: Double, blockLength: Int = 110) -> [Double] {
+        let blockCount = (input.count + blockLength - 1) / blockLength
+        let blockPeaks = (0..<blockCount).map { block in
+            input[(block * blockLength)..<min(input.count, (block + 1) * blockLength)].map(abs).max() ?? 0
+        }
+        let gains = (0..<blockCount).map { block -> Double in
+            let neighbourhood = max(0, block - 2)...min(blockCount - 1, block + 2)
+            let peak = neighbourhood.map { blockPeaks[$0] }.max() ?? 0
+            return peak > ceiling ? ceiling / peak : 1
+        }
+        return input.indices.map { index in
+            let position = (Double(index) + 0.5) / Double(blockLength) - 0.5
+            let lower = min(blockCount - 1, max(0, Int(position.rounded(.down))))
+            let upper = min(blockCount - 1, lower + 1)
+            let weight = min(1, max(0, position - Double(lower)))
+            return input[index] * (gains[lower] * (1 - weight) + gains[upper] * weight)
+        }
+    }
+
+    /// Deterministic broadband noise with a roughly Gaussian distribution.
+    private func denseNoise(count: Int) -> [Double] {
+        var samples = [Double](repeating: 0, count: count)
+        var state: UInt64 = 0x2545_F491_4F6C_DD1D
+        for index in samples.indices {
+            var sum = 0.0
+            for _ in 0..<4 {
+                state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                sum += Double(state >> 11) / Double(1 << 53) * 2 - 1
+            }
+            samples[index] = sum
+        }
+        return samples
+    }
+
+    @Test func clippingRunsMarkEveryBlockTheyOverlap() {
+        var accumulator = NativeTrueBitrateAnalyzer.ClippingAccumulator(channelCount: 2, blockFrames: 10)
+        // Channel 0: a 35-sample run over frames 5...39, split across two
+        // chunks, covers blocks 0–3. A 2-sample peak is not a run.
+        var first = [Float](repeating: 0, count: 20)
+        var second = [Float](repeating: 0, count: 40)
+        for frame in 5..<20 { first[frame] = 1 }
+        for frame in 0..<20 { second[frame] = 1 }
+        second[30] = 1; second[31] = 1
+        accumulator.add(first, channelIndex: 0, chunkStartFrame: 0)
+        accumulator.add(second, channelIndex: 0, chunkStartFrame: 20)
+        // Channel 1: a run in block 2, already counted, and one still open at
+        // the end of the stream in block 5.
+        var other = [Float](repeating: 0, count: 60)
+        for frame in 22..<26 { other[frame] = 1 }
+        for frame in 55..<60 { other[frame] = 1 }
+        accumulator.add(other, channelIndex: 1, chunkStartFrame: 0)
+        accumulator.finish(atFrame: 60)
+
+        #expect(accumulator.runs == 3)
+        #expect(accumulator.runSamples == 35 + 4 + 5)
+        #expect(accumulator.longestRun == 35)
+        #expect(accumulator.clippedBlockCount == 5)
+        #expect(accumulator.totalBlocks == 6)
+
+        // A single run on a long lossless file is named, not shown as 0.00%.
+        var single = StreamIntegrityEvidence(
+            declaredFrames: 48_000 * 600, decodedFrames: 48_000 * 600, sampleRate: 48_000, channelCount: 2,
+            clippedSamples: 3, longestSilentFrames: 0, peakAmplitude: 1, readError: nil
+        )
+        single.clippedRuns = 1
+        single.clippedBlocks = 1
+        single.totalBlocks = 12_000
+        let finding = single.findings.first { $0.kind == .clipping }
+        #expect(finding?.severity == .info)
+        #expect(finding?.summary == "1 clipping run")
+    }
+
+    private func clippingSeverity(_ evidence: StreamIntegrityEvidence) -> IntegrityFinding.Severity? {
+        evidence.findings.first { $0.kind == .clipping }?.severity
+    }
+
+    @Test func clippingIsGradedByProgrammeTimeOnLosslessAndAAC() throws {
+        let directory = try makeTemporaryDirectory("bit-check-clipping-grades")
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        struct Case { let name: String; let gainDB: Double }
+        let cases = [Case(name: "limited", gainDB: -0.1), Case(name: "plus1", gainDB: 1), Case(name: "plus6", gainDB: 6)]
+        var measured: [String: (wav: StreamIntegrityEvidence, aac: StreamIntegrityEvidence)] = [:]
+        for item in cases {
+            let wav = directory.appending(path: "\(item.name).wav")
+            let aac = directory.appending(path: "\(item.name).m4a")
+            try writeSwellingProgramme(to: wav, gainDB: item.gainDB)
+            try convert(wav, to: aac, fileFormat: "m4af", dataFormat: "aac", bitrate: 256_000)
+            let pair = (
+                wav: NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: wav),
+                aac: NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: aac)
+            )
+            #expect(pair.wav.codec == .lossless)
+            #expect(pair.aac.codec == .aac)
+            #expect(!pair.wav.isTechnicallyDefective && !pair.aac.isTechnicallyDefective)
+            #expect(!pair.aac.peaksAreLowerBounds, "AAC decodes are not clamped")
+            measured[item.name] = pair
+        }
+        func describe(_ evidence: StreamIntegrityEvidence) -> String {
+            String(format: "runs=%lld time=%.4f findings=%@", evidence.clippedRuns,
+                   evidence.clippedTimeFraction, evidence.findingKeys)
+        }
+
+        // A master limited to −0.1 dBFS never reaches full scale, and its AAC
+        // decode overshoots too rarely to be reported.
+        let limited = try #require(measured["limited"])
+        #expect(limited.wav.clippedRuns == 0, "\(describe(limited.wav))")
+        #expect(clippingSeverity(limited.wav) == nil)
+        #expect(clippingSeverity(limited.aac) == nil, "\(describe(limited.aac))")
+
+        // A dense master driven 9 dB into a −0.1 dBFS look-ahead limiter
+        // never reaches full scale losslessly. Its AAC decode overshoots the
+        // ceiling in brief peaks that never form a clipping run.
+        let brickwallWAV = directory.appending(path: "brickwall.wav")
+        let brickwallAAC = directory.appending(path: "brickwall.m4a")
+        let dense = denseNoise(count: 44_100 * 10)
+        let drive = pow(10, 9.0 / 20) / (dense.map(abs).max() ?? 1)
+        let ceiling = pow(10, -0.1 / 20)
+        let limiterOutput = lookAheadLimit(dense.map { $0 * drive }, ceiling: ceiling)
+        #expect(limiterOutput.map(abs).max() ?? 0 <= ceiling + 1e-12)
+        try writeSixteenBitStereo(to: brickwallWAV, sampleRate: 44_100, seconds: 10) { Float(limiterOutput[$0]) }
+        try convert(brickwallWAV, to: brickwallAAC, fileFormat: "m4af", dataFormat: "aac", bitrate: 256_000)
+        let brickwall = NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: brickwallWAV)
+        let brickwallDecoded = NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: brickwallAAC)
+        #expect(brickwall.clippedRuns == 0, "\(describe(brickwall))")
+        #expect(clippingSeverity(brickwall) == nil)
+        #expect(brickwallDecoded.peakAmplitude > Float(ceiling), "\(brickwallDecoded.peakAmplitude)")
+        #expect(clippingSeverity(brickwallDecoded) == nil, "\(describe(brickwallDecoded))")
+
+        // 1 dB into full scale clips only the loudest hits.
+        let plus1 = try #require(measured["plus1"])
+        #expect(clippingSeverity(plus1.wav) == .info, "\(describe(plus1.wav))")
+        #expect(clippingSeverity(plus1.aac) != .warning, "\(describe(plus1.aac))")
+
+        // 6 dB into full scale clips every hit.
+        let plus6 = try #require(measured["plus6"])
+        #expect(clippingSeverity(plus6.wav) == .warning, "\(describe(plus6.wav))")
+        #expect(clippingSeverity(plus6.aac) == .warning, "\(describe(plus6.aac))")
+        #expect(plus6.wav.clippedTimeFraction > plus1.wav.clippedTimeFraction)
+    }
+
+    @Test func mp3PeaksAboveTheDecoderClampAreLowerBounds() throws {
+        guard let ffmpegURL = externalFFmpegURL() else { return }
+        let directory = try makeTemporaryDirectory("bit-check-mp3-clamp")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let wav = directory.appending(path: "limited-noise.wav")
+        let mp3 = directory.appending(path: "limited-noise.mp3")
+        // Broadband noise peaking at −0.1 dBFS: the MP3 decode overshoots
+        // full scale by a fraction of a decibel, as hot masters do.
+        let samples = denseNoise(count: 44_100 * 10)
+        let scale = pow(10, -0.1 / 20) / (samples.map(abs).max() ?? 1)
+        try writeSixteenBitStereo(to: wav, sampleRate: 44_100, seconds: 10) { Float(samples[$0] * scale) }
+        try convertWithFFmpeg(ffmpegURL: ffmpegURL, source: wav, destination: mp3,
+                              codecArguments: ["-c:a", "libmp3lame", "-b:a", "192k"])
+
+        let evidence = NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: mp3)
+        #expect(evidence.isMPEGAudio)
+        #expect(evidence.codec == .mp3)
+        // The system decoder clamps the overshoot at 32767/32768, so the
+        // sample peak, true peak and overs are lower bounds.
+        #expect(evidence.peakAmplitude >= StreamIntegrityEvidence.Thresholds.decoderClampLevel)
+        #expect(evidence.peaksAreLowerBounds)
+        #expect(evidence.truePeakText?.hasPrefix("≥ ") == true, "\(evidence.truePeakText ?? "nil")")
+        #expect(!evidence.findings.contains { $0.kind == .interSamplePeaks })
+        // Clamped overshoot on an unclipped master stays below the warning.
+        #expect(clippingSeverity(evidence) != .warning, "time \(evidence.clippedTimeFraction)")
+
+        // The same source losslessly is not a lower bound.
+        let lossless = NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: wav)
+        #expect(!lossless.peaksAreLowerBounds)
+        #expect(lossless.truePeakText?.hasPrefix("≥") == false)
+
+        let frames = try #require(evidence.mpegFrames)
+        #expect(frames.resyncs.isEmpty)
+        #expect(frames.headerTag == "Info" || frames.headerTag == "Xing")
+        #expect(frames.missingFrames == 0)
+        #expect(!evidence.isTechnicallyDefective)
+    }
+
+    // MARK: - MPEG frame walker
+
+    /// Synthetic Layer III frames with silent (zero) bodies. The default is
+    /// MPEG-1, 44.1 kHz, 128 kbit/s, stereo, no CRC: 417-byte frames of 1,152
+    /// samples. `mpeg2Mono` gives MPEG-2, 22.05 kHz, 64 kbit/s, mono:
+    /// 208-byte frames of 576 samples.
+    private func syntheticMP3Frames(
+        _ count: Int,
+        infoFrameCount: Int? = nil,
+        vbriFrameCount: Int? = nil,
+        crc: Bool = false,
+        mpeg2Mono: Bool = false
+    ) -> [UInt8] {
+        let frameLength = mpeg2Mono ? 208 : 417
+        var frame = [UInt8](repeating: 0, count: frameLength)
+        frame[0] = 0xFF
+        frame[1] = (mpeg2Mono ? 0xF3 : 0xFB) & (crc ? 0xFE : 0xFF)
+        frame[2] = mpeg2Mono ? 0x80 : 0x90
+        frame[3] = mpeg2Mono ? 0xC0 : 0x00
+        func bigEndian(_ value: Int) -> [UInt8] {
+            [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: UInt32(value) >> $0) }
+        }
+        var bytes: [UInt8] = []
+        if let infoFrameCount {
+            var info = frame
+            // The tag follows the side information (32 bytes for MPEG-1
+            // stereo, 9 for MPEG-2 mono); encoders do not count the CRC.
+            let tag = 4 + (mpeg2Mono ? 9 : 32)
+            info.replaceSubrange(tag..<(tag + 4), with: Array("Info".utf8))
+            info.replaceSubrange((tag + 4)..<(tag + 8), with: [0, 0, 0, 1])
+            info.replaceSubrange((tag + 8)..<(tag + 12), with: bigEndian(infoFrameCount))
+            bytes += info
+        }
+        if let vbriFrameCount {
+            var vbri = frame
+            vbri.replaceSubrange(36..<40, with: Array("VBRI".utf8))
+            vbri.replaceSubrange(50..<54, with: bigEndian(vbriFrameCount))
+            bytes += vbri
+        }
+        for _ in 0..<count { bytes += frame }
+        return bytes
+    }
+
+    private func walk(_ bytes: [UInt8]) -> MPEGFrameIntegrity? {
+        bytes.withUnsafeBytes { NativeTrueBitrateAnalyzer.inspectMPEGFrames(bytes: $0) }
+    }
+
+    private func mpegEvidence(_ frames: MPEGFrameIntegrity) -> StreamIntegrityEvidence {
+        StreamIntegrityEvidence(
+            declaredFrames: frames.samplesFound, decodedFrames: frames.samplesFound, sampleRate: 44_100,
+            channelCount: 2, clippedSamples: 0, longestSilentFrames: 0, peakAmplitude: 0.5, readError: nil,
+            truePeakAmplitude: 0.5, codec: .mp3, isMPEGAudio: true, mpegFrames: frames
+        )
+    }
+
+    @Test func mpegWalkerCountsCleanFramesAndIgnoresTags() throws {
+        let clean = try #require(walk(syntheticMP3Frames(100, infoFrameCount: 100)))
+        #expect(clean.sampleRate == 44_100)
+        #expect(clean.samplesPerFrame == 1_152)
+        #expect(clean.framesFound == 100)
+        #expect(clean.headerTag == "Info")
+        #expect(clean.headerFrameCount == 100)
+        #expect(clean.missingFrames == 0)
+        #expect(clean.resyncs.isEmpty)
+        #expect(clean.leadingJunkBytes == 0)
+        #expect(mpegEvidence(clean).findings.isEmpty)
+
+        // ID3v2 in front, ID3v1, APEv2 and Lyrics3v2 behind: none of them is audio.
+        var id3v2: [UInt8] = Array("ID3".utf8) + [4, 0, 0, 0, 0, 1, 0]  // 128-byte body
+        id3v2 += [UInt8](repeating: 0x41, count: 128)
+        let lyrics = Array("LYRICSBEGIN".utf8) + Array("IND00003110".utf8)
+        let lyricsTag = lyrics + Array(String(format: "%06d", lyrics.count).utf8) + Array("LYRICS200".utf8)
+        var ape = [UInt8](repeating: 0x42, count: 40) + Array("APETAGEX".utf8)
+        ape += [0xD0, 0x07, 0, 0]          // version 2000
+        ape += [72, 0, 0, 0]               // items plus footer
+        ape += [0, 0, 0, 0, 0, 0, 0, 0]    // item count, flags (no header)
+        ape += [UInt8](repeating: 0, count: 8)
+        let id3v1 = Array("TAG".utf8) + [UInt8](repeating: 0x20, count: 125)
+        let tagged = try #require(walk(id3v2 + syntheticMP3Frames(100, infoFrameCount: 100) + lyricsTag + ape + id3v1))
+        #expect(tagged.framesFound == 100, "frames \(tagged.framesFound)")
+        #expect(tagged.resyncs.isEmpty)
+        #expect(tagged.leadingJunkBytes == 0)
+        #expect(tagged.missingFrames == 0)
+
+        // Leading junk before the first chained header is not a resync.
+        let leading = try #require(walk([UInt8](repeating: 0x11, count: 300) + syntheticMP3Frames(50)))
+        #expect(leading.leadingJunkBytes == 300)
+        #expect(leading.framesFound == 50)
+        #expect(leading.resyncs.isEmpty)
+        #expect(leading.headerFrameCount == nil)
+
+        #expect(walk([UInt8](repeating: 0, count: 4_096)) == nil)
+    }
+
+    @Test func mpegWalkerFindsInsertedJunkAsOneResync() throws {
+        var bytes = syntheticMP3Frames(100, infoFrameCount: 100)
+        let insertAt = 417 * 51
+        bytes.insert(contentsOf: [UInt8](repeating: 0x55, count: 1_000), at: insertAt)
+        let frames = try #require(walk(bytes))
+        #expect(frames.resyncs.count == 1)
+        let resync = try #require(frames.resyncs.first)
+        // The frame before the damage is intact and still counts.
+        #expect(resync.byteOffset == insertAt)
+        #expect(resync.skippedBytes == 1_000)
+        #expect(frames.framesFound == 100)
+        #expect(frames.missingFrames == 0)
+
+        let evidence = mpegEvidence(frames)
+        #expect(evidence.findings.map(\.kind) == [.frameSyncLoss])
+        #expect(evidence.findings.first?.severity == .warning)
+        #expect(!evidence.isTechnicallyDefective)
+    }
+
+    @Test func mpegWalkerSkipsTagsBetweenJoinedFiles() throws {
+        let id3v2: [UInt8] = Array("ID3".utf8) + [3, 0, 0, 0, 0, 0, 64] + [UInt8](repeating: 0x41, count: 64)
+        let id3v1 = Array("TAG".utf8) + [UInt8](repeating: 0x20, count: 125)
+        var apev2 = Array("APETAGEX".utf8) + [0xD0, 0x07, 0, 0] + [40, 0, 0, 0]
+        apev2 += [0, 0, 0, 0, 0, 0, 0, 0xA0] + [UInt8](repeating: 0, count: 8)
+        apev2 += [UInt8](repeating: 0x42, count: 8)  // items, then the footer
+        apev2 += Array("APETAGEX".utf8) + [0xD0, 0x07, 0, 0] + [40, 0, 0, 0]
+        apev2 += [0, 0, 0, 0, 0, 0, 0, 0x80] + [UInt8](repeating: 0, count: 8)
+        // `cat a.mp3 b.mp3 c.mp3`, each file carrying its own tags.
+        let joined = id3v2 + syntheticMP3Frames(40) + id3v1 + id3v2 + syntheticMP3Frames(40)
+            + apev2 + syntheticMP3Frames(40)
+        let frames = try #require(walk(joined))
+        #expect(frames.framesFound == 120)
+        #expect(frames.midStreamTags == 3)
+        #expect(frames.resyncs.isEmpty, "\(frames.resyncs)")
+    }
+
+    @Test func mpegWalkerReadsCRCVBRIAndMPEG2Headers() throws {
+        // CRC-protected: the Info tag still sits right after the side information.
+        let crc = try #require(walk(syntheticMP3Frames(100, infoFrameCount: 100, crc: true)))
+        #expect(crc.headerTag == "Info")
+        #expect(crc.headerFrameCount == 100)
+        #expect(crc.framesFound == 100)
+        let crcShort = try #require(walk(syntheticMP3Frames(100, infoFrameCount: 200, crc: true)))
+        #expect(mpegEvidence(crcShort).findings.map(\.kind) == [.frameCountShortfall])
+
+        // A VBRI count includes the VBRI frame itself.
+        let vbri = try #require(walk(syntheticMP3Frames(100, vbriFrameCount: 101)))
+        #expect(vbri.headerTag == "VBRI")
+        #expect(vbri.headerFrameCount == 100)
+        #expect(vbri.missingFrames == 0)
+
+        // MPEG-2 mono: 576 samples a frame, Info tag 9 bytes of side information in.
+        let mpeg2 = try #require(walk(syntheticMP3Frames(100, infoFrameCount: 100, mpeg2Mono: true)))
+        #expect(mpeg2.sampleRate == 22_050)
+        #expect(mpeg2.samplesPerFrame == 576)
+        #expect(mpeg2.framesFound == 100)
+        #expect(mpeg2.headerFrameCount == 100)
+        let mpeg2Short = try #require(walk(syntheticMP3Frames(100, infoFrameCount: 160, mpeg2Mono: true)))
+        #expect(abs(mpeg2Short.missingSeconds - 60 * 576 / 22_050.0) < 1e-9)
+
+        // A lone valid-looking header after leading junk, running past the
+        // end, is not a stream.
+        let lone: [UInt8] = [UInt8](repeating: 0x11, count: 100) + [0xFF, 0xFB, 0x90, 0x00] + [UInt8](repeating: 0, count: 50)
+        #expect(walk(lone) == nil)
+    }
+
+    @Test func mpegWalkerComparesFramesWithTheInfoCount() throws {
+        // 100 of 200 declared frames: 2.6 s missing is a defect.
+        let truncated = try #require(walk(syntheticMP3Frames(100, infoFrameCount: 200)))
+        #expect(truncated.missingFrames == 100)
+        let truncatedEvidence = mpegEvidence(truncated)
+        #expect(truncatedEvidence.findings.map(\.kind) == [.frameCountShortfall])
+        #expect(truncatedEvidence.findings.first?.severity == .defect)
+        #expect(truncatedEvidence.isTechnicallyDefective)
+
+        // 100 of 120: 0.52 s missing is a warning.
+        let short = try #require(walk(syntheticMP3Frames(100, infoFrameCount: 120)))
+        #expect(short.missingFrames == 20)
+        let shortEvidence = mpegEvidence(short)
+        #expect(shortEvidence.findings.map(\.kind) == [.frameCountShortfall])
+        #expect(shortEvidence.findings.first?.severity == .warning)
+
+        // One frame of disagreement is tolerated.
+        let offByOne = try #require(walk(syntheticMP3Frames(100, infoFrameCount: 101)))
+        #expect(mpegEvidence(offByOne).findings.isEmpty)
+        // More frames than declared is not damage.
+        let extra = try #require(walk(syntheticMP3Frames(100, infoFrameCount: 90)))
+        #expect(mpegEvidence(extra).findings.isEmpty)
+    }
+
+    @Test func damagedEncodedMP3sAreFoundByTheFrameWalker() throws {
+        guard let ffmpegURL = externalFFmpegURL() else { return }
+        let directory = try makeTemporaryDirectory("bit-check-mp3-damage")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let wav = directory.appending(path: "source.wav")
+        let vbr = directory.appending(path: "vbr.mp3")
+        let cbr = directory.appending(path: "cbr.mp3")
+        try writeBroadbandSource(to: wav, durationSeconds: 8)
+        try convertWithFFmpeg(ffmpegURL: ffmpegURL, source: wav, destination: vbr,
+                              codecArguments: ["-c:a", "libmp3lame", "-q:a", "2"])
+        try convertWithFFmpeg(ffmpegURL: ffmpegURL, source: wav, destination: cbr,
+                              codecArguments: ["-c:a", "libmp3lame", "-b:a", "128k"])
+
+        // A VBR file cut to 60% keeps a Xing count for the whole stream.
+        let truncated = directory.appending(path: "truncated.mp3")
+        try truncate(vbr, to: truncated, keeping: 0.6)
+        let truncatedEvidence = NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: truncated)
+        let truncatedFrames = try #require(truncatedEvidence.mpegFrames)
+        #expect(truncatedFrames.headerTag == "Xing")
+        #expect(truncatedFrames.missingSeconds > 2, "missing \(truncatedFrames.missingSeconds) s")
+        #expect(truncatedEvidence.findings.contains { $0.kind == .frameCountShortfall && $0.severity == .defect },
+                "\(truncatedEvidence.findingKeys)")
+        try expectDefectiveResult(for: truncated)
+
+        // Bytes inserted mid-stream are concealed by the decoder but break the frame chain.
+        var bytes = try Data(contentsOf: cbr)
+        bytes.insert(contentsOf: Data(repeating: 0x55, count: 1_000), at: bytes.count / 2)
+        let spliced = directory.appending(path: "spliced.mp3")
+        try bytes.write(to: spliced)
+        let splicedEvidence = NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: spliced)
+        let splicedFrames = try #require(splicedEvidence.mpegFrames)
+        #expect(splicedFrames.resyncs.count == 1)
+        #expect(splicedEvidence.findings.contains { $0.kind == .frameSyncLoss && $0.severity == .warning },
+                "\(splicedEvidence.findingKeys)")
+        #expect(!splicedEvidence.isTechnicallyDefective, "\(splicedEvidence.findingKeys)")
+
+        // The intact encodes have neither finding.
+        for intact in [vbr, cbr] {
+            let evidence = NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: intact)
+            #expect(!evidence.findings.contains { [.frameSyncLoss, .frameCountShortfall].contains($0.kind) },
+                    "\(intact.lastPathComponent): \(evidence.findingKeys)")
+        }
     }
 
     @Test func nativeCodecCorpusSeparatesGenuineAndTranscodedLossless() throws {
@@ -1021,6 +1467,18 @@ struct BitCheckTests {
             "clipping_ratio",
             "peak_amplitude",
             "longest_silence_seconds",
+            "sample_peak_dbfs",
+            "true_peak_dbtp",
+            "true_peak_overs",
+            "clipped_runs",
+            "clipped_run_ratio",
+            "reached_end_of_file_early",
+            "integrity_findings",
+            "clipped_time_fraction",
+            "longest_clipped_run_ms",
+            "peaks_lower_bound",
+            "mpeg_resyncs",
+            "mpeg_missing_frames",
         ]]
 
         for (index, fileURL) in files.enumerated() {
@@ -1066,6 +1524,18 @@ struct BitCheckTests {
                 String(format: "%.9f", integrity.clippingRatio),
                 String(format: "%.6f", integrity.peakAmplitude),
                 String(format: "%.6f", integrity.longestSilenceSeconds),
+                integrity.samplePeakDBFS.map { String(format: "%.3f", $0) } ?? "",
+                integrity.truePeakDBTP.map { String(format: "%.3f", $0) } ?? "",
+                String(integrity.truePeakOvers),
+                String(integrity.clippedRuns),
+                String(format: "%.9f", integrity.clippedRunRatio),
+                integrity.reachedEndOfFileEarly ? "true" : "false",
+                integrity.findingKeys,
+                String(format: "%.6f", integrity.clippedTimeFraction),
+                String(format: "%.3f", integrity.longestClippedRunSeconds * 1000),
+                integrity.peaksAreLowerBounds ? "true" : "false",
+                integrity.mpegFrames.map { String($0.resyncs.count) } ?? "",
+                integrity.mpegFrames.map { String($0.missingFrames) } ?? "",
             ])
             print("Evaluated external corpus file \(index + 1) of \(files.count)")
         }
@@ -1709,6 +2179,8 @@ nonisolated private enum ControlledCorpusEvaluator {
             "opus_intensity_detected", "opus_intensity_fraction", "opus_intensity_start_khz", "opus_estimated_kbps",
             "lossless_edge_khz", "edge_wall_drop_db", "transient_exceeding_fraction", "transient_upper_edge_khz",
             "sample_peak_dbfs", "true_peak_dbtp", "true_peak_overs", "clipped_runs", "integrity_findings",
+            "clipped_time_fraction", "longest_clipped_run_ms", "peaks_lower_bound", "mpeg_resyncs",
+            "mpeg_missing_frames",
         ]
 
         let lock = NSLock()
@@ -1751,6 +2223,11 @@ nonisolated private enum ControlledCorpusEvaluator {
                 technical.map { String($0.truePeakOvers) } ?? "",
                 technical.map { String($0.clippedRuns) } ?? "",
                 technical?.findingKeys ?? "",
+                technical.map { String(format: "%.6f", $0.clippedTimeFraction) } ?? "",
+                technical.map { String(format: "%.3f", $0.longestClippedRunSeconds * 1000) } ?? "",
+                technical.map { $0.peaksAreLowerBounds ? "true" : "false" } ?? "",
+                technical?.mpegFrames.map { String($0.resyncs.count) } ?? "",
+                technical?.mpegFrames.map { String($0.missingFrames) } ?? "",
             ]
             lock.lock()
             rows[index] = row
