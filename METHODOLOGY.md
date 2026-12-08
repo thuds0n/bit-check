@@ -586,6 +586,7 @@ while declaredFrames == 0 or decodedFrames < declaredFrames:
         peakAmplitude   = max(peakAmplitude, max(m))
         clippedSamples += count(m ≥ 0.999)
         clippedRuns    += runs of ≥ 3 consecutive samples with m ≥ 0.999 (runs continue across chunks)
+        clippedBlocks  ∪= every 50 ms block a run overlaps (one set shared by all channels)
         update true peak (below)
 
     framePeak = max |x| across channels for each frame
@@ -618,6 +619,10 @@ shortfallSeconds     = missingFrames / sampleRate
 shortfallRatio       = missingFrames / declaredFrames
 clippingRatio        = clippedSamples / (decodedFrames × channelCount)
 clippedRunRatio      = clippedRunSamples / (decodedFrames × channelCount)
+blockFrames          = round(0.05 s × sampleRate)
+clippedTimeFraction  = |clippedBlocks| / ceil(decodedFrames / blockFrames)
+isLossless           = stream format is linear PCM, ALAC or FLAC
+peaksAreLowerBounds  = MPEG audio stream and peakAmplitude ≥ 32767/32768
 longestSilence       = longestSilentFrames / sampleRate
 durationTruncated    = missingFrames > max(1.0 s × sampleRate, 0.005 × declaredFrames)
 ```
@@ -632,17 +637,56 @@ Each finding has a severity. Defects override the spectral verdict with `technic
 | `decodeFailure` | defect | A non-end-of-file read error after at least one frame |
 | `emptyStream` | defect | The stream opens and decodes no frames without an error |
 | `durationShortfall` | defect | `durationTruncated`: the stream is truncated or its header overstates the length |
-| `clipping` | warning at ≥ 10 clipped runs, info at 1–9 | Runs of ≥ 3 consecutive samples at or above 0.999 (−0.0087 dBFS) on one channel |
-| `interSamplePeaks` | warning at ≥ 10 points above 0 dBTP, info at 1–9 | 4× oversampled points above 1.0 |
+| `frameCountShortfall` | defect above 1.0 s missing, else warning | MPEG audio only: more than one frame missing against the Xing, Info or VBRI frame count |
+| `frameSyncLoss` | warning | MPEG audio only: the frame chain breaks at least once after the stream locks |
+| `clipping` | lossless: info for any run, warning at ≥ 5% of programme time. Lossy: none below 0.5%, info from 0.5%, warning at ≥ 5% | `clippedTimeFraction`, from runs of ≥ 3 consecutive samples at or above 0.999 (−0.0087 dBFS) on one channel |
+| `interSamplePeaks` | info, lossless streams only | Any 4× oversampled point above 1.0. Titled "sustained" at ≥ +1.0 dBTP with ≥ 60 points per minute |
 | `longSilence` | info | Longest run below −60 dBFS lasts at least 10 s |
 
 Rationale:
 
 - **Full scale.** 0.999 sits just below integer full scale (32767/32768 = −0.0003 dBFS at 16 bits). It catches full scale at every bit depth without counting peaks limited to −0.1 dBFS.
 - **Clipping runs.** One or two full-scale samples can be a legitimate peak. Three or more consecutive samples form the flat top of a cut-off waveform. Clipping is a mastering property of the programme and not a stream defect, so it is never more than a warning. Clipping that was later scaled below full scale is not detected.
-- **Inter-sample peaks.** Points above 0 dBTP clip in a D/A converter, a sample-rate converter, or a lossy encoder's decoder. Ten points separate sustained overs from a single transient. Decoded lossy files can carry sample values above 1.0, which count as overs.
+- **Programme time.** A count of runs grows with track length and with how the decoder treats overshoot, so it cannot separate a loud master from a clipped one. The share of 50 ms blocks touched by a run can. A long run marks every block it overlaps, and a block counts once however many channels clip in it. Hard clipping a few decibels into full scale reaches several percent; 5% means clearly clipped for any codec. When the fraction rounds below 0.01%, the summary gives the run count instead.
+- **Lossy decodes.** A lossy decode of a master limited near full scale overshoots it. Short overshoots do not form runs, and the 0.5% floor keeps the remainder from being reported. A look-ahead limiter at −0.1 dBFS produces no run after AAC coding, while a waveform cut flat at −0.1 dBFS does, and is reported as the clipping it is.
+- **Decoder clamp.** The system MP3 decoder returns 16-bit samples saturated at −1 and 32767/32768, whatever output format is requested. When a decoded MPEG audio peak reaches that level, the sample peak, true peak and over count understate the stream. They are marked as lower bounds and shown with "≥", and saturated overshoot counts toward clipping runs. AAC decodes are not clamped.
+- **Inter-sample peaks.** Points above 0 dBTP clip in a D/A converter, a sample-rate converter, or a lossy encoder. Loud lossless masters sit at +1 to +2 dBTP by choice, so the finding is informational. Lossy decodes overshoot 0 dBFS routinely, so their true peak is reported as a measurement and not graded.
 - **Duration.** The shortfall must exceed both one second and 0.5% of the declared length. This leaves headroom for codec priming, padding and estimated lengths. A file whose decodable audio ends early, or whose header claims more frames than exist, ends at end-of-file before the declared length.
 - **Silence.** Long silence is common in hidden tracks and classical recordings, so it is informational only.
+
+### MPEG audio frame check
+
+The system decoder conceals MPEG frame damage and reports a shortened stream as complete, so MPEG audio files (Layer I–III format IDs, or an `mp3`, `mp2`, `mp1` or `mpga` extension) are also walked as bytes, memory-mapped, without decoding.
+
+```
+header (4 bytes): sync 11 bits, version (MPEG-1 / 2 / 2.5), layer, bitrate index, sample-rate index, padding
+    reject: reserved version or layer, free-format (index 0), bitrate index 15, sample-rate index 3, emphasis 2
+frameBytes   Layer I:   (12 × bitrate / sampleRate + padding) × 4        384 samples
+             Layer II:   144 × bitrate / sampleRate + padding           1152 samples
+             Layer III: (144 or 72) × bitrate / sampleRate + padding    1152 samples (MPEG-1), 576 (MPEG-2 / 2.5)
+key          = (version, layer, sampleRate)           // constant through a stream
+
+start        = after every leading ID3v2 tag
+end          = file size less trailing ID3v1 (128 bytes), APEv2 and Lyrics3v2 tags, repeated until none remain
+lock         = first offset where three headers chain with one key; bytes before it are leading junk
+               a header that runs past `end` completes a chain only after a second header, or when it ends exactly at `end`
+after lock, at each expected frame boundary:
+    header with the stream's key        → one frame; advance by frameBytes
+    ID3v2, ID3v1 or headed APEv2 tag    → skip it (joined files carry these between streams)
+    otherwise                           → scan forward to the next chain with the stream's key; record a resync
+                                          (offset, bytes skipped, programme time) when one is found before `end`
+```
+
+The first frame is a header frame, and is not audio, when it carries `Xing` or `Info` straight after the Layer III side information (32 bytes for MPEG-1 stereo, 17 for MPEG-1 mono and MPEG-2 stereo, 9 for MPEG-2 mono), or `VBRI` at byte 36. Encoders place `Xing`/`Info` without counting a CRC; the position two bytes later is accepted as well. The `Xing`/`Info` frame count excludes the header frame. The `VBRI` count includes it, so one is subtracted.
+
+```
+missingFrames  = max(0, declaredFrames − framesFound)       // 0 without a frame count
+missingSeconds = missingFrames × samplesPerFrame / sampleRate
+frameCountShortfall  when missingFrames > 1:  defect if missingSeconds > 1.0, else warning
+frameSyncLoss        when any resync was recorded: warning
+```
+
+A frame whose header is valid counts even when damage follows it, so inserted bytes lose no frames and deleted or overwritten bytes lose only the frames they destroyed. A shortfall with no resync is titled "Truncated" when it is a defect; with resyncs it is "Missing frames", because the audio was lost mid-stream. More frames than declared is not a finding. Sync loss stays a warning: the audio either side of it still plays.
 
 Limits of what the system decoder exposes:
 
@@ -652,7 +696,7 @@ Limits of what the system decoder exposes:
 
 When spectral analysis fails, the full-stream pass still runs and the result keeps no verdict. A truncation or decode failure found there gives the row the defect label. An `unreadable` stream reads "Could not decode" instead, because a valid stream can use features the system decoder does not support, such as the very small fixed FLAC block sizes some encoders write.
 
-Results expose the findings, most severe first, as `RunResult.integrityFindings`. Each finding carries a kind, a severity, a title, a compact summary, and a sentence of detail. The results table shows defects, else warnings, else `No issues · TP x dBTP`. CSV exports add `clipped_runs`, `true_peak_dbtp`, `true_peak_overs`, and `integrity_findings`, a list of `severity:kind` pairs separated by semicolons.
+Results expose the findings, most severe first, as `RunResult.integrityFindings`. Each finding carries a kind, a severity, a title, a compact summary, and a sentence of detail. The results table shows defects, else warnings, else `No issues · TP x dBTP`. CSV exports add `clipped_runs`, `true_peak_dbtp`, `true_peak_overs`, `integrity_findings` (a list of `severity:kind` pairs separated by semicolons), `clipped_time_fraction`, `longest_clipped_run_ms`, `peaks_lower_bound`, `mpeg_resyncs`, and `mpeg_missing_frames`.
 
 ---
 
@@ -753,7 +797,7 @@ The estimate is converted into an explicit `AnalysisVerdict` rather than relying
 | `likelyTranscoded` | Lossless profile and bandwidth assessment `transcoded`, labelled with the source-bitrate estimate |
 | `lossyAsExpected` | Known lossy profile; the source-bitrate estimate is omitted when model confidence is below 0.30 |
 | `inconclusive` | Lossless profile with an undecidable bandwidth assessment, carrying its reason |
-| `technicallyDefective` | A defect finding from the full-stream pass (unreadable, decode failure, empty stream, or duration shortfall), carrying the finding's summary as its reason. It overrides every spectral verdict; warnings never do |
+| `technicallyDefective` | A defect finding from the full-stream pass (unreadable, decode failure, empty stream, duration shortfall, or more than one second of MPEG frames missing), carrying the finding's summary as its reason. It overrides every spectral verdict; warnings never do |
 
 The enum owns the current user-facing labels, while the underlying class and associated source estimate remain independently testable.
 
