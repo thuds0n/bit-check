@@ -389,15 +389,17 @@ Classification uses distance-weighted scoring over absolute Hz threshold ranges.
 ```
 func classifyContinuous(cutoffHz, sampleRate):
     if cutoffHz is not finite or cutoffHz ≤ 0:
-        return ("unknown", 0)
+        return (unknown, 0)
 
     nearest = bucket whose centre has the smallest absolute distance from cutoffHz
     spread  = max(100 Hz, (nearest.hi - nearest.lo) × 0.55)
     score   = exp(-|cutoffHz - nearest.center| / spread)
     score   = clamp(score, 0.30, 0.99)
 
-    return (nearest.label, score)
+    return (lossy(nearest.kbps, codec, codecBasis, tier = cutoff(ladder), evidence = cutoffHz), score)
 ```
+
+MP3, lossless and unrecognised containers use the MP3 reference ladder; AAC and Opus streams use their own. The codec is the stream's own for MP3, AAC and Opus, and unknown for lossless and unrecognised containers, because bandwidth alone does not name an earlier codec (see [Result Model](#result-model)).
 
 The named tiers form the product's granular bitrate vocabulary. A valid cutoff always receives the nearest tier, while distance continuously reduces confidence; falling into a narrow gap between provisional ranges no longer erases the estimate. The bucket centres and ranges remain provisional until validated against independently generated, encoder-diverse material.
 
@@ -800,6 +802,63 @@ The estimate is converted into an explicit `AnalysisVerdict` rather than relying
 | `technicallyDefective` | A defect finding from the full-stream pass (unreadable, decode failure, empty stream, duration shortfall, or more than one second of MPEG frames missing), carrying the finding's summary as its reason. It overrides every spectral verdict; warnings never do |
 
 The enum owns the current user-facing labels, while the underlying class and associated source estimate remain independently testable.
+
+---
+
+## Result Model
+
+Each result keeps three things apart: what the file declares, what was measured, and the source estimated from the measurements. The display strings are derived from typed values and are unchanged.
+
+### Stream properties (`StreamProperties`)
+
+Read from Core Audio without decoding, once per opened file. A value that cannot be read is empty; nothing is estimated from the decoded audio.
+
+| Field | Source |
+|-------|--------|
+| Container | `kAudioFilePropertyFileFormat` (`WAVE`, `AIFF`, `m4af`, `caff`, `flac`, `MPG3`, `adts`, `Oggf`) |
+| Codec | First `kAudioFilePropertyFormatList` entry, else the data format: PCM, ALAC, FLAC, MP3, AAC-LC, HE-AAC v1, HE-AAC v2, Opus, or other with its four-character code. The data format alone describes only the AAC-LC core of HE-AAC |
+| Sample rate, channels | Decoded output format. HE-AAC reports 44.1 kHz, not its 22.05 kHz core |
+| Channel layout | Format-list layout tag, omitted when it only states a channel count |
+| Bit depth | PCM: bits per channel and the float flag. ALAC and FLAC: format flags 1/2/3/4 = 16/20/24/32 bits. Lossy streams have none: the encoder's input depth is not a property of the stream |
+| Duration | Decodable frames ÷ sample rate (the packet table's valid frames where one exists, so encoder priming and remainder are excluded) |
+| Average bitrate | `kAudioFilePropertyAudioDataByteCount` × 8 ÷ duration. Headers and tags are excluded |
+| PCM data rate | Sample rate × channels × bit depth, for lossless streams only |
+| System bitrate | `kAudioFilePropertyBitRate`, the source of the existing "reported bitrate" text. It is an average, not a claim |
+| Claimed bitrate | What the stream's own headers state (below). Absent for PCM, ALAC, FLAC and Opus |
+| Rate control | PCM, lossless, constant, constant-or-average, variable, or unknown |
+
+**AAC claim.** The magic cookie of an MP4 AAC stream holds an MPEG-4 elementary stream descriptor (ISO/IEC 14496-1). Its decoder configuration descriptor (tag 4) carries a maximum and an average bitrate. A non-zero average is the claim; constant and average-bitrate encodes cannot be told apart from it, so rate control is *constant or average*. An average of zero with a non-zero maximum means *variable*. Descriptor lengths use the 7-bit continuation encoding, and any structure that does not fit the cookie yields no claim. HE-AAC v1 encoded at 48 kbps claims 48 kbps while its audio data averages less; the two are kept as separate fields.
+
+**MP3 claim.** The first MPEG frame after any ID3v2 tags (confirmed by a chain of frames) is checked for a Xing, Info or VBRI header frame. *Info* marks a constant-bitrate stream: its claim is the next frame's bitrate. *Xing* and *VBRI* mark a variable stream with no claim. Without a header frame, the first frame's bitrate is recorded as a first-frame claim, because nothing says the rest of the stream matches it.
+
+### Detected bandwidth (`DetectedBandwidth`)
+
+Frequencies measured from the decoded audio: the fused cutoff (the Cutoff column), Nyquist, and for lossless containers the floor-relative band edge and the codec low-pass estimate (the abrupt-shelf frequency when that test fired, otherwise the band edge). The SBR crossover is included only when replication was detected, the median Opus intensity start only when the intensity layout was detected or decided the tier, and the 99th-percentile edge of loud frames only when it was measured. These are measurements only; which of them decides the tier is unchanged (see [Source label for transcodes](#source-label-for-transcodes)).
+
+### Source estimate (`SourceEstimate`)
+
+| Kind | Meaning |
+|------|---------|
+| `lossless` | No lossy source is evident |
+| `unknown` | No estimate could be made (invalid cutoff, or declared HE-AAC without a measurable crossover) |
+| `lossy` | A bitrate tier with a codec hypothesis |
+
+A lossy estimate records the tier in kbps, the codec (unknown, MP3, AAC, Opus, HE-AAC, HE-AAC v1, HE-AAC v2), how the codec is known (`stream`: the stream declares it, so a profile chosen from the file extension alone gives an unknown codec; `signal`: a codec signature was found in the decoded audio; `none`: bandwidth only), what the tier was read from (a cutoff ladder, the SBR crossover, or the Opus intensity layout), and that measurement's frequency.
+
+The label is `"<kbps> kbps"` plus a codec suffix that is added only when the stream does not already say the codec:
+
+| Codec | Suffix |
+|-------|--------|
+| HE-AAC (signature, version unknown) | ` HE-AAC` |
+| HE-AAC v1 / v2 (declared by the stream) | ` HE-AAC v1` / ` HE-AAC v2` |
+| Opus found by signature in another container | ` Opus` |
+| Anything else | none |
+
+The high-bitrate confidence penalty applies to unsuffixed tiers of 192, 224, 256 and 320 kbps, exactly as before.
+
+### CSV columns
+
+All exports append, after the existing columns: `container_format`, `stream_codec`, `sample_rate_hz`, `channels`, `bit_depth` (an `f` suffix marks float), `duration_seconds`, `claimed_kbps`, `claimed_kbps_source`, `average_kbps`, `pcm_kbps`, `rate_control`, `source_kind`, `source_kbps`, `source_codec`, `source_codec_basis`, `source_tier_basis`, and `source_evidence_khz`. Stream columns are filled for files the system decoder cannot read when Audio File Services can still open them.
 
 ---
 
