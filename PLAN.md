@@ -76,7 +76,7 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 ### Verification status
 
 - The application builds successfully with the current Xcode toolchain.
-- The focused unit suite executes successfully: 58 tests covering the current foundation contracts, spectrogram width bounds, native and externally encoded codec corpora, granular tier mapping, temporal evidence, lossless bandwidth-edge assessment, edge-wall and transient-bandwidth evidence, full-stream technical evidence, clipping grading, MPEG frame integrity, bounded concurrency, and cancellation.
+- The focused unit suite executes successfully: 65 tests covering the current foundation contracts, the explicit stream and source model, spectrogram width bounds, native and externally encoded codec corpora, granular tier mapping, temporal evidence, lossless bandwidth-edge assessment, edge-wall and transient-bandwidth evidence, full-stream technical evidence, clipping grading, MPEG frame integrity, bounded concurrency, and cancellation.
 - The unit-test target now contains deterministic coverage for codec routing, absolute bandwidth mapping, independent training labels, distributed window selection, all-channel analysis, cutoff fusion, generated PCM metadata, native AAC/ALAC/FLAC encoding and transcoding, verdicts, confidence caps, stable result identity, and technical-quality measurements. The UI-test target remains template-only.
 - A read-only external corpus currently contributes 137 tracks: 56 filename-labelled bitrate mismatches, 39 composite technical-defect labels, and 42 unlabelled tracks. These are useful silver labels, not independent ground truth; the unlabelled group is excluded from scoring because it may include material added after the reference scan.
 - The original gap-based mapping matched 14 of 56 precise bitrate labels. Reclassifying the retained cutoffs by the nearest granular tier maps 37 of 56 to the same tier, but performance remains highly uneven by label and is not a held-out result.
@@ -101,8 +101,9 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 
 ### Correctness
 
-- Lossless-container failures are mapped through MP3 bitrate buckets even when the earlier codec is unknown.
-- Reported bitrate, encoded bitrate, PCM data rate, bit depth, sample rate, channel layout, and duration are not yet represented as distinct concepts throughout the result model.
+- Lossless-container transcodes are still tiered on the MP3 reference ladder. The source estimate now records the codec as unknown and names the ladder, but no codec-neutral ladder exists yet.
+- The results table still sorts and colours by parsing the bitrate text, so HE-AAC labels such as "48 kbps HE-AAC v1" sort as 481. The typed source estimate is available for a fix.
+- A file's ADPCM or µ-law stream in a WAV container is analysed as lossless (the extension decides), although its stream codec is recorded as neither PCM nor lossless.
 - Heuristic scores are displayed as confidence percentages without empirical calibration.
 - Codec routing recognises the encoded stream independently from the container and exposes the AAC profile, but still groups other codec families broadly (for example, MP3 encoder and Opus mode are not distinguished).
 - Channel and window disagreement contributes to stability but is not yet preserved as explicit per-channel evidence.
@@ -114,6 +115,7 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 
 ### Performance and resilience
 
+- Spectral measurements of AAC and HE-AAC streams shift slightly with unrelated changes to memory allocation: a single unused allocation in sample loading moved cutoff, stability and confidence values on 19 of 20 AAC files, and occasionally a confidence percentage. Other codecs are unaffected, and no verdict or source label changed across the controlled corpus. The source of the sensitivity (decoder output or vector arithmetic) is not yet located.
 - Folder discovery and metadata inspection can block the main actor.
 - Batch analysis is bounded to at most four concurrent files and supports cancellation, but it does not yet persist interrupted queue state across application launches.
 - Spectrogram rendering streams the file in chunks and caps each image at 4,096 × 320 pixels, so memory no longer grows with duration or sample rate. Render time still grows linearly with duration because every FFT frame is computed.
@@ -161,12 +163,12 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 ### Stage 2 — Correct analysis foundations
 
 - [x] Identify codec and container separately using stream metadata rather than extensions
-- [ ] Represent claimed bitrate, average encoded bitrate, PCM data rate, sample rate, bit depth, channels, and duration explicitly
+- [x] Represent claimed bitrate, average encoded bitrate, PCM data rate, sample rate, bit depth, channels, and duration explicitly
 - [x] Replace proportional sample-rate scaling with provisional absolute bandwidth models
 - [x] Analyse every decoded channel in the power domain without phase cancellation
 - [x] Sample multiple regions across the complete track
 - [x] Introduce explicit result classes for likely authentic, likely transcoded, lossy as expected, technically defective, and inconclusive outcomes
-- [ ] Separate detected bandwidth from estimated source bitrate and source-codec hypotheses
+- [x] Separate detected bandwidth from estimated source bitrate and source-codec hypotheses
 - [x] Preserve individual gradient, cumulative-energy, and noise-floor cutoffs plus spread and agreement
 - [x] Correct the training-label contract so only independent labels are trainable
 

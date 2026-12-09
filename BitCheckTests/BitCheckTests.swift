@@ -1136,6 +1136,220 @@ struct BitCheckTests {
         #expect(walk(lone) == nil)
     }
 
+    // MARK: - Explicit result model
+
+    @Test func sourceLabelsComeFromTypedEstimates() {
+        func lossy(_ kbps: Int, _ codec: SourceCodec, _ basis: SourceCodecBasis, _ tier: SourceTierBasis) -> String {
+            SourceEstimate.lossy(LossySource(kbps: kbps, codec: codec, codecBasis: basis, tierBasis: tier, evidenceHz: nil)).label
+        }
+        #expect(SourceEstimate.lossless.label == "lossless")
+        #expect(SourceEstimate.unknown.label == "unknown")
+        #expect(lossy(128, .unknown, .none, .cutoff(ladder: .mp3Reference)) == "128 kbps")
+        #expect(lossy(96, .opus, .stream, .opusIntensityStereo) == "96 kbps")
+        #expect(lossy(96, .opus, .signal, .opusIntensityStereo) == "96 kbps Opus")
+        #expect(lossy(48, .heAAC, .signal, .sbrCrossover) == "48 kbps HE-AAC")
+        #expect(lossy(48, .heAACv1, .stream, .sbrCrossover) == "48 kbps HE-AAC v1")
+        #expect(lossy(32, .heAACv2, .stream, .sbrCrossover) == "32 kbps HE-AAC v2")
+
+        // A lossless container's tier names no codec: only bandwidth backs it.
+        let transcoded = CodecProfile.lossless.classifyContinuous(cutoffHz: 16_000, sampleRate: 44_100)
+        let source = transcoded.source.lossySource
+        #expect(source?.kbps == 128)
+        #expect(source?.codec == .unknown)
+        #expect(source?.codecBasis == SourceCodecBasis.none)
+        #expect(source?.tierBasis == .cutoff(ladder: .mp3Reference))
+        #expect(source?.evidenceHz == 16_000)
+        let aac = CodecProfile.aac.classifyContinuous(cutoffHz: 16_000, sampleRate: 44_100).source.lossySource
+        #expect(aac?.codec == .aac)
+        #expect(aac?.codecBasis == .stream)
+        #expect(aac?.tierBasis == .cutoff(ladder: .aac))
+        #expect(CodecProfile.mp3.classifyContinuous(cutoffHz: .nan, sampleRate: 44_100).source == .unknown)
+
+        // A profile taken from the file extension names no codec.
+        let fromExtension = CodecProfile.mp3.classifyContinuous(cutoffHz: 16_000, sampleRate: 44_100).source
+        var layerTwo = StreamProperties()
+        layerTwo.codec = .other(formatID: kAudioFormatMPEGLayer2)
+        let unattributed = NativeTrueBitrateAnalyzer.attributingStreamCodecOnlyWhenDeclared(fromExtension, stream: layerTwo)
+        #expect(unattributed.lossySource?.codec == .unknown)
+        #expect(unattributed.lossySource?.codecBasis == SourceCodecBasis.none)
+        #expect(unattributed.label == fromExtension.label)
+        var layerThree = StreamProperties()
+        layerThree.codec = .mp3
+        #expect(NativeTrueBitrateAnalyzer.attributingStreamCodecOnlyWhenDeclared(fromExtension, stream: layerThree) == fromExtension)
+    }
+
+    @Test func explicitCSVColumnsMatchTheirHeader() {
+        #expect(ExplicitResultCSV.fields(stream: nil, source: nil).count == ExplicitResultCSV.header.count)
+        #expect(ExplicitResultCSV.fields(stream: nil, source: nil).allSatisfy { $0.isEmpty })
+        var stream = StreamProperties()
+        stream.containerTypeID = kAudioFileWAVEType
+        stream.codec = .linearPCM
+        stream.sampleRateHz = 44_100
+        stream.channelCount = 2
+        stream.bitDepth = DeclaredBitDepth(bits: 16, isFloat: false)
+        stream.declaredFrames = 441_000
+        stream.audioDataByteCount = 1_764_000
+        stream.rateControl = .pcm
+        let fields = ExplicitResultCSV.fields(stream: stream, source: .lossless)
+        let row = Dictionary(uniqueKeysWithValues: zip(ExplicitResultCSV.header, fields))
+        #expect(row["container_format"] == "WAVE")
+        #expect(row["stream_codec"] == "pcm")
+        #expect(row["duration_seconds"] == "10.000000")
+        #expect(row["average_kbps"] == "1411.200")
+        #expect(row["pcm_kbps"] == "1411.200")
+        #expect(row["source_kind"] == "lossless")
+        #expect(row["source_kbps"] == "")
+    }
+
+    @Test func decoderConfigBitratesAreReadFromTheDescriptor() {
+        func cookie(average: UInt32, maximum: UInt32, versionPrefix: Bool) -> [UInt8] {
+            func bigEndian(_ value: UInt32) -> [UInt8] { [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: value >> $0) } }
+            let specific: [UInt8] = [0x05, 0x02, 0x12, 0x10]
+            let config: [UInt8] = [0x40, 0x15, 0x00, 0x18, 0x00] + bigEndian(maximum) + bigEndian(average) + specific
+            let decoder: [UInt8] = [0x04, 0x80, 0x80, 0x80, UInt8(config.count)] + config
+            let sl: [UInt8] = [0x06, 0x01, 0x02]
+            let body: [UInt8] = [0x00, 0x00, 0x00] + decoder + sl
+            let es: [UInt8] = [0x03, UInt8(body.count)] + body
+            return (versionPrefix ? [0, 0, 0, 0] : []) + es
+        }
+        let constant = NativeTrueBitrateAnalyzer.mpeg4DecoderConfigBitrates(
+            cookie: cookie(average: 128_000, maximum: 140_000, versionPrefix: false)
+        )
+        #expect(constant?.average == 128_000)
+        #expect(constant?.maximum == 140_000)
+        let variable = NativeTrueBitrateAnalyzer.mpeg4DecoderConfigBitrates(
+            cookie: cookie(average: 0, maximum: 256_000, versionPrefix: true)
+        )
+        #expect(variable?.average == 0)
+        #expect(variable?.maximum == 256_000)
+        // Truncated or unrelated bytes give no claim.
+        let truncated = Array(cookie(average: 128_000, maximum: 140_000, versionPrefix: false).prefix(12))
+        #expect(NativeTrueBitrateAnalyzer.mpeg4DecoderConfigBitrates(cookie: truncated) == nil)
+        #expect(NativeTrueBitrateAnalyzer.mpeg4DecoderConfigBitrates(cookie: [0x12, 0x10]) == nil)
+    }
+
+    @Test func mpegStreamDeclarationReadsTheHeaderFrame() {
+        func declaration(_ bytes: [UInt8]) -> NativeTrueBitrateAnalyzer.MPEGStreamDeclaration? {
+            bytes.withUnsafeBytes { NativeTrueBitrateAnalyzer.mpegStreamDeclaration(bytes: $0) }
+        }
+        let info = declaration(syntheticMP3Frames(10, infoFrameCount: 10))
+        #expect(info?.headerTag == "Info")
+        #expect(info?.firstAudioFrameKbps == 128)
+        let vbri = declaration(syntheticMP3Frames(10, vbriFrameCount: 11))
+        #expect(vbri?.headerTag == "VBRI")
+        let untagged = declaration([0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 2, 0, 0] + syntheticMP3Frames(10))
+        #expect(untagged?.headerTag == nil)
+        #expect(untagged?.firstAudioFrameKbps == 128)
+        #expect(declaration([UInt8](repeating: 0, count: 2_000)) == nil)
+    }
+
+    @Test func streamPropertiesDescribeNativeFormats() throws {
+        let directory = try makeTemporaryDirectory("bit-check-stream-properties")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let wav = directory.appending(path: "source.wav")
+        try writeSixteenBitStereo(to: wav, sampleRate: 44_100, seconds: 4) { frame in
+            0.3 * Float(sin(2 * Double.pi * 997 * Double(frame) / 44_100))
+        }
+        let wav24 = directory.appending(path: "source24.wav")
+        let alac = directory.appending(path: "source.m4a")
+        let flac = directory.appending(path: "source.flac")
+        let aacConstant = directory.appending(path: "cbr.m4a")
+        let aacVariable = directory.appending(path: "vbr.m4a")
+        let heAAC = directory.appending(path: "he.m4a")
+        try convert(wav, to: wav24, fileFormat: "WAVE", dataFormat: "LEI24")
+        try convert(wav, to: alac, fileFormat: "m4af", dataFormat: "alac")
+        try convert(wav, to: flac, fileFormat: "flac", dataFormat: "flac")
+        try convert(wav, to: aacConstant, fileFormat: "m4af", dataFormat: "aac", bitrate: 128_000, strategy: 0)
+        try convert(wav, to: aacVariable, fileFormat: "m4af", dataFormat: "aac", bitrate: 128_000, strategy: 3)
+        try convert(wav, to: heAAC, fileFormat: "m4af", dataFormat: "aach", bitrate: 48_000, strategy: nil)
+
+        let pcm = NativeTrueBitrateAnalyzer.inspect(file: wav).stream
+        #expect(pcm.containerKey == "WAVE")
+        #expect(pcm.codec == .linearPCM)
+        #expect(pcm.sampleRateHz == 44_100)
+        #expect(pcm.channelCount == 2)
+        #expect(pcm.bitDepth == DeclaredBitDepth(bits: 16, isFloat: false))
+        #expect(pcm.declaredFrames == 176_400)
+        #expect(pcm.rateControl == .pcm)
+        #expect(pcm.pcmDataRateBps == 1_411_200)
+        #expect(pcm.systemBitrateBps == 1_411_200)
+        #expect(abs((pcm.averageBitrateBps ?? 0) - 1_411_200) < 1)
+        #expect(pcm.claimedBitrateBps == nil)
+
+        #expect(NativeTrueBitrateAnalyzer.inspect(file: wav24).stream.bitDepth?.bits == 24)
+        for (url, codec, container) in [(alac, StreamCodec.appleLossless, "m4af"), (flac, .flac, "flac")] {
+            let stream = NativeTrueBitrateAnalyzer.inspect(file: url).stream
+            #expect(stream.codec == codec)
+            #expect(stream.containerKey == container)
+            #expect(stream.bitDepth?.bits == 16)
+            #expect(stream.rateControl == .lossless)
+            #expect(stream.pcmDataRateBps == 1_411_200)
+            let average = try #require(stream.averageBitrateBps)
+            #expect(average > 0 && average < 1_411_200)
+        }
+
+        let constant = NativeTrueBitrateAnalyzer.inspect(file: aacConstant).stream
+        #expect(constant.codec == .aacLC)
+        #expect(constant.bitDepth == nil)
+        #expect(constant.pcmDataRateBps == nil)
+        #expect(constant.claimedBitrateBps == 128_000)
+        #expect(constant.claimedBitrateSource == .mpeg4DecoderConfig)
+        #expect(constant.rateControl == .constantOrAverage)
+        let variable = NativeTrueBitrateAnalyzer.inspect(file: aacVariable).stream
+        #expect(variable.claimedBitrateBps == nil)
+        #expect(variable.rateControl == .variable)
+
+        // HE-AAC reports its output rate, not the half-rate core.
+        let highEfficiency = NativeTrueBitrateAnalyzer.inspect(file: heAAC).stream
+        #expect(highEfficiency.codec == .heAACv1)
+        #expect(highEfficiency.sampleRateHz == 44_100)
+        #expect(highEfficiency.channelCount == 2)
+        let duration = try #require(highEfficiency.durationSeconds)
+        #expect(abs(duration - 4) < 0.1)
+
+        // The analysed result carries the same properties, and its label is
+        // the typed estimate's.
+        let result = NativeTrueBitrateAnalyzer.analyze(file: aacConstant)
+        #expect(result.stream == constant)
+        let source = try #require(result.source)
+        #expect(source.label == result.actualBitrate)
+        #expect(result.bandwidth?.fusedCutoffHz == result.cutoffHz)
+    }
+
+    @Test func filesAudioFileServicesCannotOpenHaveNoStream() throws {
+        let directory = try makeTemporaryDirectory("bit-check-stream-unreadable")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let junk = directory.appending(path: "junk.wav")
+        try Data(repeating: 0x5A, count: 4_096).write(to: junk)
+        #expect(NativeTrueBitrateAnalyzer.inspect(file: junk).stream == .unknown)
+        let result = NativeTrueBitrateAnalyzer.analyze(file: junk)
+        #expect(result.stream == nil)
+        #expect(result.source == nil)
+        #expect(result.reportedBitrate == "N/A")
+    }
+
+    @Test func encodedMP3sDeclareTheirRateControl() throws {
+        guard let ffmpegURL = externalFFmpegURL() else { return }
+        let directory = try makeTemporaryDirectory("bit-check-mp3-declaration")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let wav = directory.appending(path: "source.wav")
+        let vbr = directory.appending(path: "vbr.mp3")
+        let cbr = directory.appending(path: "cbr.mp3")
+        try writeBroadbandSource(to: wav, durationSeconds: 4)
+        try convertWithFFmpeg(ffmpegURL: ffmpegURL, source: wav, destination: vbr,
+                              codecArguments: ["-c:a", "libmp3lame", "-q:a", "2"])
+        try convertWithFFmpeg(ffmpegURL: ffmpegURL, source: wav, destination: cbr,
+                              codecArguments: ["-c:a", "libmp3lame", "-b:a", "192k"])
+        let constant = NativeTrueBitrateAnalyzer.inspect(file: cbr).stream
+        #expect(constant.codec == .mp3)
+        #expect(constant.rateControl == .constant)
+        #expect(constant.claimedBitrateBps == 192_000)
+        #expect(constant.claimedBitrateSource == .mpegInfoTaggedStream)
+        let variable = NativeTrueBitrateAnalyzer.inspect(file: vbr).stream
+        #expect(variable.rateControl == .variable)
+        #expect(variable.claimedBitrateBps == nil)
+    }
+
     @Test func mpegWalkerComparesFramesWithTheInfoCount() throws {
         // 100 of 200 declared frames: 2.6 s missing is a defect.
         let truncated = try #require(walk(syntheticMP3Frames(100, infoFrameCount: 200)))
@@ -1479,7 +1693,7 @@ struct BitCheckTests {
             "peaks_lower_bound",
             "mpeg_resyncs",
             "mpeg_missing_frames",
-        ]]
+        ] + ExplicitResultCSV.header]
 
         for (index, fileURL) in files.enumerated() {
             let result = NativeTrueBitrateAnalyzer.analyze(file: fileURL)
@@ -1536,7 +1750,7 @@ struct BitCheckTests {
                 integrity.peaksAreLowerBounds ? "true" : "false",
                 integrity.mpegFrames.map { String($0.resyncs.count) } ?? "",
                 integrity.mpegFrames.map { String($0.missingFrames) } ?? "",
-            ])
+            ] + ExplicitResultCSV.fields(stream: result.stream, source: result.source))
             print("Evaluated external corpus file \(index + 1) of \(files.count)")
         }
 
@@ -2181,7 +2395,7 @@ nonisolated private enum ControlledCorpusEvaluator {
             "sample_peak_dbfs", "true_peak_dbtp", "true_peak_overs", "clipped_runs", "integrity_findings",
             "clipped_time_fraction", "longest_clipped_run_ms", "peaks_lower_bound", "mpeg_resyncs",
             "mpeg_missing_frames",
-        ]
+        ] + ExplicitResultCSV.header
 
         let lock = NSLock()
         var rows = [[String]](repeating: [], count: entries.count)
@@ -2228,7 +2442,7 @@ nonisolated private enum ControlledCorpusEvaluator {
                 technical.map { $0.peaksAreLowerBounds ? "true" : "false" } ?? "",
                 technical?.mpegFrames.map { String($0.resyncs.count) } ?? "",
                 technical?.mpegFrames.map { String($0.missingFrames) } ?? "",
-            ]
+            ] + ExplicitResultCSV.fields(stream: result.stream, source: result.source)
             lock.lock()
             rows[index] = row
             completed += 1
