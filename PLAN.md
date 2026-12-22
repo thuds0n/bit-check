@@ -30,6 +30,7 @@ The work is deliberately staged. Repository accuracy, testability, correctness, 
 - File and folder selection plus drag-and-drop import
 - Recursive discovery of supported audio files
 - Native toolbar and decision-focused sortable batch-results table
+- Detail inspector for the selected result: verdict and what it means, typed source estimate, integrity findings, stream properties, measured bandwidth, detailed evidence, and spectrogram access
 - Finder reveal action
 - Training CSV export
 - Separate spectrogram windows keyed by file path
@@ -76,7 +77,7 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 ### Verification status
 
 - The application builds successfully with the current Xcode toolchain.
-- The focused unit suite executes successfully: 65 tests covering the current foundation contracts, the explicit stream and source model, spectrogram width bounds, native and externally encoded codec corpora, granular tier mapping, temporal evidence, lossless bandwidth-edge assessment, edge-wall and transient-bandwidth evidence, full-stream technical evidence, clipping grading, MPEG frame integrity, bounded concurrency, and cancellation.
+- The focused unit suite executes successfully: 69 tests covering the current foundation contracts, the explicit stream and source model, inspector content, spectrogram width bounds, native and externally encoded codec corpora, granular tier mapping, temporal evidence, lossless bandwidth-edge assessment, edge-wall and transient-bandwidth evidence, full-stream technical evidence, clipping grading, MPEG frame integrity, bounded concurrency, and cancellation.
 - The unit-test target now contains deterministic coverage for codec routing, absolute bandwidth mapping, independent training labels, distributed window selection, all-channel analysis, cutoff fusion, generated PCM metadata, native AAC/ALAC/FLAC encoding and transcoding, verdicts, confidence caps, stable result identity, and technical-quality measurements. The UI-test target remains template-only.
 - A read-only external corpus currently contributes 137 tracks: 56 filename-labelled bitrate mismatches, 39 composite technical-defect labels, and 42 unlabelled tracks. These are useful silver labels, not independent ground truth; the unlabelled group is excluded from scoring because it may include material added after the reference scan.
 - The original gap-based mapping matched 14 of 56 precise bitrate labels. Reclassifying the retained cutoffs by the nearest granular tier maps 37 of 56 to the same tier, but performance remains highly uneven by label and is not a held-out result.
@@ -125,7 +126,7 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 ### Product and project consistency
 
 - The app icon set has no artwork.
-- The table has been simplified, but a proper result inspector and adaptive batch summary are still missing.
+- The table has been simplified and has a detail inspector, but an adaptive batch summary is still missing.
 
 ---
 
@@ -200,7 +201,7 @@ The spectrogram changes do not touch analysis, so batch time and memory are unch
 - [x] Move Add Files, Add Folder, Clear, Run, and Cancel into a native toolbar workflow
 - [x] Move training controls into a secondary toolbar menu
 - [x] Simplify the main table to the most decision-relevant columns
-- [ ] Add a detail inspector for codec metadata, evidence, confidence, and spectrogram access
+- [x] Add a detail inspector for codec metadata, evidence, confidence, and spectrogram access
 - [ ] Add verdict filters and a compact batch summary
 - [ ] Add File and View menu commands with keyboard shortcuts
 - [ ] Support double-click and Space for fast inspection

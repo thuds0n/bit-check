@@ -7,5 +7,7 @@ struct BitCheckApp: App {
             ContentView()
                 .frame(minWidth: 820, minHeight: 560)
         }
+        // Wide enough for every table column beside the inspector.
+        .defaultSize(width: 1_360, height: 780)
     }
 }

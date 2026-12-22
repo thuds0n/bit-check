@@ -1575,6 +1575,138 @@ struct BitCheckTests {
         #expect(first.id == fileURL.standardizedFileURL.path)
     }
 
+    private func inspectionResult(
+        verdict: AnalysisVerdict?,
+        source: SourceEstimate? = nil,
+        technicalEvidence: StreamIntegrityEvidence? = nil,
+        stream: StreamProperties? = nil,
+        bandwidth: DetectedBandwidth? = nil
+    ) -> RunResult {
+        RunResult(
+            success: verdict != nil,
+            actualBitrate: source?.label ?? "N/A",
+            frequency: "N/A",
+            confidence: "72%",
+            analysisStatus: verdict?.label ?? "Audio too short",
+            reportedBitrate: "N/A",
+            bitrateMode: "Unknown",
+            features: nil,
+            cutoffHz: nil,
+            verdict: verdict,
+            technicalEvidence: technicalEvidence,
+            stream: stream,
+            source: source,
+            bandwidth: bandwidth
+        )
+    }
+
+    @Test func inspectionDescribesATranscodeWithoutNamingItsCodec() {
+        let source = SourceEstimate.lossy(LossySource(
+            kbps: 128, codec: .unknown, codecBasis: .none,
+            tierBasis: .cutoff(ladder: .mp3Reference), evidenceHz: 16_000
+        ))
+        let inspection = ResultInspection(
+            state: .done,
+            status: "ignored once a verdict exists",
+            stream: nil,
+            analysis: inspectionResult(
+                verdict: .likelyTranscoded(estimatedSource: "128 kbps"),
+                source: source,
+                bandwidth: DetectedBandwidth(
+                    fusedCutoffHz: 16_000, nyquistHz: 22_050, losslessEdgeHz: 16_100, codecLowpassHz: 16_100,
+                    sbrCrossoverHz: nil, opusIntensityStartHz: nil, transientUpperEdgeHz: nil
+                )
+            )
+        )
+        #expect(inspection.headline == "Fake lossless — upconverted from ~128 kbps")
+        #expect(inspection.tone == .negative)
+        #expect(inspection.source.map(\.value) == [
+            "128 kbps", "Not identified", "Cutoff, MP3 scale", "16.0 kHz", "72%"
+        ])
+        // The low-pass estimate equals the band edge, so no shelf is claimed.
+        #expect(inspection.bandwidth.map(\.label) == ["Cutoff", "Highest possible", "Band edge"])
+        #expect(inspection.findings.isEmpty)
+        #expect(inspection.integrityStatus?.hasPrefix("Not checked.") == true)
+    }
+
+    @Test func inspectionListsIntegrityFindingsAndClampedPeaks() {
+        func evidence(clippedBlocks: Int64, cancelled: Bool = false) -> StreamIntegrityEvidence {
+            StreamIntegrityEvidence(
+                declaredFrames: 441_000, decodedFrames: 441_000, sampleRate: 44_100, channelCount: 2,
+                clippedSamples: 900, longestSilentFrames: 0, peakAmplitude: 1, readError: nil,
+                cancelled: cancelled, clippedRuns: clippedBlocks, truePeakAmplitude: 1,
+                codec: .mp3, isMPEGAudio: true, clippedBlocks: clippedBlocks, totalBlocks: 200
+            )
+        }
+        func inspect(_ evidence: StreamIntegrityEvidence) -> ResultInspection {
+            ResultInspection(
+                state: .done, status: "", stream: nil,
+                analysis: inspectionResult(verdict: .lossyAsExpected(estimatedSource: nil), technicalEvidence: evidence)
+            )
+        }
+
+        let clipped = inspect(evidence(clippedBlocks: 20))
+        #expect(clipped.findings.map(\.kind) == [.clipping])
+        #expect(clipped.integrityStatus == nil)
+        #expect(clipped.levels.map(\.value) == ["≥ 0.0 dBFS", "≥ +0.0 dBTP", "10.00%", "0.0 s"])
+
+        let clean = inspect(evidence(clippedBlocks: 0))
+        #expect(clean.findings.isEmpty)
+        #expect(clean.integrityStatus == "No issues found in the full stream.")
+
+        // Partial evidence from a cancelled pass must not read as a clean file.
+        let cancelled = inspect(evidence(clippedBlocks: 0, cancelled: true))
+        #expect(cancelled.integrityStatus == "The full-stream check was cancelled.")
+        #expect(cancelled.levels.isEmpty)
+    }
+
+    @Test func inspectionDescribesDeclaredStreamProperties() {
+        let mp3 = StreamProperties(
+            containerTypeID: kAudioFileMP3Type, codec: .mp3, sampleRateHz: 44_100, channelCount: 2,
+            declaredFrames: 44_100 * 61, audioDataByteCount: 61 * 24_000,
+            claimedBitrateBps: 192_000, claimedBitrateSource: .mpegInfoTaggedStream, rateControl: .constant
+        )
+        let pending = ResultInspection(state: .pending, status: "Not run", stream: mp3, analysis: nil)
+        #expect(pending.headline == "Not run")
+        #expect(pending.integrityStatus == "Not checked yet.")
+        #expect(pending.source.isEmpty && pending.bandwidth.isEmpty && pending.evidence.isEmpty)
+        #expect(pending.stream.map(\.label) == [
+            "Container", "Codec", "Sample rate", "Channels", "Duration",
+            "Average bitrate", "Stated bitrate", "Bitrate mode"
+        ])
+        #expect(pending.stream.map(\.value) == [
+            "MP3", "MP3", "44.1 kHz", "Stereo", "1:01.0", "192 kbps", "192 kbps", "Constant"
+        ])
+
+        #expect(ResultInspection.duration(59.97) == "1:00.0")
+        #expect(ResultInspection.duration(3_725.25) == "1:02:05.3")
+    }
+
+    @MainActor
+    @Test func analysedRowsKeepTheirFullResultForInspection() async throws {
+        let directory = try makeTemporaryDirectory("bit-check-inspection")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let wav = directory.appending(path: "tone.wav")
+        try writeSixteenBitStereo(to: wav, sampleRate: 44_100, seconds: 4) { frame in
+            0.3 * Float(sin(2 * Double.pi * 997 * Double(frame) / 44_100))
+        }
+        let viewModel = ValidationViewModel()
+        viewModel.queuedFiles = [wav]
+        await viewModel.validateQueuedFiles()
+
+        let row = try #require(viewModel.results.first)
+        let analysis = try #require(row.analysis)
+        #expect(row.stream?.codec == .linearPCM)
+        let inspection = ResultInspection(result: row)
+        #expect(inspection.headline == analysis.verdict?.label)
+        #expect(inspection.stream.first { $0.label == "Bit depth" }?.value == "16-bit")
+        #expect(!inspection.evidence.isEmpty)
+        // Row labels double as identifiers within a section.
+        for rows in [inspection.source, inspection.levels, inspection.stream, inspection.bandwidth, inspection.evidence] {
+            #expect(Set(rows.map(\.id)).count == rows.count)
+        }
+    }
+
     @MainActor
     @Test func batchValidationRespectsItsConcurrencyLimit() async {
         let recorder = AnalysisConcurrencyRecorder(delay: 0.04)
