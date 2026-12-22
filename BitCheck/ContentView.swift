@@ -11,10 +11,15 @@ struct ContentView: View {
     @State private var isDropTargeted = false
     @State private var selection = Set<ValidationResult.ID>()
     @State private var sortOrder = [KeyPathComparator(\ValidationResult.sortFileName, order: .forward)]
+    @SceneStorage("showsInspector") private var showsInspector = true
 
     private var selectedFileURL: URL? {
         guard let selectedID = selection.first else { return nil }
         return fileURL(for: selectedID)
+    }
+
+    private var selectedResults: [ValidationResult] {
+        viewModel.results.filter { selection.contains($0.id) }
     }
 
     private var sortedResults: [ValidationResult] {
@@ -142,6 +147,14 @@ struct ContentView: View {
             }
         }
         .padding(20)
+        .inspector(isPresented: $showsInspector) {
+            ResultInspectorView(
+                results: selectedResults,
+                showSpectrogram: { url in Task { await viewModel.presentSpectrogram(for: url) } },
+                showInFinder: { url in viewModel.openInFinder(url: url) }
+            )
+            .inspectorColumnWidth(min: 270, ideal: 320, max: 460)
+        }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button("Add Files", systemImage: "plus") {
@@ -183,7 +196,159 @@ struct ContentView: View {
                     .keyboardShortcut(.defaultAction)
                     .disabled(viewModel.queuedFiles.isEmpty || viewModel.isImporting)
                 }
+
+                Button(showsInspector ? "Hide Inspector" : "Show Inspector", systemImage: "sidebar.trailing") {
+                    showsInspector.toggle()
+                }
+                .keyboardShortcut("i", modifiers: [.command, .option])
+                .help(showsInspector ? "Hide the inspector" : "Show details for the selected file")
             }
+        }
+    }
+}
+
+/// Details for the selected result. All wording and formatting comes from
+/// `ResultInspection`; this view only lays it out.
+private struct ResultInspectorView: View {
+    let results: [ValidationResult]
+    let showSpectrogram: (URL) -> Void
+    let showInFinder: (URL) -> Void
+
+    var body: some View {
+        if results.count == 1, let result = results.first {
+            details(for: result, inspection: ResultInspection(result: result))
+        } else if results.isEmpty {
+            ContentUnavailableView(
+                "No Selection",
+                systemImage: "sidebar.trailing",
+                description: Text("Select a file to see its details.")
+            )
+        } else {
+            ContentUnavailableView(
+                "\(results.count) Files Selected",
+                systemImage: "doc.on.doc",
+                description: Text("Select a single file to see its details.")
+            )
+        }
+    }
+
+    private func details(for result: ValidationResult, inspection: ResultInspection) -> some View {
+        Form {
+            Section {
+                Text(result.fileURL.lastPathComponent)
+                    .font(.headline)
+                    .textSelection(.enabled)
+                Label {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(inspection.headline)
+                            .fontWeight(.medium)
+                        if let explanation = inspection.explanation {
+                            Text(explanation)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .textSelection(.enabled)
+                } icon: {
+                    Image(systemName: inspection.symbolName)
+                        .foregroundStyle(inspection.tone.colour)
+                        .accessibilityHidden(true)
+                }
+                HStack {
+                    Button("View Spectrogram") { showSpectrogram(result.fileURL) }
+                    Button("Show in Finder") { showInFinder(result.fileURL) }
+                }
+                .controlSize(.small)
+            }
+
+            rows("Estimated Source", inspection.source)
+
+            Section("Integrity") {
+                if let integrityStatus = inspection.integrityStatus {
+                    Text(integrityStatus)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(inspection.findings) { finding in
+                    FindingRow(finding: finding)
+                }
+                ForEach(inspection.levels, content: InspectionRowView.init)
+            }
+
+            rows("File", inspection.stream)
+            rows("Measured Bandwidth", inspection.bandwidth)
+
+            if !inspection.evidence.isEmpty {
+                Section {
+                    DisclosureGroup("Detailed Evidence") {
+                        ForEach(inspection.evidence, content: InspectionRowView.init)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .id(result.id)
+    }
+
+    @ViewBuilder
+    private func rows(_ title: String, _ rows: [ResultInspection.Row]) -> some View {
+        if !rows.isEmpty {
+            Section(title) {
+                ForEach(rows, content: InspectionRowView.init)
+            }
+        }
+    }
+}
+
+private struct InspectionRowView: View {
+    let row: ResultInspection.Row
+
+    var body: some View {
+        LabeledContent {
+            Text(row.value)
+                .monospacedDigit()
+                .textSelection(.enabled)
+        } label: {
+            Text(row.label)
+            if let note = row.note {
+                Text(note)
+            }
+        }
+    }
+}
+
+private struct FindingRow: View {
+    let finding: IntegrityFinding
+
+    var body: some View {
+        Label {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("\(finding.severity.label): \(finding.title)")
+                    .fontWeight(.medium)
+                Text(finding.detail)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .textSelection(.enabled)
+        } icon: {
+            Image(systemName: symbolName)
+                .foregroundStyle(colour)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private var symbolName: String {
+        switch finding.severity {
+        case .info: return "info.circle"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .defect: return "xmark.octagon.fill"
+        }
+    }
+
+    private var colour: Color {
+        switch finding.severity {
+        case .info: return .secondary
+        case .warning: return .orange
+        case .defect: return .red
         }
     }
 }
@@ -950,7 +1115,8 @@ final class ValidationViewModel: ObservableObject {
                 reportedBitrate: existing.reportedBitrate,
                 bitrateMode: existing.bitrateMode,
                 fileType: existing.fileType,
-                cutoffHz: nil
+                cutoffHz: nil,
+                stream: existing.stream
             )
         }
 
@@ -1031,6 +1197,7 @@ final class ValidationViewModel: ObservableObject {
         results[index].bitrateMode = result.bitrateMode
         results[index].cutoffHz = result.cutoffHz
         results[index].technicalSummary = result.technicalEvidence?.summary ?? "Not checked"
+        results[index].analysis = result
 
         if trainingModeEnabled {
             let expectation = TrainingLabelParser.parse(
@@ -1144,7 +1311,8 @@ final class ValidationViewModel: ObservableObject {
             reportedBitrate: metadata.reportedBitrate,
             bitrateMode: metadata.bitrateMode,
             fileType: metadata.displayFormat,
-            cutoffHz: nil
+            cutoffHz: nil,
+            stream: metadata.stream
         )
     }
 
@@ -5658,6 +5826,332 @@ nonisolated struct RunResult: Sendable {
     }
 }
 
+/// Everything the detail inspector shows for one result, as display text.
+/// It restates the typed result and derives no new conclusion from it.
+nonisolated struct ResultInspection {
+    nonisolated struct Row: Equatable, Identifiable {
+        let label: String
+        let value: String
+        /// Secondary text under the label.
+        var note: String? = nil
+
+        var id: String { label }
+    }
+
+    nonisolated enum Tone: Equatable {
+        case neutral, positive, caution, negative
+
+        var colour: Color {
+            switch self {
+            case .neutral: return .secondary
+            case .positive: return .green
+            case .caution: return .orange
+            case .negative: return .red
+            }
+        }
+    }
+
+    let headline: String
+    let explanation: String?
+    let symbolName: String
+    let tone: Tone
+    let source: [Row]
+    /// Shown when there are no findings to list, or the checks did not run.
+    let integrityStatus: String?
+    let findings: [IntegrityFinding]
+    let levels: [Row]
+    let stream: [Row]
+    let bandwidth: [Row]
+    let evidence: [Row]
+
+    @MainActor
+    init(result: ValidationResult) {
+        self.init(
+            state: result.state,
+            status: result.analysisStatus,
+            // A failed analysis may not have read the stream; the import did.
+            stream: result.analysis?.stream ?? result.stream,
+            analysis: result.analysis
+        )
+    }
+
+    init(state: ValidationState, status: String, stream: StreamProperties?, analysis: RunResult?) {
+        headline = analysis?.verdict?.label ?? status
+        let presentation = Self.presentation(state: state, verdict: analysis?.verdict)
+        explanation = presentation.explanation
+        symbolName = presentation.symbolName
+        tone = presentation.tone
+
+        source = Self.sourceRows(analysis)
+        findings = analysis?.integrityFindings ?? []
+        if let technical = analysis?.technicalEvidence {
+            if technical.cancelled {
+                integrityStatus = "The full-stream check was cancelled."
+            } else {
+                integrityStatus = findings.isEmpty ? "No issues found in the full stream." : nil
+            }
+        } else {
+            integrityStatus = analysis == nil
+                ? "Not checked yet."
+                : "Not checked. Full-stream technical checks were off or could not run."
+        }
+        levels = Self.levelRows(analysis?.technicalEvidence)
+        self.stream = Self.streamRows(stream)
+        bandwidth = Self.bandwidthRows(analysis?.bandwidth)
+        evidence = Self.evidenceRows(analysis?.features)
+    }
+
+    private static func presentation(
+        state: ValidationState,
+        verdict: AnalysisVerdict?
+    ) -> (explanation: String?, symbolName: String, tone: Tone) {
+        switch verdict {
+        case .likelyAuthentic:
+            return (
+                "No trace of a lossy source was found. High-bitrate lossy encodes can look identical, so this is not proof of a lossless origin.",
+                "checkmark.seal", .positive
+            )
+        case .likelyTranscoded:
+            return (
+                "The file is stored losslessly, but its audio carries the bandwidth or codec signature of an earlier lossy encode.",
+                "exclamationmark.triangle.fill", .negative
+            )
+        case .lossyAsExpected:
+            return ("The file uses a lossy codec, so reduced bandwidth is expected.", "waveform", .neutral)
+        case .technicallyDefective:
+            return (
+                "The full-stream check found a defect, which overrides the spectral verdict.",
+                "xmark.octagon.fill", .negative
+            )
+        case .inconclusive:
+            return (
+                "The measurements do not separate a lossless source from a lossy one for this file.",
+                "questionmark.circle", .caution
+            )
+        case nil:
+            break
+        }
+        switch state {
+        case .pending: return ("Run the analysis to see an estimate.", "clock", .neutral)
+        case .running: return (nil, "hourglass", .neutral)
+        case .cancelled: return ("The analysis was cancelled before this file finished.", "stop.circle", .neutral)
+        case .done, .failed: return ("No source estimate could be made.", "xmark.circle.fill", .negative)
+        }
+    }
+
+    // MARK: Sections
+
+    private static func sourceRows(_ analysis: RunResult?) -> [Row] {
+        guard let analysis, let source = analysis.source else { return [] }
+        var rows = [Row(label: "Source", value: source.label)]
+        if let lossy = source.lossySource {
+            rows.append(Row(label: "Codec", value: name(lossy.codec), note: basisNote(lossy.codecBasis)))
+            rows.append(Row(label: "Bitrate read from", value: name(lossy.tierBasis)))
+            if let hz = lossy.evidenceHz, hz > 0 {
+                rows.append(Row(label: "At frequency", value: kHz(hz)))
+            }
+        }
+        rows.append(Row(
+            label: "Confidence",
+            value: analysis.confidence,
+            note: "A heuristic score, not a probability"
+        ))
+        return rows
+    }
+
+    private static func levelRows(_ evidence: StreamIntegrityEvidence?) -> [Row] {
+        guard let evidence, !evidence.cancelled, evidence.decodedFrames > 0 else { return [] }
+        var rows: [Row] = []
+        let clampNote = evidence.peaksAreLowerBounds ? "The MP3 decoder clamps at full scale" : nil
+        if let peak = evidence.samplePeakDBFS {
+            rows.append(Row(
+                label: "Sample peak",
+                value: String(format: "%@%.1f dBFS", evidence.peaksAreLowerBounds ? "≥ " : "", peak),
+                note: clampNote
+            ))
+        }
+        if let truePeak = evidence.truePeakText {
+            rows.append(Row(label: "True peak", value: truePeak))
+        }
+        rows.append(Row(label: "Clipped time", value: String(format: "%.2f%%", evidence.clippedTimeFraction * 100)))
+        rows.append(Row(label: "Longest silence", value: String(format: "%.1f s", evidence.longestSilenceSeconds)))
+        return rows
+    }
+
+    private static func streamRows(_ stream: StreamProperties?) -> [Row] {
+        guard let stream else { return [] }
+        var rows: [Row] = []
+        if let container = stream.containerTypeID {
+            rows.append(Row(label: "Container", value: containerName(container)))
+        }
+        if let codec = stream.codec {
+            rows.append(Row(label: "Codec", value: name(codec)))
+        }
+        if let rate = stream.sampleRateHz, rate > 0 {
+            rows.append(Row(label: "Sample rate", value: String(format: "%g kHz", rate / 1_000)))
+        }
+        if let channels = stream.channelCount, channels > 0 {
+            rows.append(Row(label: "Channels", value: channels == 1 ? "Mono" : channels == 2 ? "Stereo" : "\(channels)"))
+        }
+        if let depth = stream.bitDepth {
+            rows.append(Row(label: "Bit depth", value: "\(depth.bits)-bit\(depth.isFloat ? " float" : "")"))
+        }
+        if let seconds = stream.durationSeconds {
+            rows.append(Row(label: "Duration", value: duration(seconds)))
+        }
+        if let average = stream.averageBitrateBps {
+            rows.append(Row(label: "Average bitrate", value: kbps(average)))
+        }
+        if let pcm = stream.pcmDataRateBps, stream.codec != .linearPCM {
+            rows.append(Row(label: "Uncompressed rate", value: kbps(pcm)))
+        }
+        if let claimed = stream.claimedBitrateBps {
+            rows.append(Row(
+                label: "Stated bitrate",
+                value: kbps(Double(claimed)),
+                note: stream.claimedBitrateSource.map(claimNote)
+            ))
+        }
+        if let mode = name(stream.rateControl) {
+            rows.append(Row(label: "Bitrate mode", value: mode))
+        }
+        return rows
+    }
+
+    private static func bandwidthRows(_ bandwidth: DetectedBandwidth?) -> [Row] {
+        guard let bandwidth else { return [] }
+        var rows = [
+            Row(label: "Cutoff", value: kHz(bandwidth.fusedCutoffHz)),
+            Row(label: "Highest possible", value: kHz(bandwidth.nyquistHz), note: "Half the sample rate"),
+        ]
+        func add(_ label: String, _ hz: Double?, _ note: String? = nil) {
+            guard let hz, hz > 0 else { return }
+            rows.append(Row(label: label, value: kHz(hz), note: note))
+        }
+        add("Band edge", bandwidth.losslessEdgeHz, "Where content meets the noise floor")
+        // Without an abrupt shelf the low-pass estimate is the band edge itself.
+        if bandwidth.codecLowpassHz != bandwidth.losslessEdgeHz {
+            add("Abrupt shelf", bandwidth.codecLowpassHz, "A steep drop typical of a codec low-pass")
+        }
+        add("Loud-frame edge", bandwidth.transientUpperEdgeHz)
+        add("SBR crossover", bandwidth.sbrCrossoverHz, "Content above it is synthesised")
+        add("Opus intensity start", bandwidth.opusIntensityStartHz, "Channels share one shape above it")
+        return rows
+    }
+
+    private static func evidenceRows(_ features: AnalysisFeatures?) -> [Row] {
+        guard let features else { return [] }
+        func khz(_ value: Double) -> String { kHz(value * 1_000) }
+        func percent(_ value: Double) -> String { String(format: "%.0f%%", value * 100) }
+        return [
+            Row(label: "Gradient cutoff", value: khz(features.gradientCutoffKHz)),
+            Row(label: "Energy cutoff", value: khz(features.energyCutoffKHz)),
+            Row(label: "Noise-floor cutoff", value: khz(features.noiseFloorCutoffKHz)),
+            Row(label: "Method agreement", value: percent(features.cutoffAgreement)),
+            Row(
+                label: "Cutoff over time",
+                value: String(format: "%.1f–%.1f kHz", features.temporalCutoffP10KHz, features.temporalCutoffP90KHz),
+                note: "10th to 90th percentile"
+            ),
+            Row(label: "Shelf persistence", value: percent(features.temporalShelfPersistence)),
+            Row(label: "Stability", value: percent(features.stability)),
+            Row(label: "Evidence score", value: percent(features.evidenceConfidence)),
+            Row(label: "Classification score", value: percent(features.classificationConfidence)),
+        ]
+    }
+
+    // MARK: Names and formatting
+
+    private static func kHz(_ hz: Double) -> String { String(format: "%.1f kHz", hz / 1_000) }
+    private static func kbps(_ bps: Double) -> String { String(format: "%.0f kbps", bps / 1_000) }
+
+    static func duration(_ seconds: Double) -> String {
+        // Whole tenths first, so 59.97 s reads 1:00.0 rather than 0:60.0.
+        let tenths = Int((seconds * 10).rounded())
+        let (hours, minutes) = (tenths / 36_000, tenths / 600 % 60)
+        let rest = String(format: "%02d.%d", tenths / 10 % 60, tenths % 10)
+        return hours > 0 ? String(format: "%d:%02d:", hours, minutes) + rest : "\(minutes):" + rest
+    }
+
+    private static func containerName(_ typeID: UInt32) -> String {
+        switch typeID {
+        case kAudioFileWAVEType: return "WAV"
+        case kAudioFileAIFFType: return "AIFF"
+        case kAudioFileAIFCType: return "AIFF-C"
+        case kAudioFileM4AType: return "M4A"
+        case kAudioFileMPEG4Type: return "MP4"
+        case kAudioFileCAFType: return "CAF"
+        case kAudioFileFLACType: return "FLAC"
+        case kAudioFileMP3Type: return "MP3"
+        case kAudioFileAAC_ADTSType: return "ADTS"
+        default: return StreamProperties.fourCharacterCode(typeID).trimmingCharacters(in: .whitespaces)
+        }
+    }
+
+    private static func name(_ codec: StreamCodec) -> String {
+        switch codec {
+        case .linearPCM: return "PCM"
+        case .appleLossless: return "Apple Lossless"
+        case .flac: return "FLAC"
+        case .mp3: return "MP3"
+        case .aacLC: return "AAC-LC"
+        case .heAACv1: return "HE-AAC v1"
+        case .heAACv2: return "HE-AAC v2"
+        case .opus: return "Opus"
+        case .other(let formatID):
+            return StreamProperties.fourCharacterCode(formatID).trimmingCharacters(in: .whitespaces)
+        }
+    }
+
+    private static func name(_ codec: SourceCodec) -> String {
+        switch codec {
+        case .unknown: return "Not identified"
+        case .mp3: return "MP3"
+        case .aac: return "AAC"
+        case .opus: return "Opus"
+        case .heAAC: return "HE-AAC"
+        case .heAACv1: return "HE-AAC v1"
+        case .heAACv2: return "HE-AAC v2"
+        }
+    }
+
+    private static func basisNote(_ basis: SourceCodecBasis) -> String {
+        switch basis {
+        case .stream: return "The file's own codec"
+        case .signal: return "Signature found in the audio"
+        case .none: return "Bandwidth alone cannot name it"
+        }
+    }
+
+    private static func name(_ basis: SourceTierBasis) -> String {
+        switch basis {
+        case .cutoff(.mp3Reference): return "Cutoff, MP3 scale"
+        case .cutoff(.aac): return "Cutoff, AAC scale"
+        case .cutoff(.opus): return "Cutoff, Opus scale"
+        case .sbrCrossover: return "SBR crossover"
+        case .opusIntensityStereo: return "Opus stereo layout"
+        }
+    }
+
+    private static func claimNote(_ source: ClaimedBitrateSource) -> String {
+        switch source {
+        case .mpeg4DecoderConfig: return "From the AAC decoder settings"
+        case .mpegInfoTaggedStream: return "From a stream marked constant"
+        case .mpegFirstFrame: return "From the first frame only"
+        }
+    }
+
+    private static func name(_ control: RateControl) -> String? {
+        switch control {
+        // The codec row already says so.
+        case .pcm, .lossless, .unknown: return nil
+        case .constant: return "Constant"
+        case .constantOrAverage: return "Constant or average"
+        case .variable: return "Variable"
+        }
+    }
+}
+
 nonisolated struct AnalysisFeatures: Sendable {
     let cutoffKHz: Double
     let gradientCutoffKHz: Double
@@ -5815,6 +6309,10 @@ struct ValidationResult: Identifiable {
     var fileType: String
     var cutoffHz: Double?
     var technicalSummary: String = "—"
+    /// Stream properties read when the file was queued.
+    var stream: StreamProperties? = nil
+    /// The complete analysis output; nil until the file has been analysed.
+    var analysis: RunResult? = nil
 
     var sortFileName: String {
         fileURL.lastPathComponent.lowercased()
@@ -5945,4 +6443,80 @@ enum ValidationState {
         case .failed: return "xmark.circle.fill"
         }
     }
+}
+
+#Preview("Result inspector") {
+    ResultInspectorView(
+        results: [
+            ValidationResult(
+                fileURL: URL(fileURLWithPath: "/tmp/Example Track.flac"),
+                actualBitrate: "128 kbps",
+                frequency: "16 kHz (16.0 kHz)",
+                confidence: "85%",
+                analysisStatus: "Done",
+                state: .done,
+                reportedBitrate: "900 kbps",
+                bitrateMode: "Lossless",
+                fileType: "FLAC",
+                analysis: RunResult(
+                    success: true,
+                    actualBitrate: "128 kbps",
+                    frequency: "16 kHz (16.0 kHz)",
+                    confidence: "85%",
+                    analysisStatus: "Done",
+                    reportedBitrate: "900 kbps",
+                    bitrateMode: "Lossless",
+                    features: nil,
+                    cutoffHz: 16_000,
+                    verdict: .likelyTranscoded(estimatedSource: "128 kbps"),
+                    technicalEvidence: StreamIntegrityEvidence(
+                        declaredFrames: 9_702_000,
+                        decodedFrames: 9_702_000,
+                        sampleRate: 44_100,
+                        channelCount: 2,
+                        clippedSamples: 40_000,
+                        longestSilentFrames: 22_050,
+                        peakAmplitude: 1,
+                        readError: nil,
+                        clippedRuns: 6_000,
+                        clippedRunSamples: 30_000,
+                        truePeakAmplitude: 1.15,
+                        truePeakOvers: 9_000,
+                        clippedBlocks: 400,
+                        totalBlocks: 4_400,
+                        longestClippedRunFrames: 40
+                    ),
+                    stream: StreamProperties(
+                        containerTypeID: kAudioFileFLACType,
+                        codec: .flac,
+                        sampleRateHz: 44_100,
+                        channelCount: 2,
+                        bitDepth: DeclaredBitDepth(bits: 16, isFloat: false),
+                        declaredFrames: 9_702_000,
+                        audioDataByteCount: 24_750_000,
+                        rateControl: .lossless
+                    ),
+                    source: .lossy(LossySource(
+                        kbps: 128,
+                        codec: .unknown,
+                        codecBasis: .none,
+                        tierBasis: .cutoff(ladder: .mp3Reference),
+                        evidenceHz: 16_000
+                    )),
+                    bandwidth: DetectedBandwidth(
+                        fusedCutoffHz: 16_000,
+                        nyquistHz: 22_050,
+                        losslessEdgeHz: 16_100,
+                        codecLowpassHz: 16_000,
+                        sbrCrossoverHz: nil,
+                        opusIntensityStartHz: nil,
+                        transientUpperEdgeHz: nil
+                    )
+                )
+            )
+        ],
+        showSpectrogram: { _ in },
+        showInFinder: { _ in }
+    )
+    .frame(width: 320, height: 1_150)
 }

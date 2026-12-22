@@ -22,6 +22,7 @@ Once running:
 - Select **Run** to analyse the queue. Bit Check processes a bounded number of files concurrently and shows progress; select **Cancel** to stop scheduling further work.
 - Review the estimated source, detected cutoff, confidence, verdict, and technical evidence.
 - Full-stream technical checks are enabled by default and can be disabled from the **Analysis** menu for a quicker spectral-only pass.
+- Select a result to see its details in the inspector: what the verdict means, the estimated source, integrity findings, file properties, and the measurements behind them. Show or hide it from the toolbar or with ⌥⌘I.
 - Control-click a result to reveal the file in Finder or open its spectrogram.
 
 Supported formats: MP3, FLAC, WAV, AAC (M4A), AIFF, ALAC, OGG, Opus
