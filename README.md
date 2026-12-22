@@ -18,10 +18,10 @@ xcodebuild -scheme BitCheck -destination 'platform=macOS' build | xcbeautify
 
 Once running:
 
-- Drag audio files or folders onto the drop area, or use **Add Files** and **Add Folder** in the toolbar.
-- Select **Run** to analyse the queue. Bit Check processes a bounded number of files concurrently and shows progress; select **Cancel** to stop scheduling further work.
-- Review the estimated source, detected cutoff, confidence, verdict, and technical evidence.
-- Full-stream technical checks are enabled by default and can be disabled from the **Analysis** menu for a quicker spectral-only pass.
+- Drag audio files or folders anywhere onto the window, or use **Add Files** and **Add Folder** in the toolbar.
+- Select **Analyse** to check every file in the list. Bit Check processes a bounded number of files concurrently and shows progress; select **Cancel** to stop scheduling further work.
+- Review the format, estimated source, verdict, and integrity of each file. Control-click the column headers to show the optional **Cutoff** and **Confidence Score** columns.
+- Full-stream technical checks are enabled by default and can be disabled from the **Options** menu for a quicker spectral-only pass.
 - Select a result to see its details in the inspector: what the verdict means, the estimated source, integrity findings, file properties, and the measurements behind them. Show or hide it from the toolbar or with ⌥⌘I.
 - Control-click a result to reveal the file in Finder or open its spectrogram.
 
@@ -29,9 +29,23 @@ Supported formats: MP3, FLAC, WAV, AAC (M4A), AIFF, ALAC, OGG, Opus
 
 ### Reading the Results
 
-The table separates the detected spectral cutoff from the estimated source bitrate. A premature, stable cutoff in a lossless container is evidence of an earlier lossy source; a spectrum extending towards Nyquist without a clear shelf supports a lossless interpretation. **Inconclusive** means the available signals did not agree strongly enough for the current model.
+**Verdict** is one of:
 
-Colour supplements the text verdict: green indicates agreement, red indicates a mismatch, and orange indicates that the estimate is higher than the reported value.
+- **No lossy trace**: nothing points to an earlier lossy encode. High-bitrate lossy encodes can look identical, so this is not proof of a lossless origin.
+- **Likely transcoded**: a lossless file whose audio carries the signature of an earlier lossy encode.
+- **Lossy as expected**: a lossy file, where reduced bandwidth is normal.
+- **Inconclusive**: the available signals did not agree strongly enough for the current model.
+- **Defective**: the full-stream check found a defect, which replaces the verdict.
+
+A file that is not finished shows its progress here instead, and one that could not be analysed says so.
+
+**Integrity** shows the most serious finding from the full-stream check. **Clear** means every check ran and found nothing; **Not checked** means the checks were off or did not finish.
+
+The confidence score is a heuristic, not a probability.
+
+The detected cutoff is kept separate from the estimated source bitrate. A premature, stable cutoff in a lossless container is evidence of an earlier lossy source; a spectrum extending towards Nyquist without a clear shelf supports a lossless interpretation.
+
+Colour only repeats what the symbol and text already say: green for nothing found, orange for something to review, and red for a likely transcode or a defect.
 
 ### Spectrogram Viewer
 
