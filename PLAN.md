@@ -27,9 +27,11 @@ The work is deliberately staged. Repository accuracy, testability, correctness, 
 ### Application
 
 - Native SwiftUI macOS application with App Sandbox enabled
-- File and folder selection plus drag-and-drop import
+- File and folder selection plus drag-and-drop import anywhere in the window, with an overlay shown only while dragging
 - Recursive discovery of supported audio files
-- Native toolbar and decision-focused sortable batch-results table
+- Native toolbar and a dense, single-line results table that fills the window: File, Format, Estimated Source, Verdict, and Integrity, with optional Cutoff and Confidence Score columns
+- Verdict and Integrity shown as symbol, text, and colour together, derived from the typed verdict and the worst integrity finding; filenames and measurements stay neutral
+- Short verdict labels in the table and inspector; exported CSV files keep the longer wording
 - Detail inspector for the selected result: verdict and what it means, typed source estimate, integrity findings, stream properties, measured bandwidth, detailed evidence, and spectrogram access
 - Finder reveal action
 - Training CSV export
@@ -77,7 +79,7 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 ### Verification status
 
 - The application builds successfully with the current Xcode toolchain.
-- The focused unit suite executes successfully: 69 tests covering the current foundation contracts, the explicit stream and source model, inspector content, spectrogram width bounds, native and externally encoded codec corpora, granular tier mapping, temporal evidence, lossless bandwidth-edge assessment, edge-wall and transient-bandwidth evidence, full-stream technical evidence, clipping grading, MPEG frame integrity, bounded concurrency, and cancellation.
+- The focused unit suite executes successfully: 75 tests covering the current foundation contracts, the explicit stream and source model, table and inspector content, spectrogram width bounds, native and externally encoded codec corpora, granular tier mapping, temporal evidence, lossless bandwidth-edge assessment, edge-wall and transient-bandwidth evidence, full-stream technical evidence, clipping grading, MPEG frame integrity, bounded concurrency, and cancellation.
 - The unit-test target now contains deterministic coverage for codec routing, absolute bandwidth mapping, independent training labels, distributed window selection, all-channel analysis, cutoff fusion, generated PCM metadata, native AAC/ALAC/FLAC encoding and transcoding, verdicts, confidence caps, stable result identity, and technical-quality measurements. The UI-test target remains template-only.
 - A read-only external corpus currently contributes 137 tracks: 56 filename-labelled bitrate mismatches, 39 composite technical-defect labels, and 42 unlabelled tracks. These are useful silver labels, not independent ground truth; the unlabelled group is excluded from scoring because it may include material added after the reference scan.
 - The original gap-based mapping matched 14 of 56 precise bitrate labels. Reclassifying the retained cutoffs by the nearest granular tier maps 37 of 56 to the same tier, but performance remains highly uneven by label and is not a held-out result.
@@ -103,7 +105,6 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 ### Correctness
 
 - Lossless-container transcodes are still tiered on the MP3 reference ladder. The source estimate now records the codec as unknown and names the ladder, but no codec-neutral ladder exists yet.
-- The results table still sorts and colours by parsing the bitrate text, so HE-AAC labels such as "48 kbps HE-AAC v1" sort as 481. The typed source estimate is available for a fix.
 - A file's ADPCM or µ-law stream in a WAV container is analysed as lossless (the extension decides), although its stream codec is recorded as neither PCM nor lossless.
 - Heuristic scores are displayed as confidence percentages without empirical calibration.
 - Codec routing recognises the encoded stream independently from the container and exposes the AAC profile, but still groups other codec families broadly (for example, MP3 encoder and Opus mode are not distinguished).
@@ -120,13 +121,13 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 - Folder discovery and metadata inspection can block the main actor.
 - Batch analysis is bounded to at most four concurrent files and supports cancellation, but it does not yet persist interrupted queue state across application launches.
 - Spectrogram rendering streams the file in chunks and caps each image at 4,096 × 320 pixels, so memory no longer grows with duration or sample rate. Render time still grows linearly with duration because every FFT frame is computed.
-- Full-stream technical checks participate in the normal result path by default and can be disabled from the Analysis menu. Unreadable streams, decode failures, empty streams, material duration shortfalls and more than one second of missing MPEG frames are defects that override the verdict. Clipping over at least 5% of programme time, MPEG sync loss and smaller frame shortfalls are warnings. Lighter clipping, inter-sample peaks on lossless streams and long silence are informational. Warnings and information never change the verdict. Results carry the findings as data for a detail view, and the Technical column shows defects, else warnings, else the true peak.
+- Full-stream technical checks participate in the normal result path by default and can be disabled from the Options menu. Unreadable streams, decode failures, empty streams, material duration shortfalls and more than one second of missing MPEG frames are defects that override the verdict. Clipping over at least 5% of programme time, MPEG sync loss and smaller frame shortfalls are warnings. Lighter clipping, inter-sample peaks on lossless streams and long silence are informational. Warnings and information never change the verdict. Results carry the findings as data for the inspector. The Integrity column shows the worst finding, "Clear" when every check ran to completion and found nothing, and "Not checked" otherwise.
 - A header that understates the stream length cannot be detected: the system decoder stops at the declared length. Truncated WAV and ADTS files also look intact, because the decoder derives their length from the bytes present.
 
 ### Product and project consistency
 
 - The app icon set has no artwork.
-- The table has been simplified and has a detail inspector, but an adaptive batch summary is still missing.
+- The table and inspector are in place, but an adaptive batch summary is still missing.
 
 ---
 
@@ -202,10 +203,13 @@ The spectrogram changes do not touch analysis, so batch time and memory are unch
 - [x] Move training controls into a secondary toolbar menu
 - [x] Simplify the main table to the most decision-relevant columns
 - [x] Add a detail inspector for codec metadata, evidence, confidence, and spectrogram access
+- [x] Colour only Verdict and Integrity, from typed results, always with a symbol and text
+- [x] Let the table fill the window, with one empty state and a drop overlay
 - [ ] Add verdict filters and a compact batch summary
 - [ ] Add File and View menu commands with keyboard shortcuts
 - [ ] Support double-click and Space for fast inspection
-- [ ] Add accessible non-colour verdict labels and accessible spectrogram summaries
+- [x] Add accessible non-colour verdict labels
+- [ ] Add accessible spectrogram summaries
 - [ ] Preserve a read-only workflow while considering later Finder tags and export actions
 
 ### Stage 5 — Advanced multi-signal detection

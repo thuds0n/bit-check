@@ -1618,7 +1618,7 @@ struct BitCheckTests {
                 )
             )
         )
-        #expect(inspection.headline == "Fake lossless — upconverted from ~128 kbps")
+        #expect(inspection.headline == "Likely transcoded")
         #expect(inspection.tone == .negative)
         #expect(inspection.source.map(\.value) == [
             "128 kbps", "Not identified", "Cutoff, MP3 scale", "16.0 kHz", "72%"
@@ -1630,12 +1630,17 @@ struct BitCheckTests {
     }
 
     @Test func inspectionListsIntegrityFindingsAndClampedPeaks() {
-        func evidence(clippedBlocks: Int64, cancelled: Bool = false) -> StreamIntegrityEvidence {
+        func evidence(
+            clippedBlocks: Int64,
+            cancelled: Bool = false,
+            framesWalked: Bool = true
+        ) -> StreamIntegrityEvidence {
             StreamIntegrityEvidence(
                 declaredFrames: 441_000, decodedFrames: 441_000, sampleRate: 44_100, channelCount: 2,
                 clippedSamples: 900, longestSilentFrames: 0, peakAmplitude: 1, readError: nil,
                 cancelled: cancelled, clippedRuns: clippedBlocks, truePeakAmplitude: 1,
-                codec: .mp3, isMPEGAudio: true, clippedBlocks: clippedBlocks, totalBlocks: 200
+                codec: .mp3, isMPEGAudio: true, clippedBlocks: clippedBlocks, totalBlocks: 200,
+                mpegFrames: framesWalked ? intactMPEGFrames : nil
             )
         }
         func inspect(_ evidence: StreamIntegrityEvidence) -> ResultInspection {
@@ -1658,6 +1663,158 @@ struct BitCheckTests {
         let cancelled = inspect(evidence(clippedBlocks: 0, cancelled: true))
         #expect(cancelled.integrityStatus == "The full-stream check was cancelled.")
         #expect(cancelled.levels.isEmpty)
+
+        // Nor may an MP3 whose frame check could not run.
+        let unwalked = inspect(evidence(clippedBlocks: 0, framesWalked: false))
+        #expect(unwalked.integrityStatus?.hasPrefix("Not fully checked.") == true)
+    }
+
+    private var intactMPEGFrames: MPEGFrameIntegrity {
+        MPEGFrameIntegrity(
+            sampleRate: 44_100, samplesPerFrame: 1_152, framesFound: 383, samplesFound: 441_216,
+            headerTag: "Info", headerFrameCount: 383, leadingJunkBytes: 0, midStreamTags: 0, resyncs: []
+        )
+    }
+
+    @Test func outcomesFollowTheTypedVerdictAndRunState() {
+        func outcome(_ verdict: AnalysisVerdict) -> ResultOutcome {
+            ResultOutcome(state: .done, analysis: inspectionResult(verdict: verdict))
+        }
+        #expect(outcome(.likelyAuthentic) == .noLossyTrace)
+        #expect(outcome(.likelyTranscoded(estimatedSource: "128 kbps")) == .transcoded)
+        #expect(outcome(.lossyAsExpected(estimatedSource: "320 kbps")) == .lossyAsExpected)
+        #expect(outcome(.technicallyDefective(reason: "truncated")) == .defective)
+        #expect(outcome(.inconclusive(reason: "Any reason")) == .inconclusive)
+
+        #expect(ResultOutcome(state: .pending, analysis: nil) == .notAnalysed)
+        #expect(ResultOutcome(state: .waiting, analysis: nil) == .waiting)
+        #expect(ResultOutcome(state: .running, analysis: nil) == .analysing)
+        #expect(ResultOutcome(state: .cancelled, analysis: nil) == .cancelled)
+        #expect(ResultOutcome(state: .failed, analysis: inspectionResult(verdict: nil)) == .notEstimated)
+
+        // A failed analysis takes its reason from the full-stream pass. An
+        // unreadable stream may be valid, so it is not called defective.
+        func failed(openFailed: Bool) -> ResultOutcome {
+            ResultOutcome(state: .failed, analysis: inspectionResult(
+                verdict: nil,
+                technicalEvidence: StreamIntegrityEvidence(
+                    declaredFrames: 44_100, decodedFrames: openFailed ? 0 : 22_050, sampleRate: 44_100,
+                    channelCount: 2, clippedSamples: 0, longestSilentFrames: 0, peakAmplitude: 0.5,
+                    readError: "broken", openFailed: openFailed
+                )
+            ))
+        }
+        #expect(failed(openFailed: true) == .undecodable)
+        #expect(failed(openFailed: false) == .defective)
+
+        // Every state reads without colour.
+        #expect(Set(ResultOutcome.allCases.map(\.label)).count == ResultOutcome.allCases.count)
+        #expect(ResultOutcome.allCases.allSatisfy { !$0.symbolName.isEmpty })
+        // A genuine lossless file must never look like a problem.
+        #expect(ResultOutcome.noLossyTrace.tone == .positive)
+        #expect(ResultOutcome.lossyAsExpected.tone == .neutral)
+    }
+
+    @Test func shortVerdictsLeaveTheExportedWordingUnchanged() {
+        #expect(AnalysisVerdict.likelyAuthentic.label == "Lossless or high-bitrate lossy")
+        #expect(
+            AnalysisVerdict.likelyTranscoded(estimatedSource: "128 kbps").label
+                == "Fake lossless — upconverted from ~128 kbps"
+        )
+        #expect(AnalysisVerdict.lossyAsExpected(estimatedSource: "320 kbps").label == "Likely lossy (320 kbps)")
+        #expect(SourceEstimate.lossless.label == "lossless")
+        #expect(SourceEstimate.lossless.displayLabel == "Lossless")
+    }
+
+    @Test func inspectorKeepsTheDetailTheShortVerdictDrops() {
+        let inconclusive = ResultInspection(
+            state: .done, status: "", stream: nil,
+            analysis: inspectionResult(verdict: .inconclusive(
+                reason: "Inconclusive — natural roll-off, no codec shelf"
+            ))
+        )
+        #expect(inconclusive.headline == "Inconclusive")
+        #expect(inconclusive.explanation?.hasPrefix("Natural roll-off, no codec shelf. ") == true)
+
+        let short = ResultInspection(
+            state: .failed, status: "Audio too short", stream: nil, analysis: inspectionResult(verdict: nil)
+        )
+        #expect(short.headline == "No estimate")
+        #expect(short.explanation == "Audio too short. No source estimate could be made.")
+    }
+
+    @Test func integritySummaryIsClearOnlyAfterACompletedCheck() {
+        func evidence(
+            clippedBlocks: Int64 = 0,
+            missingFrames: Int64 = 0,
+            cancelled: Bool = false,
+            codec: CodecProfile = .lossless,
+            mpegFrames: MPEGFrameIntegrity? = nil
+        ) -> StreamIntegrityEvidence {
+            StreamIntegrityEvidence(
+                declaredFrames: 4_410_000, decodedFrames: 4_410_000 - missingFrames, sampleRate: 44_100,
+                channelCount: 2, clippedSamples: 0, longestSilentFrames: 0, peakAmplitude: 0.5, readError: nil,
+                cancelled: cancelled, clippedRuns: clippedBlocks, codec: codec,
+                clippedBlocks: clippedBlocks, totalBlocks: 200, mpegFrames: mpegFrames
+            )
+        }
+        #expect(IntegritySummary(nil) == .notChecked)
+        #expect(IntegritySummary(evidence(cancelled: true)) == .notChecked)
+        #expect(IntegritySummary(evidence()) == .clear)
+        #expect(IntegritySummary(evidence(codec: .mp3)) == .notChecked)
+        #expect(IntegritySummary(evidence(codec: .mp3, mpegFrames: intactMPEGFrames)) == .clear)
+
+        let clipped = IntegritySummary(evidence(clippedBlocks: 20))
+        #expect(clipped.label == "Clipping" && clipped.tone == .caution)
+        // The worst finding is the one shown.
+        let truncated = IntegritySummary(evidence(clippedBlocks: 20, missingFrames: 882_000))
+        #expect(truncated.label == "Truncated" && truncated.tone == .negative)
+        #expect([.notChecked, .clear, clipped, truncated].sorted() == [truncated, clipped, .clear, .notChecked])
+    }
+
+    @MainActor
+    @Test func sourceColumnSortsByTheTypedEstimate() {
+        func row(_ name: String, _ source: SourceEstimate?) -> ValidationResult {
+            var row = result(for: URL(fileURLWithPath: "/tmp/\(name).flac"))
+            row.analysis = source.map { inspectionResult(verdict: .likelyAuthentic, source: $0) }
+            return row
+        }
+        func lossy(_ kbps: Int, _ codec: SourceCodec) -> SourceEstimate {
+            .lossy(LossySource(
+                kbps: kbps, codec: codec, codecBasis: .signal, tierBasis: .sbrCrossover, evidenceHz: nil
+            ))
+        }
+        // "48 kbps HE-AAC v1" used to sort as 481, above 320 kbps.
+        let rows = [
+            row("lossless", .lossless), row("he-aac", lossy(48, .heAACv1)), row("mp3", lossy(320, .mp3)),
+            row("none", nil), row("unknown", .unknown),
+        ]
+        #expect(rows.sorted(using: KeyPathComparator(\.sourceSortKey)).map(\.sourceText) == [
+            "—", "Unknown", "48 kbps HE-AAC v1", "320 kbps", "Lossless"
+        ])
+    }
+
+    @MainActor
+    @Test func formatColumnUsesTheStatedThenTheAverageBitrate() {
+        func text(_ stream: StreamProperties?) -> String {
+            var row = result(for: URL(fileURLWithPath: "/tmp/format.wav"))
+            row.stream = stream
+            return row.formatText
+        }
+        func stream(_ codec: StreamCodec, container: UInt32, averageKbps: Int64, claimed: Int? = nil) -> StreamProperties {
+            StreamProperties(
+                containerTypeID: container, codec: codec, sampleRateHz: 44_100, declaredFrames: 44_100 * 8,
+                audioDataByteCount: averageKbps * 1_000, claimedBitrateBps: claimed
+            )
+        }
+        #expect(text(stream(.mp3, container: kAudioFileMP3Type, averageKbps: 318, claimed: 320_000)) == "MP3 · 320 kbps")
+        #expect(text(stream(.mp3, container: kAudioFileMP3Type, averageKbps: 245)) == "MP3 · 245 kbps")
+        #expect(text(stream(.flac, container: kAudioFileFLACType, averageKbps: 900)) == "FLAC · 900 kbps")
+        #expect(text(stream(.appleLossless, container: kAudioFileM4AType, averageKbps: 880)) == "ALAC · 880 kbps")
+        #expect(text(stream(.linearPCM, container: kAudioFileWAVEType, averageKbps: 1_411)) == "WAV · 1411 kbps")
+        #expect(text(StreamProperties(codec: .opus)) == "Opus")
+        // Without typed properties the import's display text is all there is.
+        #expect(text(nil) == "WAV · Lossless")
     }
 
     @Test func inspectionDescribesDeclaredStreamProperties() {
@@ -1667,7 +1824,7 @@ struct BitCheckTests {
             claimedBitrateBps: 192_000, claimedBitrateSource: .mpegInfoTaggedStream, rateControl: .constant
         )
         let pending = ResultInspection(state: .pending, status: "Not run", stream: mp3, analysis: nil)
-        #expect(pending.headline == "Not run")
+        #expect(pending.headline == "Not analysed")
         #expect(pending.integrityStatus == "Not checked yet.")
         #expect(pending.source.isEmpty && pending.bandwidth.isEmpty && pending.evidence.isEmpty)
         #expect(pending.stream.map(\.label) == [
@@ -1698,7 +1855,8 @@ struct BitCheckTests {
         let analysis = try #require(row.analysis)
         #expect(row.stream?.codec == .linearPCM)
         let inspection = ResultInspection(result: row)
-        #expect(inspection.headline == analysis.verdict?.label)
+        #expect(row.state == .done && analysis.verdict != nil)
+        #expect(inspection.headline == row.outcome.label)
         #expect(inspection.stream.first { $0.label == "Bit depth" }?.value == "16-bit")
         #expect(!inspection.evidence.isEmpty)
         // Row labels double as identifiers within a section.

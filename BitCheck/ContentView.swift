@@ -12,11 +12,7 @@ struct ContentView: View {
     @State private var selection = Set<ValidationResult.ID>()
     @State private var sortOrder = [KeyPathComparator(\ValidationResult.sortFileName, order: .forward)]
     @SceneStorage("showsInspector") private var showsInspector = true
-
-    private var selectedFileURL: URL? {
-        guard let selectedID = selection.first else { return nil }
-        return fileURL(for: selectedID)
-    }
+    @AppStorage("resultColumns") private var columnCustomization = TableColumnCustomization<ValidationResult>()
 
     private var selectedResults: [ValidationResult] {
         viewModel.results.filter { selection.contains($0.id) }
@@ -31,122 +27,31 @@ struct ContentView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Bit Check")
-                .font(.largeTitle)
-                .fontWeight(.semibold)
-
-            Text("Check whether an audio file's spectral quality matches its claimed format.")
-                .foregroundStyle(.secondary)
-
-            DropArea(isTargeted: $isDropTargeted)
-                .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isDropTargeted) { providers in
-                    viewModel.handleDrop(providers: providers)
-                    return true
-                }
-
-            HStack {
-                Button("Open Selected in Finder") {
-                    guard let selectedFileURL else { return }
-                    viewModel.openInFinder(url: selectedFileURL)
-                }
-                .disabled(selectedFileURL == nil)
-                Spacer()
-                Text("\(viewModel.queuedFiles.count) file(s)")
-                    .foregroundStyle(.secondary)
-            }
-
-            if !viewModel.statusMessage.isEmpty {
-                Text(viewModel.statusMessage)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-
-            if viewModel.isRunning, viewModel.totalCount > 0 {
-                ProgressView(
-                    value: Double(viewModel.completedCount),
-                    total: Double(viewModel.totalCount)
-                )
-                .accessibilityLabel("Analysis progress")
-                .accessibilityValue("\(viewModel.completedCount) of \(viewModel.totalCount) files")
-            }
-
-            Table(sortedResults, selection: $selection, sortOrder: $sortOrder) {
-                TableColumn("Run", value: \.sortRunState) { item in
-                    Image(systemName: item.state.symbolName)
-                        .foregroundStyle(item.state.colour)
-                        .help(item.state.label)
-                        .accessibilityLabel(item.state.label)
-                }
-                .width(min: 34, ideal: 36)
-
-                TableColumn("File", value: \.sortFileName) { item in
-                    Text(item.fileURL.lastPathComponent)
-                        .lineLimit(1)
-                        .foregroundStyle(item.comparisonColor)
-                }
-                .width(min: 220, ideal: 280)
-
-                TableColumn("Format", value: \.fileType) { item in
-                    Text(item.fileType)
-                        .foregroundStyle(item.comparisonColor)
-                }
-                .width(min: 75, ideal: 90)
-
-                TableColumn("Estimated Source", value: \.sortActualBitrate) { item in
-                    Text(item.actualBitrate)
-                        .foregroundStyle(item.comparisonColor)
-                }
-                .width(min: 110, ideal: 135)
-
-                TableColumn("Cutoff", value: \.sortFrequencyKHz) { item in
-                    Text(item.frequency)
-                        .foregroundStyle(item.comparisonColor)
-                }
-                .width(min: 105, ideal: 135)
-
-                TableColumn("Confidence", value: \.sortConfidencePercent) { item in
-                    Text(item.confidence)
-                        .foregroundStyle(item.comparisonColor)
-                }
-                .width(min: 90, ideal: 110)
-
-                TableColumn("Verdict", value: \.analysisStatus) { item in
-                    Text(item.analysisStatus)
-                        .foregroundStyle(item.comparisonColor)
-                }
-                .width(min: 170, ideal: 230)
-
-                TableColumn("Technical", value: \.technicalSummary) { item in
-                    Text(item.technicalSummary)
-                        .foregroundStyle(.secondary)
-                }
-                .width(min: 145, ideal: 190)
-
-            }
-            .overlay {
-                if sortedResults.isEmpty {
-                    ContentUnavailableView(
-                        "No audio queued",
-                        systemImage: "waveform.badge.plus",
-                        description: Text("Drop audio above or add files from the toolbar.")
-                    )
-                }
-            }
-            .contextMenu(forSelectionType: ValidationResult.ID.self) { selectedIDs in
-                if let selectedID = selectedIDs.first, let fileURL = fileURL(for: selectedID) {
-                    Button("Open in Finder") {
-                        viewModel.openInFinder(url: fileURL)
-                    }
-                    Button("View Spectrogram") {
-                        Task {
-                            await viewModel.presentSpectrogram(for: fileURL)
-                        }
-                    }
-                }
+        Group {
+            if viewModel.results.isEmpty {
+                emptyState
+            } else {
+                resultsTable
             }
         }
-        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // One drop target for the whole content area, so dropping works the
+        // same way over the empty state and over a populated table.
+        .contentShape(Rectangle())
+        .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isDropTargeted) { providers in
+            guard viewModel.canChangeQueue else { return false }
+            viewModel.handleDrop(providers: providers)
+            return true
+        }
+        .overlay {
+            if isDropTargeted {
+                DropOverlay(isEnabled: viewModel.canChangeQueue)
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            StatusBar(viewModel: viewModel)
+        }
+        .navigationTitle("Bit Check")
         .inspector(isPresented: $showsInspector) {
             ResultInspectorView(
                 results: selectedResults,
@@ -160,17 +65,17 @@ struct ContentView: View {
                 Button("Add Files", systemImage: "plus") {
                     viewModel.pickFiles()
                 }
-                .disabled(viewModel.isRunning || viewModel.isImporting)
+                .disabled(!viewModel.canChangeQueue)
 
                 Button("Add Folder", systemImage: "folder.badge.plus") {
                     viewModel.pickFolder()
                 }
-                .disabled(viewModel.isRunning || viewModel.isImporting)
+                .disabled(!viewModel.canChangeQueue)
 
                 Button("Clear", systemImage: "trash") {
                     viewModel.clearQueue()
                 }
-                .disabled(viewModel.queuedFiles.isEmpty || viewModel.isRunning || viewModel.isImporting)
+                .disabled(viewModel.queuedFiles.isEmpty || !viewModel.canChangeQueue)
 
                 Menu("Training", systemImage: "wrench.and.screwdriver") {
                     Toggle("Training Mode", isOn: $viewModel.trainingModeEnabled)
@@ -180,7 +85,7 @@ struct ContentView: View {
                     .disabled(viewModel.trainingSamples.isEmpty || viewModel.isRunning)
                 }
 
-                Menu("Analysis", systemImage: "waveform.path.ecg") {
+                Menu("Options", systemImage: "slider.horizontal.3") {
                     Toggle("Full-stream technical checks", isOn: $viewModel.deepAnalysisEnabled)
                 }
                 .disabled(viewModel.isRunning)
@@ -189,11 +94,15 @@ struct ContentView: View {
                     Button("Cancel", systemImage: "stop.fill", role: .cancel) {
                         viewModel.cancelValidation()
                     }
+                    .labelStyle(.titleAndIcon)
                 } else {
-                    Button("Run", systemImage: "play.fill") {
+                    Button("Analyse", systemImage: "play.fill") {
                         viewModel.startValidation()
                     }
+                    .labelStyle(.titleAndIcon)
+                    .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
+                    .help("Analyse every file in the list")
                     .disabled(viewModel.queuedFiles.isEmpty || viewModel.isImporting)
                 }
 
@@ -204,6 +113,181 @@ struct ContentView: View {
                 .help(showsInspector ? "Hide the inspector" : "Show details for the selected file")
             }
         }
+    }
+
+    private var emptyState: some View {
+        ContentUnavailableView {
+            Label("No Audio Files", systemImage: "waveform")
+        } description: {
+            Text("Drop audio files or folders here to check whether their quality matches their format.")
+        } actions: {
+            HStack {
+                Button("Add Files…") { viewModel.pickFiles() }
+                Button("Add Folder…") { viewModel.pickFolder() }
+            }
+            .disabled(!viewModel.canChangeQueue)
+        }
+    }
+
+    private var resultsTable: some View {
+        Table(
+            sortedResults,
+            selection: $selection,
+            sortOrder: $sortOrder,
+            columnCustomization: $columnCustomization
+        ) {
+            TableColumn("File", value: \.sortFileName) { item in
+                Text(item.fileURL.lastPathComponent)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(item.fileURL.path)
+            }
+            .width(min: 130, ideal: 230)
+            .customizationID("file")
+            .disabledCustomizationBehavior(.visibility)
+
+            TableColumn("Format", value: \.formatSortKey) { item in
+                Text(item.formatText)
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+            .width(min: 105, ideal: 140)
+            .customizationID("format")
+
+            TableColumn("Estimated Source", value: \.sourceSortKey) { item in
+                Text(item.sourceText)
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+            .width(min: 105, ideal: 130)
+            .customizationID("source")
+
+            TableColumn("Verdict", value: \.outcome) { item in
+                StatusLabel(
+                    text: item.outcome.label,
+                    symbolName: item.outcome.symbolName,
+                    tone: item.outcome.tone
+                )
+                .help(item.analysisStatus)
+            }
+            .width(min: 135, ideal: 145)
+            .customizationID("verdict")
+
+            TableColumn("Integrity", value: \.integrity) { item in
+                StatusLabel(
+                    text: item.integrity.label,
+                    symbolName: item.integrity.symbolName,
+                    tone: item.integrity.tone
+                )
+                .help(item.integrity.detail)
+            }
+            .width(min: 110, ideal: 150)
+            .customizationID("integrity")
+
+            TableColumn("Cutoff", value: \.sortCutoffHz) { item in
+                Text(item.cutoffText)
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+            .width(min: 65, ideal: 80)
+            .customizationID("cutoff")
+            .defaultVisibility(.hidden)
+
+            TableColumn("Confidence Score", value: \.sortConfidencePercent) { item in
+                Text(item.confidenceText)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .help("A heuristic score, not a probability")
+            }
+            .width(min: 115, ideal: 120)
+            .customizationID("confidence")
+            .defaultVisibility(.hidden)
+        }
+        .contextMenu(forSelectionType: ValidationResult.ID.self) { selectedIDs in
+            if let selectedID = selectedIDs.first, let fileURL = fileURL(for: selectedID) {
+                Button("Show in Finder") {
+                    viewModel.openInFinder(url: fileURL)
+                }
+                Button("View Spectrogram") {
+                    Task {
+                        await viewModel.presentSpectrogram(for: fileURL)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A coloured symbol beside plain text. The symbol and the words carry the
+/// meaning; colour only repeats it.
+private struct StatusLabel: View {
+    let text: String
+    let symbolName: String
+    let tone: ResultTone
+    @Environment(\.backgroundProminence) private var backgroundProminence
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbolName)
+                .foregroundStyle(
+                    // On a selected row the accent colour is the background.
+                    backgroundProminence == .increased ? AnyShapeStyle(.primary) : AnyShapeStyle(tone.colour)
+                )
+                // A fixed height keeps rows even whatever the symbol.
+                .frame(width: 16, height: 14)
+                .accessibilityHidden(true)
+            Text(text)
+                .foregroundStyle(tone == .neutral ? .secondary : .primary)
+                .lineLimit(1)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct DropOverlay: View {
+    let isEnabled: Bool
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 10)
+            .strokeBorder(isEnabled ? Color.accentColor : Color.secondary, lineWidth: 3)
+            .overlay {
+                Label(
+                    isEnabled ? "Drop to add files or folders" : "Files cannot be added while Bit Check is busy",
+                    systemImage: isEnabled ? "plus.circle.fill" : "nosign"
+                )
+                .font(.title2)
+            }
+            .padding(6)
+            .background(.background.opacity(0.85))
+            .allowsHitTesting(false)
+    }
+}
+
+/// Status text and batch progress along the bottom of the window.
+private struct StatusBar: View {
+    @ObservedObject var viewModel: ValidationViewModel
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(viewModel.statusMessage.isEmpty ? "Ready" : viewModel.statusMessage)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 0)
+            if viewModel.isRunning, viewModel.totalCount > 0 {
+                ProgressView(value: Double(viewModel.completedCount), total: Double(viewModel.totalCount))
+                    .frame(width: 140)
+                    .accessibilityLabel("Analysis progress")
+                    .accessibilityValue("\(viewModel.completedCount) of \(viewModel.totalCount) files")
+            }
+        }
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .controlSize(.small)
+        .padding(.horizontal, 12)
+        .frame(height: 26)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider() }
     }
 }
 
@@ -330,50 +414,10 @@ private struct FindingRow: View {
             }
             .textSelection(.enabled)
         } icon: {
-            Image(systemName: symbolName)
-                .foregroundStyle(colour)
+            Image(systemName: finding.severity.symbolName)
+                .foregroundStyle(finding.severity.tone.colour)
                 .accessibilityHidden(true)
         }
-    }
-
-    private var symbolName: String {
-        switch finding.severity {
-        case .info: return "info.circle"
-        case .warning: return "exclamationmark.triangle.fill"
-        case .defect: return "xmark.octagon.fill"
-        }
-    }
-
-    private var colour: Color {
-        switch finding.severity {
-        case .info: return .secondary
-        case .warning: return .orange
-        case .defect: return .red
-        }
-    }
-}
-
-private struct DropArea: View {
-    @Binding var isTargeted: Bool
-
-    var body: some View {
-        RoundedRectangle(cornerRadius: 12)
-            .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [8]))
-            .foregroundStyle(isTargeted ? Color.accentColor : Color.secondary.opacity(0.5))
-            .background(
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(isTargeted ? Color.accentColor.opacity(0.08) : Color.secondary.opacity(0.05))
-            )
-            .frame(height: 130)
-            .overlay {
-                VStack(spacing: 8) {
-                    Image(systemName: "tray.and.arrow.down")
-                        .font(.title2)
-                    Text("Drop files or folders here")
-                        .fontWeight(.medium)
-                }
-                .foregroundStyle(.secondary)
-            }
     }
 }
 
@@ -1026,6 +1070,9 @@ final class ValidationViewModel: ObservableObject {
         self.analysisOperation = analysisOperation
     }
 
+    /// The queue is fixed while files are being discovered or analysed.
+    var canChangeQueue: Bool { !isRunning && !isImporting }
+
     nonisolated static var defaultConcurrencyLimit: Int {
         min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
     }
@@ -1111,7 +1158,7 @@ final class ValidationViewModel: ObservableObject {
                 frequency: "—",
                 confidence: "—",
                 analysisStatus: "Waiting",
-                state: .pending,
+                state: .waiting,
                 reportedBitrate: existing.reportedBitrate,
                 bitrateMode: existing.bitrateMode,
                 fileType: existing.fileType,
@@ -1196,7 +1243,6 @@ final class ValidationViewModel: ObservableObject {
         results[index].reportedBitrate = result.reportedBitrate
         results[index].bitrateMode = result.bitrateMode
         results[index].cutoffHz = result.cutoffHz
-        results[index].technicalSummary = result.technicalEvidence?.summary ?? "Not checked"
         results[index].analysis = result
 
         if trainingModeEnabled {
@@ -1228,7 +1274,7 @@ final class ValidationViewModel: ObservableObject {
     }
 
     private func markUnfinishedAsCancelled() {
-        for index in results.indices where results[index].state == .pending || results[index].state == .running {
+        for index in results.indices where results[index].state == .waiting || results[index].state == .running {
             results[index].state = .cancelled
             results[index].analysisStatus = "Cancelled"
         }
@@ -4699,6 +4745,24 @@ nonisolated enum SourceEstimate: Equatable, Sendable {
         }
     }
 
+    /// The label with its first letter capitalised, for display only.
+    var displayLabel: String {
+        switch self {
+        case .lossless: return "Lossless"
+        case .unknown: return "Unknown"
+        case .lossy(let source): return source.label
+        }
+    }
+
+    /// Orders estimates by quality: unknown, then lossy by bitrate, then lossless.
+    var sortKey: Int {
+        switch self {
+        case .unknown: return 0
+        case .lossy(let source): return source.kbps
+        case .lossless: return .max
+        }
+    }
+
     var lossySource: LossySource? {
         if case .lossy(let source) = self { return source }
         return nil
@@ -5138,6 +5202,22 @@ nonisolated struct IntegrityFinding: Equatable, Sendable, Identifiable {
             case .defect: return "Defect"
             }
         }
+
+        var symbolName: String {
+            switch self {
+            case .info: return "info.circle"
+            case .warning: return "exclamationmark.triangle.fill"
+            case .defect: return "xmark.octagon.fill"
+            }
+        }
+
+        var tone: ResultTone {
+            switch self {
+            case .info: return .neutral
+            case .warning: return .caution
+            case .defect: return .negative
+            }
+        }
     }
 
     let kind: Kind
@@ -5243,6 +5323,13 @@ nonisolated struct StreamIntegrityEvidence: Equatable, Sendable {
     var mpegFrames: MPEGFrameIntegrity?
 
     var isLossless: Bool { codec == .lossless }
+
+    /// Every full-stream check finished, so an empty finding list means the
+    /// file is clear. MP3 also needs the frame walk, because the system
+    /// decoder conceals the damage it looks for.
+    var ranToCompletion: Bool {
+        !cancelled && !openFailed && readError == nil && !(codec == .mp3 && mpegFrames == nil)
+    }
 
     var missingFrames: AVAudioFramePosition {
         max(0, declaredFrames - decodedFrames)
@@ -5742,6 +5829,196 @@ nonisolated enum AnalysisVerdict: Equatable, Sendable {
     }
 }
 
+/// The meaning a status colour repeats. Never shown without a symbol and text.
+nonisolated enum ResultTone: Equatable {
+    case neutral, positive, caution, negative
+
+    var colour: Color {
+        switch self {
+        case .neutral: return .secondary
+        case .positive: return .green
+        case .caution: return .orange
+        case .negative: return .red
+        }
+    }
+}
+
+/// What the Verdict column and the inspector headline show for a file: the
+/// class of its verdict, or its run state when it has none. Declared in sort
+/// order, files that need attention first. `AnalysisVerdict.label` keeps the
+/// longer wording used in CSV exports.
+nonisolated enum ResultOutcome: Int, CaseIterable, Comparable, Sendable {
+    case defective
+    case transcoded
+    case inconclusive
+    case noLossyTrace
+    case lossyAsExpected
+    /// The system decoder could not read the file, which may still be valid.
+    case undecodable
+    /// The file decodes, but no estimate could be made from it.
+    case notEstimated
+    case analysing
+    case waiting
+    case cancelled
+    case notAnalysed
+
+    static func < (lhs: ResultOutcome, rhs: ResultOutcome) -> Bool { lhs.rawValue < rhs.rawValue }
+
+    init(state: ValidationState, analysis: RunResult?) {
+        switch state {
+        case .pending: self = .notAnalysed
+        case .waiting: self = .waiting
+        case .running: self = .analysing
+        case .cancelled: self = .cancelled
+        case .done, .failed:
+            switch analysis?.verdict {
+            case .likelyAuthentic: self = .noLossyTrace
+            case .likelyTranscoded: self = .transcoded
+            case .lossyAsExpected: self = .lossyAsExpected
+            case .technicallyDefective: self = .defective
+            case .inconclusive: self = .inconclusive
+            case nil:
+                // The spectral analysis failed. A defect found by the
+                // full-stream pass still says why.
+                switch analysis?.technicalEvidence?.defects.first?.kind {
+                case .unreadable: self = .undecodable
+                case .some: self = .defective
+                case nil: self = .notEstimated
+                }
+            }
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .defective: return "Defective"
+        case .transcoded: return "Likely transcoded"
+        case .inconclusive: return "Inconclusive"
+        // Near-transparent lossy encodes also land here, so the label claims
+        // only that nothing was found.
+        case .noLossyTrace: return "No lossy trace"
+        case .lossyAsExpected: return "Lossy as expected"
+        case .undecodable: return "Could not decode"
+        case .notEstimated: return "No estimate"
+        case .analysing: return "Analysing"
+        case .waiting: return "Waiting"
+        case .cancelled: return "Cancelled"
+        case .notAnalysed: return "Not analysed"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .defective: return "xmark.octagon.fill"
+        case .transcoded: return "exclamationmark.triangle.fill"
+        case .inconclusive: return "questionmark.circle"
+        case .noLossyTrace: return "checkmark.seal"
+        case .lossyAsExpected: return "waveform"
+        case .undecodable, .notEstimated: return "xmark.circle"
+        case .analysing: return "hourglass"
+        case .waiting, .notAnalysed: return "clock"
+        case .cancelled: return "stop.circle"
+        }
+    }
+
+    var tone: ResultTone {
+        switch self {
+        case .defective, .transcoded: return .negative
+        case .inconclusive, .undecodable, .notEstimated: return .caution
+        case .noLossyTrace: return .positive
+        case .lossyAsExpected, .analysing, .waiting, .cancelled, .notAnalysed: return .neutral
+        }
+    }
+
+    var explanation: String? {
+        switch self {
+        case .noLossyTrace:
+            return "No trace of a lossy source was found. High-bitrate lossy encodes can look identical, so this is not proof of a lossless origin."
+        case .transcoded:
+            return "The file is stored losslessly, but its audio carries the bandwidth or codec signature of an earlier lossy encode."
+        case .lossyAsExpected:
+            return "The file uses a lossy codec, so reduced bandwidth is expected."
+        case .defective:
+            return "The full-stream check found a defect, so no spectral verdict is given. See Integrity."
+        case .inconclusive:
+            return "The measurements do not separate a lossless source from a lossy one for this file."
+        case .undecodable:
+            return "The system decoder could not read this file. It may be damaged, or use an encoding macOS does not support."
+        case .notEstimated: return "No source estimate could be made."
+        case .analysing: return nil
+        case .waiting: return "This file is queued in the current batch."
+        case .cancelled: return "The analysis was cancelled before this file finished."
+        case .notAnalysed: return "Run the analysis to see an estimate."
+        }
+    }
+}
+
+/// What the Integrity column shows: the worst finding, or whether the
+/// full-stream checks ran at all.
+nonisolated enum IntegritySummary: Equatable, Comparable {
+    case notChecked
+    case clear
+    case finding(IntegrityFinding)
+
+    init(_ evidence: StreamIntegrityEvidence?) {
+        guard let evidence else {
+            self = .notChecked
+            return
+        }
+        // Findings are listed most severe first.
+        if let worst = evidence.findings.first {
+            self = .finding(worst)
+        } else {
+            self = evidence.ranToCompletion ? .clear : .notChecked
+        }
+    }
+
+    private var rank: Int {
+        switch self {
+        case .notChecked: return 0
+        case .clear: return 1
+        case .finding(let finding): return 2 + finding.severity.rawValue
+        }
+    }
+
+    /// Worst first; findings of one severity are grouped by name.
+    static func < (lhs: IntegritySummary, rhs: IntegritySummary) -> Bool {
+        lhs.rank == rhs.rank ? lhs.label < rhs.label : lhs.rank > rhs.rank
+    }
+
+    var label: String {
+        switch self {
+        case .notChecked: return "Not checked"
+        case .clear: return "Clear"
+        case .finding(let finding): return finding.title
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .notChecked: return "The full-stream checks have not run to completion"
+        case .clear: return "No issues found in the full stream"
+        case .finding(let finding): return "\(finding.severity.label): \(finding.summary)"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .notChecked: return "minus.circle"
+        case .clear: return "checkmark.circle"
+        case .finding(let finding): return finding.severity.symbolName
+        }
+    }
+
+    var tone: ResultTone {
+        switch self {
+        case .notChecked: return .neutral
+        case .clear: return .positive
+        case .finding(let finding): return finding.severity.tone
+        }
+    }
+}
+
 private enum AnalyzerError: LocalizedError {
     case invalidSampleRate
     case bufferCreationFailed
@@ -5838,23 +6115,10 @@ nonisolated struct ResultInspection {
         var id: String { label }
     }
 
-    nonisolated enum Tone: Equatable {
-        case neutral, positive, caution, negative
-
-        var colour: Color {
-            switch self {
-            case .neutral: return .secondary
-            case .positive: return .green
-            case .caution: return .orange
-            case .negative: return .red
-            }
-        }
-    }
-
     let headline: String
     let explanation: String?
     let symbolName: String
-    let tone: Tone
+    let tone: ResultTone
     let source: [Row]
     /// Shown when there are no findings to list, or the checks did not run.
     let integrityStatus: String?
@@ -5876,17 +6140,19 @@ nonisolated struct ResultInspection {
     }
 
     init(state: ValidationState, status: String, stream: StreamProperties?, analysis: RunResult?) {
-        headline = analysis?.verdict?.label ?? status
-        let presentation = Self.presentation(state: state, verdict: analysis?.verdict)
-        explanation = presentation.explanation
-        symbolName = presentation.symbolName
-        tone = presentation.tone
+        let outcome = ResultOutcome(state: state, analysis: analysis)
+        headline = outcome.label
+        explanation = Self.explanation(outcome, status: status, analysis: analysis)
+        symbolName = outcome.symbolName
+        tone = outcome.tone
 
         source = Self.sourceRows(analysis)
         findings = analysis?.integrityFindings ?? []
         if let technical = analysis?.technicalEvidence {
             if technical.cancelled {
                 integrityStatus = "The full-stream check was cancelled."
+            } else if findings.isEmpty, !technical.ranToCompletion {
+                integrityStatus = "Not fully checked. The MP3 frame check could not run."
             } else {
                 integrityStatus = findings.isEmpty ? "No issues found in the full stream." : nil
             }
@@ -5901,49 +6167,30 @@ nonisolated struct ResultInspection {
         evidence = Self.evidenceRows(analysis?.features)
     }
 
-    private static func presentation(
-        state: ValidationState,
-        verdict: AnalysisVerdict?
-    ) -> (explanation: String?, symbolName: String, tone: Tone) {
-        switch verdict {
-        case .likelyAuthentic:
-            return (
-                "No trace of a lossy source was found. High-bitrate lossy encodes can look identical, so this is not proof of a lossless origin.",
-                "checkmark.seal", .positive
-            )
-        case .likelyTranscoded:
-            return (
-                "The file is stored losslessly, but its audio carries the bandwidth or codec signature of an earlier lossy encode.",
-                "exclamationmark.triangle.fill", .negative
-            )
-        case .lossyAsExpected:
-            return ("The file uses a lossy codec, so reduced bandwidth is expected.", "waveform", .neutral)
-        case .technicallyDefective:
-            return (
-                "The full-stream check found a defect, which overrides the spectral verdict.",
-                "xmark.octagon.fill", .negative
-            )
-        case .inconclusive:
-            return (
-                "The measurements do not separate a lossless source from a lossy one for this file.",
-                "questionmark.circle", .caution
-            )
-        case nil:
-            break
+    /// The general explanation, plus what is specific to this file when the
+    /// short headline leaves it out.
+    private static func explanation(_ outcome: ResultOutcome, status: String, analysis: RunResult?) -> String? {
+        let specific: String?
+        switch (outcome, analysis?.verdict) {
+        case (_, .inconclusive(let reason)):
+            // Engine reasons repeat the headline before a dash.
+            specific = reason.map { $0.replacingOccurrences(of: "Inconclusive — ", with: "") }
+        case (.notEstimated, nil):
+            specific = status
+        default:
+            specific = nil
         }
-        switch state {
-        case .pending: return ("Run the analysis to see an estimate.", "clock", .neutral)
-        case .running: return (nil, "hourglass", .neutral)
-        case .cancelled: return ("The analysis was cancelled before this file finished.", "stop.circle", .neutral)
-        case .done, .failed: return ("No source estimate could be made.", "xmark.circle.fill", .negative)
-        }
+        guard let specific, !specific.isEmpty else { return outcome.explanation }
+        let sentence = specific.prefix(1).uppercased() + specific.dropFirst()
+        let ending = sentence.hasSuffix(".") ? "" : "."
+        return [sentence + ending, outcome.explanation].compactMap { $0 }.joined(separator: " ")
     }
 
     // MARK: Sections
 
     private static func sourceRows(_ analysis: RunResult?) -> [Row] {
         guard let analysis, let source = analysis.source else { return [] }
-        var rows = [Row(label: "Source", value: source.label)]
+        var rows = [Row(label: "Source", value: source.displayLabel)]
         if let lossy = source.lossySource {
             rows.append(Row(label: "Codec", value: name(lossy.codec), note: basisNote(lossy.codecBasis)))
             rows.append(Row(label: "Bitrate read from", value: name(lossy.tierBasis)))
@@ -6073,7 +6320,7 @@ nonisolated struct ResultInspection {
         return hours > 0 ? String(format: "%d:%02d:", hours, minutes) + rest : "\(minutes):" + rest
     }
 
-    private static func containerName(_ typeID: UInt32) -> String {
+    static func containerName(_ typeID: UInt32) -> String {
         switch typeID {
         case kAudioFileWAVEType: return "WAV"
         case kAudioFileAIFFType: return "AIFF"
@@ -6088,7 +6335,7 @@ nonisolated struct ResultInspection {
         }
     }
 
-    private static func name(_ codec: StreamCodec) -> String {
+    static func name(_ codec: StreamCodec) -> String {
         switch codec {
         case .linearPCM: return "PCM"
         case .appleLossless: return "Apple Lossless"
@@ -6308,7 +6555,6 @@ struct ValidationResult: Identifiable {
     var bitrateMode: String
     var fileType: String
     var cutoffHz: Double?
-    var technicalSummary: String = "—"
     /// Stream properties read when the file was queued.
     var stream: StreamProperties? = nil
     /// The complete analysis output; nil until the file has been analysed.
@@ -6318,131 +6564,73 @@ struct ValidationResult: Identifiable {
         fileURL.lastPathComponent.lowercased()
     }
 
-    var sortReportedBitrate: Int {
-        Self.parseBitrateKbps(reportedBitrate) ?? -1
+    /// Import reads the stream; a failed analysis may not have.
+    private var knownStream: StreamProperties? { analysis?.stream ?? stream }
+
+    /// Codec and bitrate, e.g. "MP3 · 320 kbps". The stated bitrate is used
+    /// when the stream has one, otherwise the measured average.
+    var formatText: String {
+        guard let codec = formatSortKey.codec else { return fileType }
+        let kbps = formatSortKey.kbps
+        return kbps > 0 ? "\(codec) · \(kbps) kbps" : codec
     }
 
-    var sortActualBitrate: Int {
-        Self.parseBitrateKbps(actualBitrate) ?? -1
+    var formatSortKey: FormatSortKey {
+        guard let stream = knownStream, let codec = stream.codec else {
+            return FormatSortKey(codec: nil, fallback: fileType, kbps: 0)
+        }
+        let bps = stream.claimedBitrateBps.map(Double.init) ?? stream.averageBitrateBps ?? 0
+        let name: String
+        switch codec {
+        // PCM says little on its own; the container is what people recognise.
+        case .linearPCM: name = stream.containerTypeID.map(ResultInspection.containerName) ?? "PCM"
+        case .appleLossless: name = "ALAC"
+        default: name = ResultInspection.name(codec)
+        }
+        return FormatSortKey(codec: name, fallback: fileType, kbps: Int((bps / 1_000).rounded()))
     }
 
-    var sortFrequencyKHz: Int {
-        Self.parseLeadingInt(frequency) ?? -1
+    var sourceText: String { analysis?.source?.displayLabel ?? "—" }
+
+    var sourceSortKey: Int { analysis?.source?.sortKey ?? -1 }
+
+    var outcome: ResultOutcome { ResultOutcome(state: state, analysis: analysis) }
+
+    var integrity: IntegritySummary { IntegritySummary(analysis?.technicalEvidence) }
+
+    var cutoffText: String {
+        cutoffHz.map { String(format: "%.1f kHz", $0 / 1_000) } ?? "—"
     }
+
+    var sortCutoffHz: Double { cutoffHz ?? -1 }
+
+    var confidenceText: String { analysis?.source == nil ? "—" : confidence }
 
     var sortConfidencePercent: Int {
-        Self.parseLeadingInt(confidence) ?? -1
-    }
-
-    var sortRunState: Int {
-        switch state {
-        case .pending: return 0
-        case .running: return 1
-        case .cancelled: return 2
-        case .done: return 3
-        case .failed: return 4
-        }
-    }
-
-    var comparisonColor: Color {
-        switch comparisonOutcome {
-        case .unprocessed:
-            return .primary
-        case .match:
-            return .green
-        case .mismatch:
-            return .red
-        case .actualHigher:
-            return .orange
-        }
-    }
-
-    private var comparisonOutcome: BitrateComparisonOutcome {
-        if state == .pending || state == .running || state == .cancelled {
-            return .unprocessed
-        }
-
-        guard
-            let reported = Self.parseBitrateKbps(reportedBitrate),
-            let actual = Self.parseBitrateKbps(actualBitrate)
-        else {
-            let normalizedReported = reportedBitrate.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let normalizedActual = actualBitrate.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if !normalizedReported.isEmpty, normalizedReported == normalizedActual {
-                return .match
-            }
-            return .mismatch
-        }
-
-        if actual == reported {
-            return .match
-        }
-        if actual > reported {
-            return .actualHigher
-        }
-        return .mismatch
-    }
-
-    private static func parseBitrateKbps(_ text: String) -> Int? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !trimmed.isEmpty else { return nil }
-        if trimmed == "n/a" || trimmed == "unknown" || trimmed == "lossless" || trimmed == "—" {
-            return nil
-        }
-
-        let digits = trimmed.filter { $0.isNumber }
-        return Int(digits)
-    }
-
-    private static func parseLeadingInt(_ text: String) -> Int? {
-        let digits = text.prefix { $0.isNumber }
-        return Int(digits)
+        analysis?.source == nil ? -1 : Int(confidence.prefix { $0.isNumber }) ?? -1
     }
 }
 
-private enum BitrateComparisonOutcome {
-    case unprocessed
-    case match
-    case mismatch
-    case actualHigher
+/// Orders the Format column by codec name, then bitrate.
+nonisolated struct FormatSortKey: Comparable {
+    let codec: String?
+    let fallback: String
+    let kbps: Int
+
+    static func < (lhs: FormatSortKey, rhs: FormatSortKey) -> Bool {
+        (lhs.codec ?? lhs.fallback, lhs.kbps) < (rhs.codec ?? rhs.fallback, rhs.kbps)
+    }
 }
 
-enum ValidationState {
+nonisolated enum ValidationState: Sendable {
+    /// Queued, with no analysis requested yet.
     case pending
+    /// Part of the current batch, not started.
+    case waiting
     case running
     case cancelled
     case done
     case failed
-
-    var label: String {
-        switch self {
-        case .pending: return "Pending"
-        case .running: return "Running"
-        case .cancelled: return "Cancelled"
-        case .done: return "Done"
-        case .failed: return "Failed"
-        }
-    }
-
-    var colour: Color {
-        switch self {
-        case .pending: return .secondary
-        case .running: return .orange
-        case .cancelled: return .secondary
-        case .done: return .green
-        case .failed: return .red
-        }
-    }
-
-    var symbolName: String {
-        switch self {
-        case .pending: return "clock.badge.questionmark"
-        case .running: return "hourglass.circle"
-        case .cancelled: return "stop.circle"
-        case .done: return "checkmark.circle.fill"
-        case .failed: return "xmark.circle.fill"
-        }
-    }
 }
 
 #Preview("Result inspector") {
