@@ -178,7 +178,7 @@ struct ContentView: View {
                     symbolName: item.outcome.symbolName,
                     tone: item.outcome.tone
                 )
-                .help(item.analysisStatus)
+                .help(item.outcomeDetail)
             }
             .width(min: 135, ideal: 145)
             .customizationID("verdict")
@@ -207,7 +207,7 @@ struct ContentView: View {
                 Text(item.confidenceText)
                     .monospacedDigit()
                     .lineLimit(1)
-                    .help("A heuristic score, not a probability")
+                    .help(ResultInspection.scoreNote)
             }
             .width(min: 115, ideal: 120)
             .customizationID("confidence")
@@ -517,7 +517,7 @@ private struct FindingRow: View {
     var body: some View {
         Label {
             VStack(alignment: .leading, spacing: 4) {
-                Text("\(finding.severity.label): \(finding.title)")
+                Text(finding.heading)
                     .fontWeight(.medium)
                 Text(finding.detail)
                     .font(.callout)
@@ -525,8 +525,8 @@ private struct FindingRow: View {
             }
             .textSelection(.enabled)
         } icon: {
-            Image(systemName: finding.severity.symbolName)
-                .foregroundStyle(finding.severity.tone.colour)
+            Image(systemName: finding.symbolName)
+                .foregroundStyle(finding.tone.colour)
                 .accessibilityHidden(true)
         }
     }
@@ -4928,24 +4928,6 @@ nonisolated enum SourceEstimate: Equatable, Sendable {
         }
     }
 
-    /// The label with its first letter capitalised, for display only.
-    var displayLabel: String {
-        switch self {
-        case .lossless: return "Lossless"
-        case .unknown: return "Unknown"
-        case .lossy(let source): return source.label
-        }
-    }
-
-    /// Orders estimates by quality: unknown, then lossy by bitrate, then lossless.
-    var sortKey: Int {
-        switch self {
-        case .unknown: return 0
-        case .lossy(let source): return source.kbps
-        case .lossless: return .max
-        }
-    }
-
     var lossySource: LossySource? {
         if case .lossy(let source) = self { return source }
         return nil
@@ -6080,7 +6062,8 @@ nonisolated enum ResultOutcome: Int, CaseIterable, Comparable, Sendable {
         // Near-transparent lossy encodes also land here, so the label claims
         // only that nothing was found.
         case .noLossyTrace: return "No lossy trace"
-        case .lossyAsExpected: return "Lossy as expected"
+        // A lossy file is not judged for an earlier, lower-bitrate encode.
+        case .lossyAsExpected: return "Lossy format"
         case .undecodable: return "Could not decode"
         case .notEstimated: return "No estimate"
         case .analysing: return "Analysing"
@@ -6095,7 +6078,7 @@ nonisolated enum ResultOutcome: Int, CaseIterable, Comparable, Sendable {
         case .defective: return "xmark.octagon.fill"
         case .transcoded: return "exclamationmark.triangle.fill"
         case .inconclusive: return "questionmark.circle"
-        case .noLossyTrace: return "checkmark.seal"
+        case .noLossyTrace: return "checkmark.circle"
         case .lossyAsExpected: return "waveform"
         case .undecodable, .notEstimated: return "xmark.circle"
         case .analysing: return "hourglass"
@@ -6118,9 +6101,9 @@ nonisolated enum ResultOutcome: Int, CaseIterable, Comparable, Sendable {
         case .noLossyTrace:
             return "No trace of a lossy source was found. High-bitrate lossy encodes can look identical, so this is not proof of a lossless origin."
         case .transcoded:
-            return "The file is stored losslessly, but its audio carries the bandwidth or codec signature of an earlier lossy encode."
+            return "The file is stored losslessly, but its audio carries the bandwidth or codec signature of an earlier lossy encode. Some genuine recordings are band-limited and can look the same, so compare another copy before replacing it."
         case .lossyAsExpected:
-            return "The file uses a lossy codec, so reduced bandwidth is expected."
+            return "The file uses a lossy codec, so reduced bandwidth is normal. Bit Check does not judge whether it was re-encoded from a lower bitrate, and the estimated source can differ from the stated bitrate."
         case .defective:
             return "The full-stream check found a defect, so no spectral verdict is given. See Integrity."
         case .inconclusive:
@@ -6134,6 +6117,15 @@ nonisolated enum ResultOutcome: Int, CaseIterable, Comparable, Sendable {
         case .notAnalysed: return "Run the analysis to see an estimate."
         }
     }
+}
+
+/// How a finding is shown. A stream the system decoder cannot read may still
+/// be valid, so it is shown as a caution and not called a defect, although it
+/// is graded as one.
+extension IntegrityFinding {
+    nonisolated var heading: String { kind == .unreadable ? title : "\(severity.label): \(title)" }
+    nonisolated var symbolName: String { kind == .unreadable ? "xmark.circle" : severity.symbolName }
+    nonisolated var tone: ResultTone { kind == .unreadable ? .caution : severity.tone }
 }
 
 /// What the Integrity column shows: the worst finding, or whether the
@@ -6181,6 +6173,7 @@ nonisolated enum IntegritySummary: Equatable, Comparable {
         switch self {
         case .notChecked: return "The full-stream checks have not run to completion"
         case .clear: return "No issues found in the full stream"
+        case .finding(let finding) where finding.kind == .unreadable: return finding.detail
         case .finding(let finding): return "\(finding.severity.label): \(finding.summary)"
         }
     }
@@ -6189,7 +6182,7 @@ nonisolated enum IntegritySummary: Equatable, Comparable {
         switch self {
         case .notChecked: return "minus.circle"
         case .clear: return "checkmark.circle"
-        case .finding(let finding): return finding.severity.symbolName
+        case .finding(let finding): return finding.symbolName
         }
     }
 
@@ -6197,7 +6190,7 @@ nonisolated enum IntegritySummary: Equatable, Comparable {
         switch self {
         case .notChecked: return .neutral
         case .clear: return .positive
-        case .finding(let finding): return finding.severity.tone
+        case .finding(let finding): return finding.tone
         }
     }
 }
@@ -6404,6 +6397,16 @@ nonisolated struct RunResult: Sendable {
         self.bandwidth = bandwidth
     }
 
+    /// The estimate, only where the verdict stands behind it. An inconclusive
+    /// or defective file, or a lossy one with too little evidence, has none.
+    var supportedSource: SourceEstimate? {
+        guard source != .unknown else { return nil }
+        switch verdict {
+        case .likelyAuthentic, .likelyTranscoded, .lossyAsExpected(estimatedSource: .some): return source
+        default: return nil
+        }
+    }
+
     /// Integrity findings from the full-stream pass, most severe first. Empty
     /// when the pass did not run.
     var integrityFindings: [IntegrityFinding] {
@@ -6477,7 +6480,7 @@ nonisolated struct ResultInspection {
 
     /// The general explanation, plus what is specific to this file when the
     /// short headline leaves it out.
-    private static func explanation(_ outcome: ResultOutcome, status: String, analysis: RunResult?) -> String? {
+    static func explanation(_ outcome: ResultOutcome, status: String, analysis: RunResult?) -> String? {
         let specific: String?
         switch (outcome, analysis?.verdict) {
         case (_, .inconclusive(let reason)):
@@ -6496,9 +6499,28 @@ nonisolated struct ResultInspection {
 
     // MARK: Sections
 
+    static let scoreNote = "Strength of the estimate, not the chance it is right"
+
+    static func score(_ percent: Int) -> String { "\(percent) / 100" }
+
+    /// The Estimated Source wording. A lossless estimate says only that no
+    /// lossy source was found.
+    static func text(_ source: SourceEstimate?) -> String {
+        switch source {
+        case nil, .unknown: return "Unclear"
+        case .lossless: return "None found"
+        case .lossy(let source): return source.label
+        }
+    }
+
     private static func sourceRows(_ analysis: RunResult?) -> [Row] {
         guard let analysis, let source = analysis.source else { return [] }
-        var rows = [Row(label: "Source", value: source.displayLabel)]
+        let isSupported = analysis.supportedSource != nil
+        var rows = [
+            !isSupported && source.lossySource != nil
+                ? Row(label: "Closest match", value: text(source), note: "Not conclusive")
+                : Row(label: "Source", value: text(analysis.supportedSource))
+        ]
         if let lossy = source.lossySource {
             rows.append(Row(label: "Codec", value: name(lossy.codec), note: basisNote(lossy.codecBasis)))
             rows.append(Row(label: "Bitrate read from", value: name(lossy.tierBasis)))
@@ -6506,11 +6528,9 @@ nonisolated struct ResultInspection {
                 rows.append(Row(label: "At frequency", value: kHz(hz)))
             }
         }
-        rows.append(Row(
-            label: "Confidence",
-            value: analysis.confidence,
-            note: "A heuristic score, not a probability"
-        ))
+        if isSupported, let percent = Int(analysis.confidence.prefix { $0.isNumber }) {
+            rows.append(Row(label: "Confidence score", value: score(percent), note: scoreNote))
+        }
         return rows
     }
 
@@ -6610,8 +6630,8 @@ nonisolated struct ResultInspection {
             ),
             Row(label: "Shelf persistence", value: percent(features.temporalShelfPersistence)),
             Row(label: "Stability", value: percent(features.stability)),
-            Row(label: "Evidence score", value: percent(features.evidenceConfidence)),
-            Row(label: "Classification score", value: percent(features.classificationConfidence)),
+            Row(label: "Evidence score", value: score(Int((features.evidenceConfidence * 100).rounded()))),
+            Row(label: "Classification score", value: score(Int((features.classificationConfidence * 100).rounded()))),
         ]
     }
 
@@ -6898,11 +6918,28 @@ struct ValidationResult: Identifiable {
         return FormatSortKey(codec: name, fallback: fileType, kbps: Int((bps / 1_000).rounded()))
     }
 
-    var sourceText: String { analysis?.source?.displayLabel ?? "—" }
+    var sourceText: String {
+        guard let analysis, analysis.source != nil else { return "—" }
+        return ResultInspection.text(analysis.supportedSource)
+    }
 
-    var sourceSortKey: Int { analysis?.source?.sortKey ?? -1 }
+    /// Orders the column as it reads: no estimate, unclear, lossy by bitrate,
+    /// then none found.
+    var sourceSortKey: Int {
+        guard let analysis, analysis.source != nil else { return -1 }
+        switch analysis.supportedSource {
+        case nil, .unknown: return 0
+        case .lossy(let source): return source.kbps
+        case .lossless: return .max
+        }
+    }
 
     var outcome: ResultOutcome { ResultOutcome(state: state, analysis: analysis) }
+
+    /// The verdict in a sentence, as the inspector words it.
+    var outcomeDetail: String {
+        ResultInspection.explanation(outcome, status: analysisStatus, analysis: analysis) ?? outcome.label
+    }
 
     var integrity: IntegritySummary { IntegritySummary(analysis?.technicalEvidence) }
 
@@ -6912,10 +6949,14 @@ struct ValidationResult: Identifiable {
 
     var sortCutoffHz: Double { cutoffHz ?? -1 }
 
-    var confidenceText: String { analysis?.source == nil ? "—" : confidence }
+    /// The score as "85 / 100", or a dash where the verdict supports no estimate.
+    var confidenceText: String {
+        sortConfidencePercent < 0 ? "—" : ResultInspection.score(sortConfidencePercent)
+    }
 
     var sortConfidencePercent: Int {
-        analysis?.source == nil ? -1 : Int(confidence.prefix { $0.isNumber }) ?? -1
+        guard analysis?.supportedSource != nil else { return -1 }
+        return Int(confidence.prefix { $0.isNumber }) ?? -1
     }
 }
 
