@@ -886,18 +886,19 @@ nonisolated enum SpectrogramRenderer {
             throw SpectrogramError.fftSetupFailed
         }
 
-        // Row → FFT bin lookups for both frequency scales.
+        // Row → FFT bin lookups for both frequency scales. Row 0 is the top of
+        // the image, so the highest frequency comes first.
         let nyquistHz = Double(sampleRate) / 2.0
         let minFreqHz = 20.0
         let logMin = log(minFreqHz)
         let logMax = log(nyquistHz)
         let rowSpan = Double(max(displayHeight - 1, 1))
         let logBins: [Int] = (0..<displayHeight).map { y in
-            let freqHz = exp(logMin + (logMax - logMin) * Double(y) / rowSpan)
+            let freqHz = exp(logMin + (logMax - logMin) * (1 - Double(y) / rowSpan))
             return max(0, min(freqBins - 1, Int((freqHz / nyquistHz * Double(freqBins - 1)).rounded())))
         }
         let linearBins: [Int] = (0..<displayHeight).map { y in
-            max(0, min(freqBins - 1, Int((Double(y) / rowSpan * Double(freqBins - 1)).rounded())))
+            max(0, min(freqBins - 1, Int(((1 - Double(y) / rowSpan) * Double(freqBins - 1)).rounded())))
         }
 
         let logPixels = try PixelBuffer(width: columns, height: displayHeight)
