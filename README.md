@@ -19,20 +19,23 @@ xcodebuild -scheme BitCheck -destination 'platform=macOS' build | xcbeautify
 Once running:
 
 - Drag audio files or folders anywhere onto the window, or use **Add Files** and **Add Folder** in the toolbar.
-- Select **Analyse** to check every file in the list. Bit Check processes a bounded number of files concurrently and shows progress; select **Cancel** to stop scheduling further work.
-- Review the format, estimated source, verdict, and integrity of each file. Control-click the column headers to show the optional **Cutoff** and **Confidence Score** columns.
+- Select **Analyse** to check every file that has no result yet, so adding to a finished list checks only the new files. To repeat a check, use **Analyse Selected**, or **Analyse All Again** in the **Options** menu. Bit Check processes a bounded number of files concurrently and shows progress; **Cancel** stops the batch and keeps every finished result, and also stops an import.
+- Review the format, estimated source, verdict, and integrity of each file. Control-click the column headers to show the optional **Folder**, **Cutoff** and **Confidence Score** columns.
 - Full-stream technical checks are enabled by default and can be disabled from the **Options** menu for a quicker spectral-only pass.
 - Select a result to see its details in the inspector: what the verdict means, the estimated source, integrity findings, file properties, and the measurements behind them. Show or hide it from the toolbar or with ⌥⌘I.
 - Double-click a result, or select it and press Space, to open its spectrogram. **Show in Finder** reveals every selected file.
-- Search by file name with ⌘F, or use the **Filter** menu to show only some verdicts or integrity results. The status bar totals always cover the whole list.
+- Search file and folder names with ⌘F, or use the **Filter** menu. **Needs Review** shows every file with a likely transcode, a defect, a warning, or no clear answer. The status bar totals always cover the whole list.
+- Press Delete to remove the selected files from the list. Removing files and **Clear List** can be undone until the next analysis starts, and never touch the files themselves.
+- Copy the selected results with ⌘C and paste them into a spreadsheet, one line per file: path, format, estimated source, verdict, and integrity.
 
 | Command | Shortcut |
 |---|---|
 | Add Files / Add Folder | ⌘O / ⇧⌘O |
-| Analyse / Cancel Analysis | ⌘R / ⌘. |
+| Analyse / Analyse Selected | ⌘R / ⇧⌘R |
+| Cancel | ⌘. |
 | View Spectrogram | ⌘Y |
 | Show in Finder | ⌥⌘R |
-| Clear List | ⌥⌘⌫ |
+| Remove from List / Clear List | ⌫ / ⌥⌘⌫ |
 | Find | ⌘F |
 | Clear Search and Filters | ⌥⌘0 |
 | Show or Hide Inspector | ⌥⌘I |

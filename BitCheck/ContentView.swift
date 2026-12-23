@@ -9,7 +9,7 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @StateObject private var viewModel = ValidationViewModel()
     @State private var isDropTargeted = false
-    @State private var sortOrder = [KeyPathComparator(\ValidationResult.sortFileName, order: .forward)]
+    @Environment(\.undoManager) private var undoManager
     @SceneStorage("showsInspector") private var showsInspector = true
     @AppStorage("resultColumns") private var columnCustomization = TableColumnCustomization<ValidationResult>()
 
@@ -43,9 +43,10 @@ struct ContentView: View {
             text: $viewModel.filter.searchText,
             isPresented: $viewModel.isSearchPresented,
             placement: .toolbar,
-            prompt: "Search file names"
+            prompt: "Search files and folders"
         )
         .focusedSceneObject(viewModel)
+        .onChange(of: undoManager, initial: true) { viewModel.undoManager = undoManager }
         .focusedSceneValue(\.showsInspector, $showsInspector)
         .inspector(isPresented: $showsInspector) {
             ResultInspectorView(
@@ -67,9 +68,10 @@ struct ContentView: View {
                 }
                 .disabled(!viewModel.canChangeQueue)
 
-                Button("Clear", systemImage: "trash") {
+                Button("Clear List", systemImage: "text.badge.xmark") {
                     viewModel.clearQueue()
                 }
+                .help("Remove every file from the list. The files themselves are not touched.")
                 .disabled(viewModel.queuedFiles.isEmpty || !viewModel.canChangeQueue)
 
                 Menu {
@@ -98,12 +100,15 @@ struct ContentView: View {
 
                 Menu("Options", systemImage: "slider.horizontal.3") {
                     Toggle("Full-stream technical checks", isOn: $viewModel.deepAnalysisEnabled)
+                    Divider()
+                    Button("Analyse All Again") { viewModel.analyseAllAgain() }
+                        .disabled(viewModel.queuedFiles.isEmpty || !viewModel.canChangeQueue)
                 }
                 .disabled(viewModel.isRunning)
 
-                if viewModel.isRunning {
+                if viewModel.isRunning || viewModel.isImporting {
                     Button("Cancel", systemImage: "stop.fill", role: .cancel) {
-                        viewModel.cancelValidation()
+                        viewModel.cancelWork()
                     }
                     .labelStyle(.titleAndIcon)
                     .disabled(viewModel.isCancelling)
@@ -113,8 +118,12 @@ struct ContentView: View {
                     }
                     .labelStyle(.titleAndIcon)
                     .buttonStyle(.borderedProminent)
-                    .help("Analyse every file in the list")
-                    .disabled(viewModel.queuedFiles.isEmpty || viewModel.isImporting)
+                    .help(
+                        viewModel.hasUnfinishedFiles || viewModel.queuedFiles.isEmpty
+                            ? "Analyse the files that have no result yet"
+                            : "Every file has a result. Use Analyse Selected or Analyse All Again to repeat."
+                    )
+                    .disabled(!viewModel.hasUnfinishedFiles)
                 }
 
                 Button(showsInspector ? "Hide Inspector" : "Show Inspector", systemImage: "sidebar.trailing") {
@@ -141,9 +150,9 @@ struct ContentView: View {
 
     private var resultsTable: some View {
         Table(
-            viewModel.visibleResults.sorted(using: sortOrder),
+            viewModel.visibleResults,
             selection: $viewModel.selection,
-            sortOrder: $sortOrder,
+            sortOrder: $viewModel.sortOrder,
             columnCustomization: $columnCustomization
         ) {
             TableColumn("File", value: \.sortFileName) { item in
@@ -155,6 +164,17 @@ struct ContentView: View {
             .width(min: 130, ideal: 230)
             .customizationID("file")
             .disabledCustomizationBehavior(.visibility)
+
+            TableColumn("Folder", value: \.sortFolder) { item in
+                Text(item.folderText)
+                    .lineLimit(1)
+                    // The nearest folder says the most.
+                    .truncationMode(.head)
+                    .help(item.fileURL.deletingLastPathComponent().path)
+            }
+            .width(min: 90, ideal: 160)
+            .customizationID("folder")
+            .defaultVisibility(.hidden)
 
             TableColumn("Format", value: \.formatSortKey) { item in
                 Text(item.formatText)
@@ -221,6 +241,14 @@ struct ContentView: View {
                 }
                 .disabled(urls.count != 1)
                 Button("Show in Finder") { viewModel.showInFinder(urls) }
+                Divider()
+                Button("Copy") { viewModel.copyRows(ids) }
+                Button("Copy File Paths") { viewModel.copyPaths(ids) }
+                Divider()
+                Button("Analyse Selected") { viewModel.startValidation(of: urls) }
+                    .disabled(!viewModel.canChangeQueue)
+                Button("Remove from List") { viewModel.remove(ids) }
+                    .disabled(!viewModel.canChangeQueue)
             }
         } primaryAction: { ids in
             let urls = viewModel.fileURLs(for: ids)
@@ -230,6 +258,11 @@ struct ContentView: View {
             guard viewModel.canShowSpectrogram else { return .ignored }
             viewModel.showSelectedSpectrogram()
             return .handled
+        }
+        .onDeleteCommand { viewModel.removeSelected() }
+        .onCopyCommand {
+            let text = viewModel.copyText(for: viewModel.selection)
+            return text.isEmpty ? [] : [NSItemProvider(object: text as NSString)]
         }
         .overlay {
             if viewModel.visibleResults.isEmpty {
@@ -250,6 +283,7 @@ struct FilterPickers: View {
     @Binding var filter: ResultFilter
 
     var body: some View {
+        Toggle("Needs Review", isOn: $filter.needsReview)
         Picker("Verdict", selection: $filter.verdict) {
             ForEach(VerdictFilter.allCases, id: \.self) { Text($0.label).tag($0) }
         }
@@ -359,7 +393,7 @@ private struct StatusBar: View {
 
     private var totals: some View {
         let summary = BatchSummary(
-            outcomes: viewModel.results.map(\.outcome),
+            outcomes: viewModel.outcomes,
             visibleCount: viewModel.visibleResults.count
         )
         return ViewThatFits(in: .horizontal) {
@@ -1155,7 +1189,7 @@ private enum SpectrogramError: LocalizedError {
 @MainActor
 final class ValidationViewModel: ObservableObject {
     @Published var queuedFiles: [URL] = []
-    @Published var results: [ValidationResult] = []
+    @Published var results: [ValidationResult] = [] { didSet { derived = nil } }
     @Published var isRunning = false
     @Published private(set) var isImporting = false
     @Published var statusMessage = ""
@@ -1163,7 +1197,10 @@ final class ValidationViewModel: ObservableObject {
     @Published private(set) var isCancelling = false
     @Published private(set) var spectrogramStatus: SpectrogramStatus?
     @Published var selection = Set<ValidationResult.ID>()
-    @Published var filter = ResultFilter()
+    @Published var filter = ResultFilter() { didSet { derived = nil } }
+    @Published var sortOrder = [KeyPathComparator(\ValidationResult.sortFileName, order: .forward)] {
+        didSet { derived = nil }
+    }
     @Published var isSearchPresented = false
     @Published private(set) var completedCount = 0
     @Published private(set) var totalCount = 0
@@ -1174,10 +1211,31 @@ final class ValidationViewModel: ObservableObject {
     private let maxConcurrentAnalyses: Int
     private let analysisOperation: @Sendable (URL, Bool) -> RunResult
     private var validationTask: Task<Void, Never>?
+    private var importTask: Task<Void, Never>?
     private var renderingFiles: [URL] = []
+    /// Row positions, fixed while a batch runs.
+    private var rowIndexByFile: [URL: Int] = [:]
+    /// The key window's undo stack, for removing files from the list.
+    weak var undoManager: UndoManager?
+
+    /// What the table and status bar show, worked out once per change because
+    /// several views read it and a list can hold thousands of files.
+    private struct Derived {
+        let visible: [ValidationResult]
+        let outcomes: [ResultOutcome]
+    }
+    private var derived: Derived?
+    /// Row positions in table order, kept as the start of the next sort.
+    private var rowOrder: [Int] = []
 
     private let supportedAudioExtensions: Set<String> = [
         "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "aiff", "aif", "alac"
+    ]
+
+    /// Audio formats macOS may not recognise as audio, so an import can still
+    /// report that it skipped them.
+    nonisolated private static let unsupportedAudioExtensions: Set<String> = [
+        "ape", "dff", "dsf", "mpc", "ofr", "shn", "tak", "tta", "wma", "wv"
     ]
 
     init(
@@ -1200,12 +1258,43 @@ final class ValidationViewModel: ObservableObject {
         return statusMessage.isEmpty ? "Ready" : statusMessage
     }
 
-    var visibleResults: [ValidationResult] {
-        results.filter {
-            filter.includes(
-                fileName: $0.fileURL.lastPathComponent, outcome: $0.outcome, integrity: $0.integrity
-            )
+    private var current: Derived {
+        if let derived { return derived }
+        let rows = results
+        let filter = filter
+        // The last order is nearly right after most changes, and sorting a
+        // nearly sorted list is quick. Ties keep the list's own order.
+        if rowOrder.count != rows.count { rowOrder = Array(rows.indices) }
+        rowOrder.sort {
+            switch sortOrder.compare(rows[$0], rows[$1]) {
+            case .orderedAscending: return true
+            case .orderedDescending: return false
+            case .orderedSame: return $0 < $1
+            }
         }
+        var visible = rowOrder.map { rows[$0] }
+        if filter.isActive {
+            visible.removeAll {
+                !filter.includes(
+                    fileName: $0.fileURL.lastPathComponent, folder: $0.folderText,
+                    outcome: $0.outcome, integrity: $0.integrity
+                )
+            }
+        }
+        let value = Derived(visible: visible, outcomes: rows.map(\.outcome))
+        derived = value
+        return value
+    }
+
+    /// The rows the filter shows, in table order.
+    var visibleResults: [ValidationResult] { current.visible }
+
+    /// The outcome of every file in the list, shown or not.
+    var outcomes: [ResultOutcome] { current.outcomes }
+
+    /// Whether Analyse has anything to do.
+    var hasUnfinishedFiles: Bool {
+        canChangeQueue && (results.count < queuedFiles.count || results.contains { !$0.state.isFinished })
     }
 
     /// Selected rows that the filter shows, so no action reaches a hidden file.
@@ -1230,8 +1319,43 @@ final class ValidationViewModel: ObservableObject {
         showInFinder(selectedResults.map(\.fileURL))
     }
 
-    /// The queue is fixed while files are being discovered or analysed.
-    var canChangeQueue: Bool { !isRunning && !isImporting }
+    func analyseSelected() {
+        startValidation(of: selectedResults.map(\.fileURL))
+    }
+
+    func analyseAllAgain() {
+        startValidation(of: queuedFiles)
+    }
+
+    /// One line per file in table order, tab-separated for a spreadsheet:
+    /// path, format, estimated source, verdict, integrity.
+    func copyText(for ids: Set<ValidationResult.ID>) -> String {
+        visibleResults.filter { ids.contains($0.id) }.map { row in
+            [row.fileURL.path, row.formatText, row.sourceText, row.outcome.label, row.integrity.label]
+                // A file name may hold a tab or a line break.
+                .map { $0.components(separatedBy: .controlCharacters).joined(separator: " ") }
+                .joined(separator: "\t")
+        }
+        .joined(separator: "\n")
+    }
+
+    func copyRows(_ ids: Set<ValidationResult.ID>) {
+        copy(copyText(for: ids))
+    }
+
+    func copyPaths(_ ids: Set<ValidationResult.ID>) {
+        copy(fileURLs(for: ids).map(\.path).joined(separator: "\n"))
+    }
+
+    private func copy(_ text: String) {
+        guard !text.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    /// The queue is fixed while files are being discovered or analysed, from
+    /// the moment a batch is requested.
+    var canChangeQueue: Bool { !isRunning && !isImporting && validationTask == nil }
 
     nonisolated static var defaultConcurrencyLimit: Int {
         min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
@@ -1271,64 +1395,106 @@ final class ValidationViewModel: ObservableObject {
     }
 
     func clearQueue() {
-        queuedFiles.removeAll()
-        results.removeAll()
-        trainingSamples.removeAll()
-        selection.removeAll()
-        filter = ResultFilter()
+        guard canChangeQueue, !queuedFiles.isEmpty else { return }
+        remove(files: Set(queuedFiles), actionName: "Clear List")
         completedCount = 0
         totalCount = 0
         statusMessage = ""
     }
 
-    func startValidation() {
-        guard validationTask == nil, !queuedFiles.isEmpty, !isImporting else { return }
+    func removeSelected() {
+        remove(Set(selectedResults.map(\.id)))
+    }
+
+    /// Takes files off the list. The files on disk are not touched.
+    func remove(_ ids: Set<ValidationResult.ID>) {
+        let files = Set(fileURLs(for: ids))
+        guard canChangeQueue, !files.isEmpty else { return }
+        remove(files: files, actionName: "Remove from List")
+    }
+
+    private func remove(files: Set<URL>, actionName: String) {
+        let removed = RemovedFiles(
+            files: queuedFiles.filter(files.contains),
+            rows: results.filter { files.contains($0.fileURL) },
+            samples: trainingSamples.filter { files.contains($0.fileURL) }
+        )
+        queuedFiles.removeAll(where: files.contains)
+        results.removeAll { files.contains($0.fileURL) }
+        trainingSamples.removeAll { files.contains($0.fileURL) }
+        selection.subtract(removed.rows.map(\.id))
+        // A filter left behind would hide the files added next.
+        if queuedFiles.isEmpty { filter = ResultFilter() }
+        statusMessage = "Removed \(BatchSummary.files(files.count)) from the list."
+        undoManager?.registerUndo(withTarget: self) { model in
+            model.restore(removed, actionName: actionName)
+        }
+        undoManager?.setActionName(actionName)
+    }
+
+    /// Undoes a removal. Files added since then stay, and any of these added
+    /// again keep their newer row.
+    private func restore(_ removed: RemovedFiles, actionName: String) {
+        let present = Set(queuedFiles)
+        let files = Set(removed.files).subtracting(present)
+        queuedFiles = (queuedFiles + files).sorted { $0.path < $1.path }
+        results = (results + removed.rows.filter { files.contains($0.fileURL) })
+            .sorted { $0.fileURL.path < $1.fileURL.path }
+        trainingSamples += removed.samples.filter { files.contains($0.fileURL) }
+        statusMessage = "Restored \(BatchSummary.files(files.count))."
+        undoManager?.registerUndo(withTarget: self) { model in
+            model.remove(files: files, actionName: actionName)
+        }
+        undoManager?.setActionName(actionName)
+    }
+
+    /// Analyses the given files again, or without any the ones that have no
+    /// result yet.
+    func startValidation(of files: [URL]? = nil) {
+        guard canChangeQueue, files.map({ !$0.isEmpty }) ?? hasUnfinishedFiles else { return }
         validationTask = Task { [weak self] in
-            await self?.validateQueuedFiles()
+            await self?.validateQueuedFiles(files)
         }
     }
 
-    func cancelValidation() {
-        guard let validationTask, !isCancelling else { return }
+    /// Stops the running batch or import.
+    func cancelWork() {
+        guard !isCancelling, let task = validationTask ?? importTask else { return }
         isCancelling = true
-        validationTask.cancel()
+        task.cancel()
     }
 
-    func validateQueuedFiles() async {
-        guard !queuedFiles.isEmpty, !isRunning else { return }
+    func validateQueuedFiles(_ requested: [URL]? = nil) async {
+        defer { validationTask = nil }
+        guard !queuedFiles.isEmpty, !isRunning, !isImporting else { return }
+
+        let existingByFile = Dictionary(results.map { ($0.fileURL, $0) }, uniquingKeysWith: { first, _ in first })
+        let requestedFiles = requested.map(Set.init)
+        let files = queuedFiles.filter { file in
+            requestedFiles?.contains(file) ?? (existingByFile[file]?.state.isFinished != true)
+        }
+        guard !files.isEmpty else { return }
 
         isRunning = true
+        // Row positions must hold until the batch ends.
+        undoManager?.removeAllActions(withTarget: self)
         defer {
             isRunning = false
             isCancelling = false
-            validationTask = nil
         }
 
-        let files = queuedFiles
         let includeTechnicalEvidence = deepAnalysisEnabled
         completedCount = 0
         totalCount = files.count
         statusMessage = "Analysing 0 of \(BatchSummary.files(files.count))…"
-        if trainingModeEnabled {
-            trainingSamples.removeAll()
-        }
 
-        results = files.map {
-            let existing = existingOrDefaultResult(for: $0)
-            return ValidationResult(
-                fileURL: $0,
-                actualBitrate: "—",
-                frequency: "—",
-                confidence: "—",
-                analysisStatus: "Waiting",
-                state: .waiting,
-                reportedBitrate: existing.reportedBitrate,
-                bitrateMode: existing.bitrateMode,
-                fileType: existing.fileType,
-                cutoffHz: nil,
-                stream: existing.stream
-            )
+        let batch = Set(files)
+        results = queuedFiles.map { file in
+            var row = existingByFile[file] ?? defaultResult(for: file, metadata: metadata(for: file))
+            if batch.contains(file) { row.reset(to: .waiting, status: "Waiting") }
+            return row
         }
+        rowIndexByFile = Dictionary(uniqueKeysWithValues: results.indices.map { (results[$0].fileURL, $0) })
 
         await withTaskGroup(of: BatchAnalysisOutput.self) { group in
             var nextFileIndex = 0
@@ -1372,13 +1538,15 @@ final class ValidationViewModel: ObservableObject {
         }
 
         if Task.isCancelled {
-            markUnfinishedAsCancelled()
+            markUnfinishedAsCancelled(restoring: existingByFile)
             statusMessage = "Analysis cancelled after \(completedCount) of \(BatchSummary.files(files.count))."
             return
         }
 
-        let failedCount = results.filter { $0.state == .failed }.count
-        statusMessage = "Analysed \(BatchSummary.files(results.count))"
+        let failedCount = results.filter {
+            batch.contains($0.fileURL) && VerdictFilter.notAnalysable.includes($0.outcome)
+        }.count
+        statusMessage = "Analysed \(BatchSummary.files(files.count))"
             + (failedCount == 0 ? "." : ", \(failedCount) could not be analysed.")
         if trainingModeEnabled {
             let trainableCount = trainingSamples.filter(\.isTrainable).count
@@ -1387,23 +1555,26 @@ final class ValidationViewModel: ObservableObject {
     }
 
     private func markRunning(file: URL) {
-        guard let index = results.firstIndex(where: { $0.fileURL == file }) else { return }
+        guard let index = rowIndexByFile[file] else { return }
         results[index].state = .running
         results[index].analysisStatus = "Analysing"
     }
 
     private func apply(_ output: BatchAnalysisOutput) {
-        guard let index = results.firstIndex(where: { $0.fileURL == output.file }) else { return }
+        guard let index = rowIndexByFile[output.file] else { return }
         let result = output.result
-        results[index].state = result.success ? .done : .failed
-        results[index].actualBitrate = result.actualBitrate
-        results[index].frequency = result.frequency
-        results[index].confidence = result.confidence
-        results[index].analysisStatus = result.analysisStatus
-        results[index].reportedBitrate = result.reportedBitrate
-        results[index].bitrateMode = result.bitrateMode
-        results[index].cutoffHz = result.cutoffHz
-        results[index].analysis = result
+        // One assignment, so the table updates once.
+        var row = results[index]
+        row.state = result.success ? .done : .failed
+        row.actualBitrate = result.actualBitrate
+        row.frequency = result.frequency
+        row.confidence = result.confidence
+        row.analysisStatus = result.analysisStatus
+        row.reportedBitrate = result.reportedBitrate
+        row.bitrateMode = result.bitrateMode
+        row.cutoffHz = result.cutoffHz
+        row.analysis = result
+        results[index] = row
 
         if trainingModeEnabled {
             let expectation = TrainingLabelParser.parse(
@@ -1412,10 +1583,11 @@ final class ValidationViewModel: ObservableObject {
             )
             let predictedLabel = TrainingLabelParser.normalize(result.actualBitrate)
             let isMatch = expectation.isTrainable ? expectation.label == predictedLabel : nil
+            trainingSamples.removeAll { $0.fileURL == output.file }
             trainingSamples.append(
                 TrainingSample(
                     fileURL: output.file,
-                    fileType: results[index].fileType,
+                    fileType: row.fileType,
                     reportedBitrate: result.reportedBitrate,
                     predictedBitrate: result.actualBitrate,
                     confidenceText: result.confidence,
@@ -1433,10 +1605,14 @@ final class ValidationViewModel: ObservableObject {
         }
     }
 
-    private func markUnfinishedAsCancelled() {
-        for index in results.indices where results[index].state == .waiting || results[index].state == .running {
-            results[index].state = .cancelled
-            results[index].analysisStatus = "Cancelled"
+    /// A file that was being analysed again gets its previous result back.
+    private func markUnfinishedAsCancelled(restoring previous: [URL: ValidationResult]) {
+        results = results.map { row in
+            guard row.state == .waiting || row.state == .running else { return row }
+            if let old = previous[row.fileURL], old.state.isFinished { return old }
+            var row = row
+            row.reset(to: .cancelled, status: "Cancelled")
+            return row
         }
     }
 
@@ -1464,54 +1640,56 @@ final class ValidationViewModel: ObservableObject {
         }
     }
 
-    private func enqueue(urls: [URL]) {
-        guard !urls.isEmpty, !isRunning, !isImporting else { return }
+    func enqueue(urls: [URL]) {
+        guard !urls.isEmpty, canChangeQueue else { return }
         isImporting = true
-        statusMessage = "Discovering audio files…"
+        statusMessage = "Finding audio files…"
         let supportedExtensions = supportedAudioExtensions
 
-        Task { [weak self] in
-            let candidates = await Task.detached(priority: .userInitiated) {
-                Self.importCandidates(from: urls, supportedExtensions: supportedExtensions)
-            }.value
-            guard let self else { return }
-            defer { isImporting = false }
-
-            guard !candidates.isEmpty else {
-                statusMessage = "No supported audio files found."
-                return
+        importTask = Task { [weak self] in
+            let (progress, continuation) = AsyncStream.makeStream(
+                of: ImportProgress.self, bufferingPolicy: .bufferingNewest(1)
+            )
+            let work = Task.detached(priority: .userInitiated) {
+                defer { continuation.finish() }
+                return Self.scan(urls, supportedExtensions: supportedExtensions) { continuation.yield($0) }
             }
-
-            let existingByURL = Dictionary(uniqueKeysWithValues: results.map { ($0.fileURL, $0) })
-            let candidateByURL = Dictionary(uniqueKeysWithValues: candidates.map { ($0.fileURL, $0) })
-            queuedFiles = Set(queuedFiles).union(candidateByURL.keys).sorted { $0.path < $1.path }
-            results = queuedFiles.map { file in
-                if let existing = existingByURL[file] {
-                    return existing
+            let scan = await withTaskCancellationHandler {
+                for await step in progress {
+                    self?.statusMessage = "Reading \(step.read) of \(BatchSummary.files(step.total))…"
                 }
-                guard let candidate = candidateByURL[file] else {
-                    return self.existingOrDefaultResult(for: file)
-                }
-                return self.defaultResult(for: file, metadata: candidate.metadata)
+                return await work.value
+            } onCancel: {
+                work.cancel()
             }
-            let addedCount = candidateByURL.keys.filter { existingByURL[$0] == nil }.count
-            statusMessage = addedCount == 0
-                ? "Those files are already in the list."
-                : "Added \(BatchSummary.files(addedCount))."
+            self?.finishImport(scan, wasCancelled: Task.isCancelled)
         }
     }
 
-    private func existingOrDefaultResult(for file: URL) -> ValidationResult {
-        if let existing = results.first(where: { $0.fileURL == file }) {
-            return existing
+    private func finishImport(_ scan: ImportScan, wasCancelled: Bool) {
+        isImporting = false
+        isCancelling = false
+        importTask = nil
+        guard !wasCancelled else {
+            statusMessage = "Cancelled. No files were added."
+            return
         }
-        let metadata = metadata(for: file)
-        return defaultResult(for: file, metadata: metadata)
+        let existing = Set(results.map(\.fileURL))
+        let added = scan.candidates.filter { !existing.contains($0.fileURL) }
+        if !added.isEmpty {
+            queuedFiles = Set(queuedFiles).union(added.map(\.fileURL)).sorted { $0.path < $1.path }
+            results = (results + added.map {
+                defaultResult(for: $0.fileURL, metadata: $0.metadata, folder: $0.folder)
+            })
+            .sorted { $0.fileURL.path < $1.fileURL.path }
+        }
+        statusMessage = scan.message(addedCount: added.count)
     }
 
-    private func defaultResult(for file: URL, metadata: FileMetadata) -> ValidationResult {
+    private func defaultResult(for file: URL, metadata: FileMetadata, folder: String? = nil) -> ValidationResult {
         ValidationResult(
             fileURL: file,
+            folder: folder,
             actualBitrate: "—",
             frequency: "—",
             confidence: "—",
@@ -1525,38 +1703,63 @@ final class ValidationViewModel: ObservableObject {
         )
     }
 
-    nonisolated private static func importCandidates(
-        from urls: [URL],
-        supportedExtensions: Set<String>
-    ) -> [QueuedFileCandidate] {
-        let files = urls.flatMap { url -> [URL] in
-            guard !Task.isCancelled else { return [] }
+    /// Finds the supported audio files in the given files and folders, then
+    /// reads each one's metadata. Stops early when its task is cancelled.
+    nonisolated private static func scan(
+        _ urls: [URL],
+        supportedExtensions: Set<String>,
+        report: (ImportProgress) -> Void
+    ) -> ImportScan {
+        var folderByFile: [URL: String?] = [:]
+        var skipped = Set<URL>()
+
+        func consider(_ file: URL, in root: URL?) {
+            let fileExtension = file.pathExtension.lowercased()
+            if supportedExtensions.contains(fileExtension) {
+                folderByFile[file] = root.flatMap { folder(of: file, below: $0) }
+            } else if unsupportedAudioExtensions.contains(fileExtension)
+                || UTType(filenameExtension: fileExtension)?.conforms(to: .audio) == true {
+                skipped.insert(file)
+            }
+        }
+
+        for url in urls where !Task.isCancelled {
             var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else {
-                return []
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { continue }
+            guard isDirectory.boolValue else {
+                consider(url, in: nil)
+                continue
             }
-            if !isDirectory.boolValue {
-                return supportedExtensions.contains(url.pathExtension.lowercased()) ? [url] : []
-            }
-            guard let enumerator = FileManager.default.enumerator(
+            let enumerator = FileManager.default.enumerator(
                 at: url,
                 includingPropertiesForKeys: [.isRegularFileKey],
                 options: [.skipsHiddenFiles]
-            ) else {
-                return []
+            )
+            while !Task.isCancelled, let file = enumerator?.nextObject() as? URL {
+                consider(file, in: url)
             }
-            var discovered: [URL] = []
-            for case let fileURL as URL in enumerator {
-                guard !Task.isCancelled else { break }
-                if supportedExtensions.contains(fileURL.pathExtension.lowercased()) {
-                    discovered.append(fileURL)
-                }
+        }
+
+        var candidates: [QueuedFileCandidate] = []
+        for (file, folder) in folderByFile {
+            guard !Task.isCancelled else { break }
+            if candidates.count.isMultiple(of: 20) {
+                report(ImportProgress(read: candidates.count, total: folderByFile.count))
             }
-            return discovered
+            candidates.append(QueuedFileCandidate(
+                fileURL: file, metadata: NativeTrueBitrateAnalyzer.inspect(file: file), folder: folder
+            ))
         }
-        return Array(Set(files)).map { file in
-            QueuedFileCandidate(fileURL: file, metadata: NativeTrueBitrateAnalyzer.inspect(file: file))
-        }
+        return ImportScan(candidates: candidates, skippedCount: skipped.count)
+    }
+
+    /// The path from an added folder down to the file's own folder, starting
+    /// with the added folder's name; nil for a file outside it.
+    nonisolated static func folder(of file: URL, below root: URL) -> String? {
+        let base = root.standardizedFileURL.pathComponents
+        let parent = file.standardizedFileURL.deletingLastPathComponent().pathComponents
+        guard !base.isEmpty, parent.starts(with: base) else { return nil }
+        return parent.dropFirst(base.count - 1).joined(separator: "/")
     }
 
     private func metadata(for file: URL) -> FileMetadata {
@@ -5023,6 +5226,36 @@ nonisolated enum ExplicitResultCSV {
 nonisolated private struct QueuedFileCandidate: Sendable {
     let fileURL: URL
     let metadata: FileMetadata
+    /// The path from the folder that was added; nil for a file added alone.
+    let folder: String?
+}
+
+nonisolated private struct ImportProgress: Sendable {
+    let read: Int
+    let total: Int
+}
+
+/// What an import found.
+nonisolated private struct ImportScan: Sendable {
+    let candidates: [QueuedFileCandidate]
+    /// Audio files in formats Bit Check does not read.
+    let skippedCount: Int
+
+    func message(addedCount: Int) -> String {
+        let skipped = skippedCount == 0
+            ? ""
+            : " Skipped \(BatchSummary.files(skippedCount)) in unsupported formats."
+        if candidates.isEmpty { return "No supported audio files found." + skipped }
+        return (addedCount == 0 ? "Those files are already in the list." : "Added \(BatchSummary.files(addedCount)).")
+            + skipped
+    }
+}
+
+/// Files taken off the list, kept so the removal can be undone.
+private struct RemovedFiles {
+    let files: [URL]
+    let rows: [ValidationResult]
+    let samples: [TrainingSample]
 }
 
 nonisolated enum CodecProfile: Equatable, Sendable {
@@ -6016,12 +6249,12 @@ nonisolated enum ResultOutcome: Int, CaseIterable, Comparable, Sendable {
     case defective
     case transcoded
     case inconclusive
-    case noLossyTrace
-    case lossyAsExpected
     /// The system decoder could not read the file, which may still be valid.
     case undecodable
     /// The file decodes, but no estimate could be made from it.
     case notEstimated
+    case noLossyTrace
+    case lossyAsExpected
     case analysing
     case waiting
     case cancelled
@@ -6093,6 +6326,14 @@ nonisolated enum ResultOutcome: Int, CaseIterable, Comparable, Sendable {
         case .inconclusive, .undecodable, .notEstimated: return .caution
         case .noLossyTrace: return .positive
         case .lossyAsExpected, .analysing, .waiting, .cancelled, .notAnalysed: return .neutral
+        }
+    }
+
+    /// Whether the outcome alone gives a reason to look at the file.
+    var needsReview: Bool {
+        switch self {
+        case .defective, .transcoded, .inconclusive, .undecodable, .notEstimated: return true
+        case .noLossyTrace, .lossyAsExpected, .analysing, .waiting, .cancelled, .notAnalysed: return false
         }
     }
 
@@ -6197,12 +6438,12 @@ nonisolated enum IntegritySummary: Equatable, Comparable {
 
 /// Which verdicts the table shows.
 nonisolated enum VerdictFilter: CaseIterable, Sendable {
-    case all, transcoded, defective, inconclusive, noLossyTrace, lossyAsExpected, noVerdict
+    case all, transcoded, defective, inconclusive, noLossyTrace, lossyAsExpected, notAnalysable, unfinished
 
-    /// Nil for the two filters that cover more than one outcome.
+    /// Nil for the filters that cover more than one outcome.
     private var outcome: ResultOutcome? {
         switch self {
-        case .all, .noVerdict: return nil
+        case .all, .notAnalysable, .unfinished: return nil
         case .transcoded: return .transcoded
         case .defective: return .defective
         case .inconclusive: return .inconclusive
@@ -6214,7 +6455,8 @@ nonisolated enum VerdictFilter: CaseIterable, Sendable {
     var label: String {
         switch self {
         case .all: return "All Verdicts"
-        case .noVerdict: return "No Verdict"
+        case .notAnalysable: return "Could not analyse"
+        case .unfinished: return "No result yet"
         default: return outcome?.label ?? ""
         }
     }
@@ -6222,7 +6464,8 @@ nonisolated enum VerdictFilter: CaseIterable, Sendable {
     func includes(_ candidate: ResultOutcome) -> Bool {
         switch self {
         case .all: return true
-        case .noVerdict: return !Self.allCases.contains { $0.outcome == candidate }
+        case .notAnalysable: return candidate == .undecodable || candidate == .notEstimated
+        case .unfinished: return [.analysing, .waiting, .cancelled, .notAnalysed].contains(candidate)
         default: return outcome == candidate
         }
     }
@@ -6255,22 +6498,31 @@ nonisolated enum IntegrityFilter: CaseIterable, Sendable {
 /// The filename search and category filters applied to the table.
 nonisolated struct ResultFilter: Equatable, Sendable {
     var searchText = ""
+    /// Every file with something to look at, by verdict or by integrity.
+    var needsReview = false
     var verdict = VerdictFilter.all
     var integrity = IntegrityFilter.all
 
     private var query: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    var hasCategoryFilter: Bool { verdict != .all || integrity != .all }
+    var hasCategoryFilter: Bool { needsReview || verdict != .all || integrity != .all }
     var isActive: Bool { hasCategoryFilter || !query.isEmpty }
 
     var categoryDescription: String {
-        let active = [verdict == .all ? nil : verdict.label, integrity == .all ? nil : integrity.label]
+        let active = [needsReview ? "Needs Review" : nil, verdict == .all ? nil : verdict.label, integrity == .all ? nil : integrity.label]
         return hasCategoryFilter ? active.compactMap { $0 }.joined(separator: ", ") : "Off"
     }
 
-    func includes(fileName: String, outcome: ResultOutcome, integrity summary: IntegritySummary) -> Bool {
-        verdict.includes(outcome) && integrity.includes(summary)
-            && (query.isEmpty || fileName.localizedStandardContains(query))
+    /// Integrity is worked out only when a filter asks for it, since grading
+    /// findings costs more than the other checks.
+    func includes(
+        fileName: String, folder: String = "", outcome: ResultOutcome,
+        integrity summary: @autoclosure () -> IntegritySummary
+    ) -> Bool {
+        verdict.includes(outcome)
+            && (query.isEmpty || fileName.localizedStandardContains(query) || folder.localizedStandardContains(query))
+            && (integrity == .all || integrity.includes(summary()))
+            && (!needsReview || outcome.needsReview || IntegrityFilter.issues.includes(summary()))
     }
 }
 
@@ -6446,11 +6698,14 @@ nonisolated struct ResultInspection {
             status: result.analysisStatus,
             // A failed analysis may not have read the stream; the import did.
             stream: result.analysis?.stream ?? result.stream,
-            analysis: result.analysis
+            analysis: result.analysis,
+            location: result.fileURL.deletingLastPathComponent().path
         )
     }
 
-    init(state: ValidationState, status: String, stream: StreamProperties?, analysis: RunResult?) {
+    init(
+        state: ValidationState, status: String, stream: StreamProperties?, analysis: RunResult?, location: String? = nil
+    ) {
         let outcome = ResultOutcome(state: state, analysis: analysis)
         headline = outcome.label
         explanation = Self.explanation(outcome, status: status, analysis: analysis)
@@ -6473,7 +6728,7 @@ nonisolated struct ResultInspection {
                 : "Not checked. Full-stream technical checks were off or could not run."
         }
         levels = Self.levelRows(analysis?.technicalEvidence)
-        self.stream = Self.streamRows(stream)
+        self.stream = Self.streamRows(stream) + (location.map { [Row(label: "Location", value: $0)] } ?? [])
         bandwidth = Self.bandwidthRows(analysis?.bandwidth)
         evidence = Self.evidenceRows(analysis?.features)
     }
@@ -6872,7 +7127,14 @@ nonisolated enum TrainingLabelParser {
 }
 
 struct ValidationResult: Identifiable {
-    var id: String { fileURL.standardizedFileURL.path }
+    // Worked out once: the table reads these for every row at each update.
+    let id: String
+    let sortFileName: String
+    /// Where the file is, as shown and searched: the path from the folder that
+    /// was added, or the name of the enclosing folder.
+    let folderText: String
+    let sortFolder: String
+
     let fileURL: URL
     var actualBitrate: String
     var frequency: String
@@ -6884,12 +7146,52 @@ struct ValidationResult: Identifiable {
     var fileType: String
     var cutoffHz: Double?
     /// Stream properties read when the file was queued.
-    var stream: StreamProperties? = nil
+    var stream: StreamProperties?
     /// The complete analysis output; nil until the file has been analysed.
-    var analysis: RunResult? = nil
+    var analysis: RunResult?
 
-    var sortFileName: String {
-        fileURL.lastPathComponent.lowercased()
+    init(
+        fileURL: URL,
+        folder: String? = nil,
+        actualBitrate: String,
+        frequency: String,
+        confidence: String,
+        analysisStatus: String,
+        state: ValidationState,
+        reportedBitrate: String,
+        bitrateMode: String,
+        fileType: String,
+        cutoffHz: Double? = nil,
+        stream: StreamProperties? = nil,
+        analysis: RunResult? = nil
+    ) {
+        id = fileURL.standardizedFileURL.path
+        sortFileName = fileURL.lastPathComponent.lowercased()
+        folderText = folder ?? fileURL.deletingLastPathComponent().lastPathComponent
+        sortFolder = folderText.lowercased()
+        self.fileURL = fileURL
+        self.actualBitrate = actualBitrate
+        self.frequency = frequency
+        self.confidence = confidence
+        self.analysisStatus = analysisStatus
+        self.state = state
+        self.reportedBitrate = reportedBitrate
+        self.bitrateMode = bitrateMode
+        self.fileType = fileType
+        self.cutoffHz = cutoffHz
+        self.stream = stream
+        self.analysis = analysis
+    }
+
+    /// Drops the analysis and keeps what the import read.
+    mutating func reset(to state: ValidationState, status: String) {
+        self.state = state
+        actualBitrate = "—"
+        frequency = "—"
+        confidence = "—"
+        analysisStatus = status
+        cutoffHz = nil
+        analysis = nil
     }
 
     /// Import reads the stream; a failed analysis may not have.
@@ -6980,6 +7282,9 @@ nonisolated enum ValidationState: Sendable {
     case cancelled
     case done
     case failed
+
+    /// Whether the analysis ran to its end, with or without a verdict.
+    var isFinished: Bool { self == .done || self == .failed }
 }
 
 #Preview("Result inspector") {

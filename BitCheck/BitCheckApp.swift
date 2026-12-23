@@ -28,23 +28,30 @@ private struct BitCheckCommands: Commands {
             Button("Add Folder…") { viewModel?.pickFolder() }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
                 .disabled(!canChangeQueue)
+            Button("Remove from List") { viewModel?.removeSelected() }
+                .disabled(!canChangeQueue || !hasSelection)
             Button("Clear List") { viewModel?.clearQueue() }
                 .keyboardShortcut(.delete, modifiers: [.command, .option])
                 .disabled(!canChangeQueue || !hasFiles)
             Divider()
             Button("Analyse") { viewModel?.startValidation() }
                 .keyboardShortcut("r")
+                .disabled(viewModel?.hasUnfinishedFiles != true)
+            Button("Analyse Selected") { viewModel?.analyseSelected() }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(!canChangeQueue || !hasSelection)
+            Button("Analyse All Again") { viewModel?.analyseAllAgain() }
                 .disabled(!canChangeQueue || !hasFiles)
-            Button("Cancel Analysis") { viewModel?.cancelValidation() }
+            Button("Cancel") { viewModel?.cancelWork() }
                 .keyboardShortcut(".")
-                .disabled(viewModel?.isRunning != true || viewModel?.isCancelling == true)
+                .disabled(viewModel == nil || canChangeQueue || viewModel?.isCancelling == true)
             Divider()
             Button("View Spectrogram") { viewModel?.showSelectedSpectrogram() }
                 .keyboardShortcut("y")
                 .disabled(viewModel?.canShowSpectrogram != true)
             Button("Show in Finder") { viewModel?.showSelectedInFinder() }
                 .keyboardShortcut("r", modifiers: [.command, .option])
-                .disabled(viewModel?.selectedResults.isEmpty != false)
+                .disabled(!hasSelection)
         }
         CommandGroup(after: .pasteboard) {
             Divider()
@@ -73,5 +80,6 @@ private struct BitCheckCommands: Commands {
     }
 
     private var canChangeQueue: Bool { viewModel?.canChangeQueue == true }
+    private var hasSelection: Bool { viewModel?.selectedResults.isEmpty == false }
     private var hasFiles: Bool { viewModel?.queuedFiles.isEmpty == false }
 }

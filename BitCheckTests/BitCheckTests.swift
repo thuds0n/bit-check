@@ -1987,7 +1987,7 @@ struct BitCheckTests {
         while recorder.startedCount == 0, Date() < startDeadline {
             try await Task.sleep(for: .milliseconds(5))
         }
-        viewModel.cancelValidation()
+        viewModel.cancelWork()
 
         // Nothing may replace the pending cancellation, including the
         // spectrogram status that used to share its message.
@@ -2064,6 +2064,187 @@ struct BitCheckTests {
         #expect(viewModel.canShowSpectrogram)
         viewModel.selection = []
         #expect(!viewModel.canShowSpectrogram)
+    }
+
+    @MainActor
+    private func batchModel(_ names: [String], recorder: AnalysisConcurrencyRecorder) -> ValidationViewModel {
+        let viewModel = ValidationViewModel(maxConcurrentAnalyses: 2) { file, _ in recorder.analyse(file) }
+        viewModel.queuedFiles = names.map { URL(fileURLWithPath: "/tmp/bit-check-list/\($0)") }
+        return viewModel
+    }
+
+    @MainActor
+    @Test func analyseSkipsFinishedFilesUnlessTheyAreChosen() async throws {
+        let recorder = AnalysisConcurrencyRecorder(delay: 0)
+        let viewModel = batchModel(["A.mp3", "B.mp3"], recorder: recorder)
+        await viewModel.validateQueuedFiles()
+        #expect(recorder.startedCount == 2 && !viewModel.hasUnfinishedFiles)
+
+        // Nothing is left to do, so nothing runs and no result is lost.
+        await viewModel.validateQueuedFiles()
+        #expect(recorder.startedCount == 2 && viewModel.results.allSatisfy { $0.state == .done })
+
+        // A new file runs alone.
+        viewModel.queuedFiles.append(URL(fileURLWithPath: "/tmp/bit-check-list/C.mp3"))
+        #expect(viewModel.hasUnfinishedFiles)
+        await viewModel.validateQueuedFiles()
+        #expect(recorder.startedCount == 3 && viewModel.totalCount == 1 && viewModel.results.count == 3)
+        #expect(viewModel.statusMessage == "Analysed 1 file.")
+
+        await viewModel.validateQueuedFiles([viewModel.queuedFiles[0]])
+        #expect(recorder.startedCount == 4)
+        await viewModel.validateQueuedFiles(viewModel.queuedFiles)
+        #expect(recorder.startedCount == 7)
+    }
+
+    @MainActor
+    @Test func theListIsFixedFromTheMomentABatchIsRequested() async throws {
+        let viewModel = batchModel(["A.mp3"], recorder: AnalysisConcurrencyRecorder(delay: 0))
+        viewModel.startValidation()
+        // The batch has not begun to run, but a late drop must not join it.
+        #expect(!viewModel.isRunning && !viewModel.canChangeQueue)
+        viewModel.enqueue(urls: [FileManager.default.temporaryDirectory])
+        #expect(!viewModel.isImporting)
+        while !viewModel.canChangeQueue { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(viewModel.results.map(\.state) == [.done])
+    }
+
+    @MainActor
+    @Test func filesThatFailAreFinishedToo() async {
+        let missing = URL(fileURLWithPath: "/tmp/bit-check-missing.flac")
+        let viewModel = ValidationViewModel()
+        viewModel.queuedFiles = [missing]
+        await viewModel.validateQueuedFiles()
+        #expect(viewModel.results.map(\.state) == [.failed] && !viewModel.hasUnfinishedFiles)
+        #expect(viewModel.statusMessage == "Analysed 1 file, 1 could not be analysed.")
+    }
+
+    @MainActor
+    @Test func cancellingARepeatKeepsEarlierResults() async throws {
+        let quick = batchModel(["A.mp3", "B.mp3"], recorder: AnalysisConcurrencyRecorder(delay: 0))
+        await quick.validateQueuedFiles()
+        let recorder = AnalysisConcurrencyRecorder(delay: 5, observesCancellation: true)
+        let viewModel = batchModel(["A.mp3", "B.mp3", "C.mp3"], recorder: recorder)
+        viewModel.results = quick.results
+
+        viewModel.analyseAllAgain()
+        let deadline = Date().addingTimeInterval(5)
+        while recorder.startedCount == 0, Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        viewModel.cancelWork()
+        while viewModel.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+
+        #expect(viewModel.results.map(\.state) == [.done, .done, .cancelled])
+        #expect(viewModel.results[0].analysis != nil)
+        // The cancelled file is still to do.
+        #expect(viewModel.hasUnfinishedFiles)
+    }
+
+    @MainActor
+    @Test func removingFilesCanBeUndoneAndRedone() async {
+        let viewModel = batchModel(["A.mp3", "B.mp3", "C.mp3"], recorder: AnalysisConcurrencyRecorder(delay: 0))
+        await viewModel.validateQueuedFiles()
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        viewModel.undoManager = undoManager
+        func names() -> [String] { viewModel.results.map(\.fileURL.lastPathComponent) }
+
+        viewModel.selection = [viewModel.results[1].id]
+        undoManager.beginUndoGrouping()
+        viewModel.removeSelected()
+        undoManager.endUndoGrouping()
+        #expect(names() == ["A.mp3", "C.mp3"] && viewModel.queuedFiles.count == 2 && viewModel.selection.isEmpty)
+        #expect(undoManager.undoActionName == "Remove from List")
+
+        undoManager.undo()
+        #expect(names() == ["A.mp3", "B.mp3", "C.mp3"] && viewModel.queuedFiles.count == 3)
+        #expect(viewModel.results[1].state == .done)
+        #expect(viewModel.statusMessage == "Restored 1 file.")
+        undoManager.redo()
+        #expect(names() == ["A.mp3", "C.mp3"])
+        #expect(viewModel.statusMessage == "Removed 1 file from the list.")
+
+        undoManager.beginUndoGrouping()
+        viewModel.clearQueue()
+        undoManager.endUndoGrouping()
+        #expect(names().isEmpty && viewModel.queuedFiles.isEmpty)
+        undoManager.undo()
+        #expect(names() == ["A.mp3", "C.mp3"])
+    }
+
+    @MainActor
+    @Test func importKeepsSubfoldersAndReportsWhatItSkipped() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "bit-check-import-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let album = root.appending(path: "Artist/Album")
+        try FileManager.default.createDirectory(at: album, withIntermediateDirectories: true)
+        for file in ["Top.mp3", "Artist/Album/Track.mp3", "Artist/Album/Old.wma", "Old.ape", "Artist/Album/cover.jpg"] {
+            try Data().write(to: root.appending(path: file))
+        }
+        let viewModel = ValidationViewModel()
+        viewModel.enqueue(urls: [root])
+        #expect(viewModel.isImporting)
+        while viewModel.isImporting { try await Task.sleep(for: .milliseconds(5)) }
+
+        #expect(viewModel.statusMessage == "Added 2 files. Skipped 2 files in unsupported formats.")
+        let folders = Dictionary(uniqueKeysWithValues: viewModel.results.map { ($0.fileURL.lastPathComponent, $0.folderText) })
+        let name = root.lastPathComponent
+        #expect(folders == ["Track.mp3": "\(name)/Artist/Album", "Top.mp3": name])
+        viewModel.filter.searchText = name
+        #expect(viewModel.visibleResults.count == 2)
+        viewModel.filter.searchText = "album"
+        #expect(viewModel.visibleResults.map(\.fileURL.lastPathComponent) == ["Track.mp3"])
+
+        viewModel.enqueue(urls: [root])
+        viewModel.cancelWork()
+        while viewModel.isImporting { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(viewModel.results.count == 2 && !viewModel.isCancelling)
+        #expect(viewModel.statusMessage == "Cancelled. No files were added.")
+    }
+
+    @MainActor
+    @Test func copiedRowsFollowTheTableAndStayOneLineEach() {
+        let viewModel = ValidationViewModel()
+        viewModel.results = ["B.wav", "A\tline\nbreak.wav", "C.wav"].map {
+            result(for: URL(fileURLWithPath: "/tmp/\($0)"))
+        }
+        let ids = Set(viewModel.results.prefix(2).map(\.id))
+        let lines = viewModel.copyText(for: ids).components(separatedBy: "\n")
+        #expect(lines.count == 2)
+        #expect(lines.allSatisfy { $0.components(separatedBy: "\t").count == 5 })
+        #expect(lines[0].hasPrefix("/tmp/A line break.wav\t") && lines[1].hasPrefix("/tmp/B.wav\t"))
+        #expect(viewModel.copyText(for: []).isEmpty)
+    }
+
+    @Test func needsReviewCoversVerdictsAndIntegrity() {
+        var filter = ResultFilter()
+        filter.needsReview = true
+        #expect(filter.isActive && filter.categoryDescription == "Needs Review")
+        func shows(_ outcome: ResultOutcome, _ integrity: IntegritySummary) -> Bool {
+            filter.includes(fileName: "a.flac", outcome: outcome, integrity: integrity)
+        }
+        for outcome in [ResultOutcome.defective, .transcoded, .inconclusive, .undecodable, .notEstimated] {
+            #expect(shows(outcome, .clear))
+        }
+        #expect(!shows(.noLossyTrace, .clear) && !shows(.lossyAsExpected, finding(.info)))
+        #expect(shows(.noLossyTrace, finding(.warning)))
+        #expect(!shows(.waiting, .notChecked) && !shows(.notAnalysed, .notChecked))
+    }
+
+    @MainActor
+    @Test func tableOrderFollowsTheSortColumnAfterEveryChange() {
+        let viewModel = ValidationViewModel()
+        viewModel.results = ["x/B.wav", "x/C.wav", "y/A.wav"].map { result(for: URL(fileURLWithPath: "/tmp/\($0)")) }
+        func names() -> String { viewModel.visibleResults.map { $0.fileURL.deletingPathExtension().lastPathComponent }.joined() }
+        #expect(names() == "ABC")
+        viewModel.sortOrder = [KeyPathComparator(\.sortFileName, order: .reverse)]
+        #expect(names() == "CBA")
+        // Equal keys keep the list's own order, whatever was sorted before.
+        viewModel.sortOrder = [KeyPathComparator(\.sortFolder)]
+        #expect(names() == "BCA")
+        viewModel.results.removeFirst()
+        #expect(names() == "CA")
+        viewModel.results.append(result(for: URL(fileURLWithPath: "/tmp/a/D.wav")))
+        #expect(names() == "DCA")
     }
 
     @MainActor

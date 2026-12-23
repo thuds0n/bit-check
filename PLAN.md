@@ -79,7 +79,7 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 ### Verification status
 
 - The application builds successfully with the current Xcode toolchain.
-- The focused unit suite executes successfully: 83 tests covering the current foundation contracts, the explicit stream and source model, table and inspector content, filters and batch summary, batch and spectrogram status, spectrogram width bounds, native and externally encoded codec corpora, granular tier mapping, temporal evidence, lossless bandwidth-edge assessment, edge-wall and transient-bandwidth evidence, full-stream technical evidence, clipping grading, MPEG frame integrity, bounded concurrency, and cancellation.
+- The focused unit suite executes successfully: 92 tests covering the current foundation contracts, the explicit stream and source model, table and inspector content, filters and batch summary, list editing and undo, imports, repeat analysis, batch and spectrogram status, spectrogram width bounds, native and externally encoded codec corpora, granular tier mapping, temporal evidence, lossless bandwidth-edge assessment, edge-wall and transient-bandwidth evidence, full-stream technical evidence, clipping grading, MPEG frame integrity, bounded concurrency, and cancellation.
 - The unit-test target now contains deterministic coverage for codec routing, absolute bandwidth mapping, independent training labels, distributed window selection, all-channel analysis, cutoff fusion, generated PCM metadata, native AAC/ALAC/FLAC encoding and transcoding, verdicts, confidence caps, stable result identity, and technical-quality measurements. The UI-test target remains template-only.
 - A read-only external corpus currently contributes 137 tracks: 56 filename-labelled bitrate mismatches, 39 composite technical-defect labels, and 42 unlabelled tracks. These are useful silver labels, not independent ground truth; the unlabelled group is excluded from scoring because it may include material added after the reference scan.
 - The original gap-based mapping matched 14 of 56 precise bitrate labels. Reclassifying the retained cutoffs by the nearest granular tier maps 37 of 56 to the same tier, but performance remains highly uneven by label and is not a held-out result.
@@ -118,7 +118,6 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 ### Performance and resilience
 
 - Spectral measurements of AAC and HE-AAC streams shift slightly with unrelated changes to memory allocation: a single unused allocation in sample loading moved cutoff, stability and confidence values on 19 of 20 AAC files, and occasionally a confidence percentage. Other codecs are unaffected, and no verdict or source label changed across the controlled corpus. The source of the sensitivity (decoder output or vector arithmetic) is not yet located.
-- Folder discovery and metadata inspection can block the main actor.
 - Batch analysis is bounded to at most four concurrent files and supports cancellation, but it does not yet persist interrupted queue state across application launches.
 - Spectrogram rendering streams the file in chunks and caps each image at 4,096 × 320 pixels, so memory no longer grows with duration or sample rate. Render time still grows linearly with duration because every FFT frame is computed.
 - Full-stream technical checks participate in the normal result path by default and can be disabled from the Options menu. Unreadable streams, decode failures, empty streams, material duration shortfalls and more than one second of missing MPEG frames are defects that override the verdict. Clipping over at least 5% of programme time, MPEG sync loss and smaller frame shortfalls are warnings. Lighter clipping, inter-sample peaks on lossless streams and long silence are informational. Warnings and information never change the verdict. Results carry the findings as data for the inspector. The Integrity column shows the worst finding, "Clear" when every check ran to completion and found nothing, and "Not checked" otherwise.
@@ -127,7 +126,6 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 ### Product and project consistency
 
 - The app icon set has no artwork.
-- The table and inspector are in place, but an adaptive batch summary is still missing.
 
 ---
 
@@ -210,6 +208,11 @@ The spectrogram changes do not touch analysis, so batch time and memory are unch
 - [x] Support double-click and Space for fast inspection
 - [x] Add accessible non-colour verdict labels
 - [x] Show a source estimate and its score only where the verdict supports them
+- [x] Analyse only unfinished files by default, with separate commands to repeat
+- [x] Remove files and clear the list with undo, and copy results as text
+- [x] Show folders, search them, and filter to the files needing review
+- [x] Report import progress and skipped formats, and let an import be cancelled
+- [x] Keep the table order between refreshes, so lists of thousands of files stay responsive
 - [ ] Add accessible spectrogram summaries
 - [ ] Preserve a read-only workflow while considering later Finder tags and export actions
 
