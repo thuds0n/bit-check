@@ -72,14 +72,14 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 
 - Logarithmic and linear frequency views
 - Heat-map colour scale and dB legend
-- Detected-cutoff overlay
+- Detected-cutoff overlay, with row orientation tested against a known tone
 - Optional grid and dark background
 - Streamed decoding with images capped at 4,096 columns; long recordings merge FFT frames by per-bin maximum
 
 ### Verification status
 
 - The application builds successfully with the current Xcode toolchain.
-- The focused unit suite executes successfully: 80 tests covering the current foundation contracts, the explicit stream and source model, table and inspector content, filters and batch summary, batch and spectrogram status, spectrogram width bounds, native and externally encoded codec corpora, granular tier mapping, temporal evidence, lossless bandwidth-edge assessment, edge-wall and transient-bandwidth evidence, full-stream technical evidence, clipping grading, MPEG frame integrity, bounded concurrency, and cancellation.
+- The focused unit suite executes successfully: 81 tests covering the current foundation contracts, the explicit stream and source model, table and inspector content, filters and batch summary, batch and spectrogram status, spectrogram width bounds, native and externally encoded codec corpora, granular tier mapping, temporal evidence, lossless bandwidth-edge assessment, edge-wall and transient-bandwidth evidence, full-stream technical evidence, clipping grading, MPEG frame integrity, bounded concurrency, and cancellation.
 - The unit-test target now contains deterministic coverage for codec routing, absolute bandwidth mapping, independent training labels, distributed window selection, all-channel analysis, cutoff fusion, generated PCM metadata, native AAC/ALAC/FLAC encoding and transcoding, verdicts, confidence caps, stable result identity, and technical-quality measurements. The UI-test target remains template-only.
 - A read-only external corpus currently contributes 137 tracks: 56 filename-labelled bitrate mismatches, 39 composite technical-defect labels, and 42 unlabelled tracks. These are useful silver labels, not independent ground truth; the unlabelled group is excluded from scoring because it may include material added after the reference scan.
 - The original gap-based mapping matched 14 of 56 precise bitrate labels. Reclassifying the retained cutoffs by the nearest granular tier maps 37 of 56 to the same tier, but performance remains highly uneven by label and is not a held-out result.

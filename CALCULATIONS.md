@@ -875,7 +875,7 @@ column(f)    = ⌊f × columns / timeBins⌋                       // frames spr
 peak[c][k]   = max over frames f in column c of |X_f[k]|      // per-bin maximum, not mean
 dBFS         = 20 × log₁₀(max(peak, 10⁻¹²) / (2048 / 4))      // N/4 = full-scale sine through a Hann window
 intensity    = clamp((dBFS + 120) / 120, 0, 1)
-rows         = 320; log view maps row y to 20 Hz × (Nyquist / 20 Hz)^(y/319), linear view to Nyquist × y/319
+rows         = 320; with y = 0 at the top, log view maps row y to 20 Hz × (Nyquist / 20 Hz)^(1 − y/319), linear view to Nyquist × (1 − y/319)
 ```
 
 Recordings shorter than about 47.6 s at 44.1 kHz (4,096 frames) keep one column per FFT frame. Longer recordings merge frames, so each image stays at most 4,096 × 320 RGBA pixels (5 MiB) regardless of duration or sample rate. Taking the per-bin maximum keeps short high-frequency bursts and the top edge of a shelf visible after merging; a mean would dilute them by the number of merged frames. Each column is converted to colour as soon as its last frame arrives, so only one column of magnitudes is kept, and the pixel bytes are handed to the image without a copy. A container that reports more frames than it decodes leaves trailing columns empty; those are cropped.

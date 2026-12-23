@@ -543,6 +543,31 @@ struct BitCheckTests {
         #expect(cgImage.height == SpectrogramRenderer.maxDisplayHeight)
     }
 
+    @Test func spectrogramPutsHighFrequenciesAtTheTop() throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appending(path: "bit-check-spectrogram-tone-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        // A 1 kHz tone, whose row the axis places by the same fraction.
+        try writeSpectrogramSource(to: fileURL, sampleRate: 44_100, durationSeconds: 2)
+
+        let output = try SpectrogramRenderer.render(fileURL: fileURL)
+        func brightestRow(_ image: NSImage) throws -> Double {
+            let cgImage = try #require(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+            let pixels = try #require(cgImage.dataProvider?.data as Data?)
+            let brightness = (0..<cgImage.height).map { row in
+                let offset = (row * cgImage.bytesPerRow) + (cgImage.width / 2) * 4
+                return pixels[offset..<(offset + 3)].reduce(0) { $0 + Int($1) }
+            }
+            let peak = try #require(brightness.max())
+            // Low log rows can share one bin, so take the middle of the peak.
+            let rows = brightness.indices.filter { brightness[$0] == peak }
+            return Double(rows.reduce(0, +)) / Double(rows.count) / Double(cgImage.height - 1)
+        }
+        let logFraction = 1 - log(1_000.0 / 20) / log(22_050.0 / 20)
+        #expect(abs(try brightestRow(output.logImage) - logFraction) < 0.01)
+        #expect(abs(try brightestRow(output.linearImage) - (1 - 1_000.0 / 22_050)) < 0.01)
+    }
+
     @Test func fullStreamReadCapturesClippingAndSilenceEvidence() throws {
         let fileURL = FileManager.default.temporaryDirectory
             .appending(path: "bit-check-technical-quality-\(UUID().uuidString).wav")
