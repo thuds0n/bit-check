@@ -770,6 +770,8 @@ private struct SpectrogramDetailView: View {
             }
         }
         .background(.black)
+        // The window takes its own minimum from this.
+        .frame(minWidth: 640, minHeight: 340)
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isImage)
         .accessibilityLabel("Spectrogram of \(presentation.fileURL.lastPathComponent)")
@@ -973,12 +975,26 @@ final class SpectrogramWindowManager: NSObject, NSWindowDelegate {
     func present(_ presentation: SpectrogramPresentation, cutoff: AnyPublisher<SpectrogramCutoff, Never>) {
         if showExisting(for: presentation.fileURL) { return }
         let filePath = presentation.fileURL.standardizedFileURL.path
+        let window = makeWindow(presentation, cutoff: cutoff)
+        window.delegate = self
+        let controller = NSWindowController(window: window)
+        controllersByFilePath[filePath] = controller
+        filePathByWindowID[ObjectIdentifier(window)] = filePath
+        if nextTopLeft == nil { window.center() }
+        nextTopLeft = window.cascadeTopLeft(from: nextTopLeft ?? NSPoint(x: window.frame.minX, y: window.frame.maxY))
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
 
+    func makeWindow(
+        _ presentation: SpectrogramPresentation, cutoff: AnyPublisher<SpectrogramCutoff, Never>
+    ) -> NSWindow {
         let rootView = SpectrogramDetailView(presentation: presentation, cutoffUpdates: cutoff)
         let host = NSHostingController(rootView: rootView)
         host.sceneBridgingOptions = [.toolbars]
-        // Otherwise the controller replaces the minimum size set below.
-        host.sizingOptions = []
+        // The controller overwrites any minimum set on the window, so the view
+        // sets it.
+        host.sizingOptions = [.minSize]
         let window = NSWindow(contentViewController: host)
         window.title = presentation.fileURL.lastPathComponent
         window.subtitle = presentation.subtitle
@@ -989,16 +1005,8 @@ final class SpectrogramWindowManager: NSObject, NSWindowDelegate {
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = .black
         window.setContentSize(NSSize(width: 1_080, height: 620))
-        window.contentMinSize = NSSize(width: 640, height: 340)
         window.isReleasedWhenClosed = false
-        window.delegate = self
-        let controller = NSWindowController(window: window)
-        controllersByFilePath[filePath] = controller
-        filePathByWindowID[ObjectIdentifier(window)] = filePath
-        if nextTopLeft == nil { window.center() }
-        nextTopLeft = window.cascadeTopLeft(from: nextTopLeft ?? NSPoint(x: window.frame.minX, y: window.frame.maxY))
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        return window
     }
 
     func windowWillClose(_ notification: Notification) {

@@ -9,6 +9,7 @@ import Accelerate
 import AppKit
 import AudioToolbox
 import AVFoundation
+import Combine
 import Foundation
 import Testing
 @testable import BitCheck
@@ -597,6 +598,23 @@ struct BitCheckTests {
         #expect(cutoff(.transcoded).summary == "Detected cutoff at 16.6 kHz.")
         #expect(cutoff(.noLossyTrace) == .none && cutoff(.inconclusive, hz: nil) == .none)
         #expect(cutoff(.notAnalysed, analysed: false, hz: nil).summary == "Not analysed yet.")
+    }
+
+    @Test @MainActor func spectrogramWindowKeepsItsMinimumSizeOnceShown() async throws {
+        let plot = SpectrogramPlot(image: NSImage(), levels: Data([0]), width: 1, height: 1)
+        let window = SpectrogramWindowManager.shared.makeWindow(
+            SpectrogramPresentation(
+                fileURL: URL(filePath: "/Music/Song.flac"), logPlot: plot, linearPlot: plot,
+                formatText: "FLAC", sampleRateHz: 44_100, channelCount: 2, durationSeconds: 60
+            ),
+            cutoff: Just(.notAnalysed).eraseToAnyPublisher()
+        )
+        defer { window.close() }
+        #expect(window.contentRect(forFrameRect: window.frame).width == 1_080)
+        // The hosting controller applies its own limits once the window is up.
+        window.orderBack(nil)
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(window.contentMinSize == NSSize(width: 640, height: 340))
     }
 
     @Test func spectrogramPaletteGetsSteadilyLighter() {
