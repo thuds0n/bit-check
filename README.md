@@ -23,7 +23,19 @@ Once running:
 - Review the format, estimated source, verdict, and integrity of each file. Control-click the column headers to show the optional **Cutoff** and **Confidence Score** columns.
 - Full-stream technical checks are enabled by default and can be disabled from the **Options** menu for a quicker spectral-only pass.
 - Select a result to see its details in the inspector: what the verdict means, the estimated source, integrity findings, file properties, and the measurements behind them. Show or hide it from the toolbar or with ⌥⌘I.
-- Control-click a result to reveal the file in Finder or open its spectrogram.
+- Double-click a result, or select it and press Space, to open its spectrogram. **Show in Finder** reveals every selected file.
+- Search by file name with ⌘F, or use the **Filter** menu to show only some verdicts or integrity results. The status bar totals always cover the whole list.
+
+| Command | Shortcut |
+|---|---|
+| Add Files / Add Folder | ⌘O / ⇧⌘O |
+| Analyse / Cancel Analysis | ⌘R / ⌘. |
+| View Spectrogram | ⌘Y |
+| Show in Finder | ⌥⌘R |
+| Clear List | ⌥⌘⌫ |
+| Find | ⌘F |
+| Clear Search and Filters | ⌥⌘0 |
+| Show or Hide Inspector | ⌥⌘I |
 
 Supported formats: MP3, FLAC, WAV, AAC (M4A), AIFF, ALAC, OGG, Opus
 

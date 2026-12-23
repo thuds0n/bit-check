@@ -1906,6 +1906,12 @@ struct BitCheckTests {
         }
         viewModel.cancelValidation()
 
+        // Nothing may replace the pending cancellation, including the
+        // spectrogram status that used to share its message.
+        #expect(viewModel.isCancelling)
+        await viewModel.presentSpectrogram(for: URL(fileURLWithPath: "/tmp/bit-check-missing.mp3"))
+        if viewModel.isRunning { #expect(viewModel.batchStatus == "Cancelling…") }
+
         while viewModel.isRunning {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -1916,7 +1922,80 @@ struct BitCheckTests {
             if case .cancelled = result.state { return true }
             return false
         })
-        #expect(viewModel.statusMessage.contains("cancelled"))
+        #expect(!viewModel.isCancelling)
+        #expect(viewModel.batchStatus.contains("cancelled"))
+    }
+
+    private func finding(_ severity: IntegrityFinding.Severity) -> IntegritySummary {
+        .finding(IntegrityFinding(kind: .clipping, severity: severity, title: "Clipping", summary: "", detail: ""))
+    }
+
+    @Test func filtersCombineSearchVerdictAndIntegrity() {
+        var filter = ResultFilter()
+        #expect(!filter.isActive && filter.categoryDescription == "Off")
+        filter.searchText = "  "
+        #expect(!filter.isActive)
+
+        filter.searchText = " CAFE "
+        #expect(filter.includes(fileName: "Café del Mar.flac", outcome: .transcoded, integrity: .clear))
+        #expect(!filter.includes(fileName: "Other.flac", outcome: .transcoded, integrity: .clear))
+
+        filter.verdict = .transcoded
+        filter.integrity = .issues
+        #expect(filter.categoryDescription == "Likely transcoded, Defects and Warnings")
+        #expect(filter.includes(fileName: "cafe.wav", outcome: .transcoded, integrity: finding(.warning)))
+        #expect(!filter.includes(fileName: "cafe.wav", outcome: .inconclusive, integrity: finding(.warning)))
+        #expect(!filter.includes(fileName: "cafe.wav", outcome: .transcoded, integrity: finding(.info)))
+        #expect(!filter.includes(fileName: "cafe.wav", outcome: .transcoded, integrity: .clear))
+    }
+
+    @Test func everyOutcomeAndIntegrityResultHasExactlyOneFilter() {
+        for outcome in ResultOutcome.allCases {
+            let matches = VerdictFilter.allCases.filter { $0 != .all && $0.includes(outcome) }
+            #expect(matches.count == 1, "\(outcome) matches \(matches)")
+        }
+        for summary in [.notChecked, .clear, finding(.info), finding(.warning), finding(.defect)] as [IntegritySummary] {
+            #expect(IntegrityFilter.allCases.filter { $0 != .all && $0.includes(summary) }.count == 1)
+        }
+    }
+
+    @Test func batchSummaryListsProblemsFirstAndShortens() {
+        let outcomes: [ResultOutcome] = [.lossyAsExpected, .noLossyTrace, .defective, .transcoded, .transcoded]
+        let summary = BatchSummary(outcomes: outcomes, visibleCount: 5)
+        #expect(summary.text() == "5 files: 1 defective, 2 likely transcoded, 1 no lossy trace, 1 lossy as expected")
+        #expect(summary.text(limit: 2) == "5 files: 1 defective, 2 likely transcoded…")
+        #expect(BatchSummary(outcomes: outcomes, visibleCount: 2).text(limit: 1) == "Showing 2 · 5 files: 1 defective…")
+        #expect(BatchSummary(outcomes: [.waiting], visibleCount: 1).text() == "1 file: 1 waiting")
+    }
+
+    @MainActor
+    @Test func actionsReachOnlyVisibleSelectedRows() {
+        let viewModel = ValidationViewModel()
+        viewModel.results = ["One.flac", "Two.flac", "Three.flac"].map {
+            result(for: URL(fileURLWithPath: "/tmp/\($0)"))
+        }
+        viewModel.selection = Set(viewModel.results.map(\.id))
+        #expect(viewModel.selectedResults.count == 3 && !viewModel.canShowSpectrogram)
+        viewModel.filter.searchText = "two"
+        #expect(viewModel.selectedResults.map(\.fileURL.lastPathComponent) == ["Two.flac"])
+        #expect(viewModel.canShowSpectrogram)
+        viewModel.selection = []
+        #expect(!viewModel.canShowSpectrogram)
+    }
+
+    @MainActor
+    @Test func spectrogramErrorsAreReportedApartFromTheBatch() async {
+        let viewModel = ValidationViewModel()
+        viewModel.statusMessage = "Analysed 3 files."
+        await viewModel.presentSpectrogram(for: URL(fileURLWithPath: "/tmp/bit-check-missing.flac"))
+        guard case .failed(let name, let message)? = viewModel.spectrogramStatus else {
+            Issue.record("Expected a failure, got \(String(describing: viewModel.spectrogramStatus))")
+            return
+        }
+        #expect(name == "bit-check-missing.flac" && !message.isEmpty)
+        #expect(viewModel.batchStatus == "Analysed 3 files.")
+        viewModel.dismissSpectrogramError()
+        #expect(viewModel.spectrogramStatus == nil)
     }
 
     /// Opt-in evaluator for an external, filename-labelled audio corpus.

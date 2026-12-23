@@ -79,7 +79,7 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 ### Verification status
 
 - The application builds successfully with the current Xcode toolchain.
-- The focused unit suite executes successfully: 75 tests covering the current foundation contracts, the explicit stream and source model, table and inspector content, spectrogram width bounds, native and externally encoded codec corpora, granular tier mapping, temporal evidence, lossless bandwidth-edge assessment, edge-wall and transient-bandwidth evidence, full-stream technical evidence, clipping grading, MPEG frame integrity, bounded concurrency, and cancellation.
+- The focused unit suite executes successfully: 80 tests covering the current foundation contracts, the explicit stream and source model, table and inspector content, filters and batch summary, batch and spectrogram status, spectrogram width bounds, native and externally encoded codec corpora, granular tier mapping, temporal evidence, lossless bandwidth-edge assessment, edge-wall and transient-bandwidth evidence, full-stream technical evidence, clipping grading, MPEG frame integrity, bounded concurrency, and cancellation.
 - The unit-test target now contains deterministic coverage for codec routing, absolute bandwidth mapping, independent training labels, distributed window selection, all-channel analysis, cutoff fusion, generated PCM metadata, native AAC/ALAC/FLAC encoding and transcoding, verdicts, confidence caps, stable result identity, and technical-quality measurements. The UI-test target remains template-only.
 - A read-only external corpus currently contributes 137 tracks: 56 filename-labelled bitrate mismatches, 39 composite technical-defect labels, and 42 unlabelled tracks. These are useful silver labels, not independent ground truth; the unlabelled group is excluded from scoring because it may include material added after the reference scan.
 - The original gap-based mapping matched 14 of 56 precise bitrate labels. Reclassifying the retained cutoffs by the nearest granular tier maps 37 of 56 to the same tier, but performance remains highly uneven by label and is not a held-out result.
@@ -205,9 +205,9 @@ The spectrogram changes do not touch analysis, so batch time and memory are unch
 - [x] Add a detail inspector for codec metadata, evidence, confidence, and spectrogram access
 - [x] Colour only Verdict and Integrity, from typed results, always with a symbol and text
 - [x] Let the table fill the window, with one empty state and a drop overlay
-- [ ] Add verdict filters and a compact batch summary
-- [ ] Add File and View menu commands with keyboard shortcuts
-- [ ] Support double-click and Space for fast inspection
+- [x] Add verdict and integrity filters, filename search, and a compact batch summary
+- [x] Add File and View menu commands with keyboard shortcuts
+- [x] Support double-click and Space for fast inspection
 - [x] Add accessible non-colour verdict labels
 - [ ] Add accessible spectrogram summaries
 - [ ] Preserve a read-only workflow while considering later Finder tags and export actions
