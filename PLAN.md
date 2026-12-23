@@ -79,7 +79,7 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 ### Verification status
 
 - The application builds successfully with the current Xcode toolchain.
-- The focused unit suite executes successfully: 81 tests covering the current foundation contracts, the explicit stream and source model, table and inspector content, filters and batch summary, batch and spectrogram status, spectrogram width bounds, native and externally encoded codec corpora, granular tier mapping, temporal evidence, lossless bandwidth-edge assessment, edge-wall and transient-bandwidth evidence, full-stream technical evidence, clipping grading, MPEG frame integrity, bounded concurrency, and cancellation.
+- The focused unit suite executes successfully: 83 tests covering the current foundation contracts, the explicit stream and source model, table and inspector content, filters and batch summary, batch and spectrogram status, spectrogram width bounds, native and externally encoded codec corpora, granular tier mapping, temporal evidence, lossless bandwidth-edge assessment, edge-wall and transient-bandwidth evidence, full-stream technical evidence, clipping grading, MPEG frame integrity, bounded concurrency, and cancellation.
 - The unit-test target now contains deterministic coverage for codec routing, absolute bandwidth mapping, independent training labels, distributed window selection, all-channel analysis, cutoff fusion, generated PCM metadata, native AAC/ALAC/FLAC encoding and transcoding, verdicts, confidence caps, stable result identity, and technical-quality measurements. The UI-test target remains template-only.
 - A read-only external corpus currently contributes 137 tracks: 56 filename-labelled bitrate mismatches, 39 composite technical-defect labels, and 42 unlabelled tracks. These are useful silver labels, not independent ground truth; the unlabelled group is excluded from scoring because it may include material added after the reference scan.
 - The original gap-based mapping matched 14 of 56 precise bitrate labels. Reclassifying the retained cutoffs by the nearest granular tier maps 37 of 56 to the same tier, but performance remains highly uneven by label and is not a held-out result.
@@ -106,7 +106,7 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 
 - Lossless-container transcodes are still tiered on the MP3 reference ladder. The source estimate now records the codec as unknown and names the ladder, but no codec-neutral ladder exists yet.
 - A file's ADPCM or µ-law stream in a WAV container is analysed as lossless (the extension decides), although its stream codec is recorded as neither PCM nor lossless.
-- Heuristic scores are displayed as confidence percentages without empirical calibration.
+- Confidence scores are heuristics without empirical calibration. The app shows them out of 100, not as percentages, and only beside a verdict that supports a source estimate.
 - Codec routing recognises the encoded stream independently from the container and exposes the AAC profile, but still groups other codec families broadly (for example, MP3 encoder and Opus mode are not distinguished).
 - Channel and window disagreement contributes to stability but is not yet preserved as explicit per-channel evidence.
 - A native Apple AAC file encoded at 128 kbps retains an approximately 18.7 kHz cutoff and currently maps to the provisional 192 kbps AAC bucket, demonstrating that cutoff-only bitrate tiers are not encoder-independent.
@@ -209,6 +209,7 @@ The spectrogram changes do not touch analysis, so batch time and memory are unch
 - [x] Add File and View menu commands with keyboard shortcuts
 - [x] Support double-click and Space for fast inspection
 - [x] Add accessible non-colour verdict labels
+- [x] Show a source estimate and its score only where the verdict supports them
 - [ ] Add accessible spectrogram summaries
 - [ ] Preserve a read-only workflow while considering later Finder tags and export actions
 

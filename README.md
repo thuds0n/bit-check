@@ -44,16 +44,18 @@ Supported formats: MP3, FLAC, WAV, AAC (M4A), AIFF, ALAC, OGG, Opus
 **Verdict** is one of:
 
 - **No lossy trace**: nothing points to an earlier lossy encode. High-bitrate lossy encodes can look identical, so this is not proof of a lossless origin.
-- **Likely transcoded**: a lossless file whose audio carries the signature of an earlier lossy encode.
-- **Lossy as expected**: a lossy file, where reduced bandwidth is normal.
+- **Likely transcoded**: a lossless file whose audio carries the signature of an earlier lossy encode. Some genuine band-limited recordings can look the same, so compare another copy before replacing the file.
+- **Lossy format**: a lossy file, where reduced bandwidth is normal. Bit Check does not judge whether it was re-encoded from a lower bitrate.
 - **Inconclusive**: the available signals did not agree strongly enough for the current model.
 - **Defective**: the full-stream check found a defect, which replaces the verdict.
 
 A file that is not finished shows its progress here instead, and one that could not be analysed says so.
 
+**Estimated Source** shows a bitrate only when the verdict supports one. **None found** means no lossy source was detected; **Unclear** means the evidence does not settle it, and the inspector lists the closest match if there is one.
+
 **Integrity** shows the most serious finding from the full-stream check. **Clear** means every check ran and found nothing; **Not checked** means the checks were off or did not finish.
 
-The confidence score is a heuristic, not a probability.
+The confidence score, out of 100, is a heuristic for the strength of the source estimate. It is not the chance that the estimate is right, and it is shown only when the verdict supports an estimate.
 
 The detected cutoff is kept separate from the estimated source bitrate. A premature, stable cutoff in a lossless container is evidence of an earlier lossy source; a spectrum extending towards Nyquist without a clear shelf supports a lossless interpretation.
 

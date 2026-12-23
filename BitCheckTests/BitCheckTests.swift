@@ -1646,7 +1646,7 @@ struct BitCheckTests {
         #expect(inspection.headline == "Likely transcoded")
         #expect(inspection.tone == .negative)
         #expect(inspection.source.map(\.value) == [
-            "128 kbps", "Not identified", "Cutoff, MP3 scale", "16.0 kHz", "72%"
+            "128 kbps", "Not identified", "Cutoff, MP3 scale", "16.0 kHz", "72 / 100"
         ])
         // The low-pass estimate equals the band edge, so no shelf is claimed.
         #expect(inspection.bandwidth.map(\.label) == ["Cutoff", "Highest possible", "Band edge"])
@@ -1748,7 +1748,6 @@ struct BitCheckTests {
         )
         #expect(AnalysisVerdict.lossyAsExpected(estimatedSource: "320 kbps").label == "Likely lossy (320 kbps)")
         #expect(SourceEstimate.lossless.label == "lossless")
-        #expect(SourceEstimate.lossless.displayLabel == "Lossless")
     }
 
     @Test func inspectorKeepsTheDetailTheShortVerdictDrops() {
@@ -1801,6 +1800,7 @@ struct BitCheckTests {
     @Test func sourceColumnSortsByTheTypedEstimate() {
         func row(_ name: String, _ source: SourceEstimate?) -> ValidationResult {
             var row = result(for: URL(fileURLWithPath: "/tmp/\(name).flac"))
+            row.state = .done
             row.analysis = source.map { inspectionResult(verdict: .likelyAuthentic, source: $0) }
             return row
         }
@@ -1815,8 +1815,66 @@ struct BitCheckTests {
             row("none", nil), row("unknown", .unknown),
         ]
         #expect(rows.sorted(using: KeyPathComparator(\.sourceSortKey)).map(\.sourceText) == [
-            "—", "Unknown", "48 kbps HE-AAC v1", "320 kbps", "Lossless"
+            "—", "Unclear", "48 kbps HE-AAC v1", "320 kbps", "None found"
         ])
+    }
+
+    @MainActor
+    @Test func sourceAndScoreAppearOnlyWhereTheVerdictSupportsThem() throws {
+        let tier = SourceEstimate.lossy(LossySource(
+            kbps: 320, codec: .unknown, codecBasis: .none, tierBasis: .cutoff(ladder: .mp3Reference), evidenceHz: 20_000
+        ))
+        func row(_ verdict: AnalysisVerdict, _ source: SourceEstimate) -> ValidationResult {
+            var row = result(for: URL(fileURLWithPath: "/tmp/source.flac"))
+            row.state = .done
+            row.confidence = "72%"
+            row.analysis = inspectionResult(verdict: verdict, source: source)
+            return row
+        }
+        func inspected(_ row: ValidationResult) -> [String] {
+            ResultInspection(result: row).source.map { "\($0.label): \($0.value)" }
+        }
+
+        let transcoded = row(.likelyTranscoded(estimatedSource: "320 kbps"), tier)
+        #expect(transcoded.sourceText == "320 kbps" && transcoded.confidenceText == "72 / 100")
+        #expect(inspected(transcoded).first == "Source: 320 kbps")
+        #expect(inspected(transcoded).last == "Confidence score: 72 / 100")
+
+        // The same tier must not read as firmly without that verdict.
+        // A lossy verdict withholds its tier when the evidence is weak.
+        let unsupported: [AnalysisVerdict] = [
+            .inconclusive(reason: nil), .technicallyDefective(reason: "truncated"), .lossyAsExpected(estimatedSource: nil),
+        ]
+        for verdict in unsupported {
+            let unsure = row(verdict, tier)
+            #expect(unsure.sourceText == "Unclear" && unsure.confidenceText == "—")
+            #expect(unsure.sourceSortKey == 0 && unsure.sortConfidencePercent == -1)
+            #expect(inspected(unsure).first == "Closest match: 320 kbps")
+            #expect(!inspected(unsure).contains { $0.hasPrefix("Confidence") })
+            // Without a tier there is no closest match to name.
+            #expect(inspected(row(verdict, .lossless)) == ["Source: Unclear"])
+            #expect(inspected(row(verdict, .unknown)) == ["Source: Unclear"])
+        }
+        #expect(row(.lossyAsExpected(estimatedSource: "320 kbps"), tier).sourceText == "320 kbps")
+        #expect(row(.likelyAuthentic, .lossless).sourceText == "None found")
+
+        // The tooltip words the verdict as the inspector does, not as the CSV.
+        #expect(transcoded.outcomeDetail == ResultInspection(result: transcoded).explanation)
+        #expect(!transcoded.outcomeDetail.contains("Fake"))
+    }
+
+    @Test func unreadableStreamsAreShownAsACautionNotADefect() throws {
+        let evidence = StreamIntegrityEvidence(
+            declaredFrames: 0, decodedFrames: 0, sampleRate: 44_100, channelCount: 2, clippedSamples: 0,
+            longestSilentFrames: 0, peakAmplitude: 0, readError: "unsupported", openFailed: true
+        )
+        let finding = try #require(evidence.findings.first)
+        // Still graded as a defect; only its presentation is softer.
+        #expect(finding.severity == .defect)
+        #expect(finding.heading == "Unreadable")
+        let summary = IntegritySummary(evidence)
+        #expect(summary.tone == .caution && !summary.detail.contains("Defect"))
+        #expect(summary.symbolName == ResultOutcome.undecodable.symbolName)
     }
 
     @MainActor
@@ -1987,7 +2045,7 @@ struct BitCheckTests {
     @Test func batchSummaryListsProblemsFirstAndShortens() {
         let outcomes: [ResultOutcome] = [.lossyAsExpected, .noLossyTrace, .defective, .transcoded, .transcoded]
         let summary = BatchSummary(outcomes: outcomes, visibleCount: 5)
-        #expect(summary.text() == "5 files: 1 defective, 2 likely transcoded, 1 no lossy trace, 1 lossy as expected")
+        #expect(summary.text() == "5 files: 1 defective, 2 likely transcoded, 1 no lossy trace, 1 lossy format")
         #expect(summary.text(limit: 2) == "5 files: 1 defective, 2 likely transcoded…")
         #expect(BatchSummary(outcomes: outcomes, visibleCount: 2).text(limit: 1) == "Showing 2 · 5 files: 1 defective…")
         #expect(BatchSummary(outcomes: [.waiting], visibleCount: 1).text() == "1 file: 1 waiting")
