@@ -9,22 +9,9 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @StateObject private var viewModel = ValidationViewModel()
     @State private var isDropTargeted = false
-    @State private var selection = Set<ValidationResult.ID>()
     @State private var sortOrder = [KeyPathComparator(\ValidationResult.sortFileName, order: .forward)]
     @SceneStorage("showsInspector") private var showsInspector = true
     @AppStorage("resultColumns") private var columnCustomization = TableColumnCustomization<ValidationResult>()
-
-    private var selectedResults: [ValidationResult] {
-        viewModel.results.filter { selection.contains($0.id) }
-    }
-
-    private var sortedResults: [ValidationResult] {
-        viewModel.results.sorted(using: sortOrder)
-    }
-
-    private func fileURL(for id: ValidationResult.ID) -> URL? {
-        viewModel.results.first(where: { $0.id == id })?.fileURL
-    }
 
     var body: some View {
         Group {
@@ -52,11 +39,19 @@ struct ContentView: View {
             StatusBar(viewModel: viewModel)
         }
         .navigationTitle("Bit Check")
+        .searchable(
+            text: $viewModel.filter.searchText,
+            isPresented: $viewModel.isSearchPresented,
+            placement: .toolbar,
+            prompt: "Search file names"
+        )
+        .focusedSceneObject(viewModel)
+        .focusedSceneValue(\.showsInspector, $showsInspector)
         .inspector(isPresented: $showsInspector) {
             ResultInspectorView(
-                results: selectedResults,
-                showSpectrogram: { url in Task { await viewModel.presentSpectrogram(for: url) } },
-                showInFinder: { url in viewModel.openInFinder(url: url) }
+                results: viewModel.selectedResults,
+                showSpectrogram: { url in viewModel.showSpectrogram(for: url) },
+                showInFinder: { url in viewModel.showInFinder([url]) }
             )
             .inspectorColumnWidth(min: 270, ideal: 320, max: 460)
         }
@@ -77,6 +72,22 @@ struct ContentView: View {
                 }
                 .disabled(viewModel.queuedFiles.isEmpty || !viewModel.canChangeQueue)
 
+                Menu {
+                    FilterPickers(filter: $viewModel.filter)
+                    Divider()
+                    Button("Clear Search and Filters") { viewModel.filter = ResultFilter() }
+                        .disabled(!viewModel.filter.isActive)
+                } label: {
+                    Label(
+                        "Filter",
+                        systemImage: viewModel.filter.hasCategoryFilter
+                            ? "line.3.horizontal.decrease.circle.fill"
+                            : "line.3.horizontal.decrease.circle"
+                    )
+                }
+                .help("Show only files with a chosen verdict or integrity result")
+                .accessibilityValue(viewModel.filter.categoryDescription)
+
                 Menu("Training", systemImage: "wrench.and.screwdriver") {
                     Toggle("Training Mode", isOn: $viewModel.trainingModeEnabled)
                     Button("Export Training CSV") {
@@ -95,13 +106,13 @@ struct ContentView: View {
                         viewModel.cancelValidation()
                     }
                     .labelStyle(.titleAndIcon)
+                    .disabled(viewModel.isCancelling)
                 } else {
                     Button("Analyse", systemImage: "play.fill") {
                         viewModel.startValidation()
                     }
                     .labelStyle(.titleAndIcon)
                     .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
                     .help("Analyse every file in the list")
                     .disabled(viewModel.queuedFiles.isEmpty || viewModel.isImporting)
                 }
@@ -109,7 +120,6 @@ struct ContentView: View {
                 Button(showsInspector ? "Hide Inspector" : "Show Inspector", systemImage: "sidebar.trailing") {
                     showsInspector.toggle()
                 }
-                .keyboardShortcut("i", modifiers: [.command, .option])
                 .help(showsInspector ? "Hide the inspector" : "Show details for the selected file")
             }
         }
@@ -131,8 +141,8 @@ struct ContentView: View {
 
     private var resultsTable: some View {
         Table(
-            sortedResults,
-            selection: $selection,
+            viewModel.visibleResults.sorted(using: sortOrder),
+            selection: $viewModel.selection,
             sortOrder: $sortOrder,
             columnCustomization: $columnCustomization
         ) {
@@ -203,18 +213,63 @@ struct ContentView: View {
             .customizationID("confidence")
             .defaultVisibility(.hidden)
         }
-        .contextMenu(forSelectionType: ValidationResult.ID.self) { selectedIDs in
-            if let selectedID = selectedIDs.first, let fileURL = fileURL(for: selectedID) {
-                Button("Show in Finder") {
-                    viewModel.openInFinder(url: fileURL)
-                }
+        .contextMenu(forSelectionType: ValidationResult.ID.self) { ids in
+            let urls = viewModel.fileURLs(for: ids)
+            if !urls.isEmpty {
                 Button("View Spectrogram") {
-                    Task {
-                        await viewModel.presentSpectrogram(for: fileURL)
-                    }
+                    if let url = urls.first { viewModel.showSpectrogram(for: url) }
+                }
+                .disabled(urls.count != 1)
+                Button("Show in Finder") { viewModel.showInFinder(urls) }
+            }
+        } primaryAction: { ids in
+            let urls = viewModel.fileURLs(for: ids)
+            if urls.count == 1 { viewModel.showSpectrogram(for: urls[0]) }
+        }
+        .onKeyPress(.space) {
+            guard viewModel.canShowSpectrogram else { return .ignored }
+            viewModel.showSelectedSpectrogram()
+            return .handled
+        }
+        .overlay {
+            if viewModel.visibleResults.isEmpty {
+                ContentUnavailableView {
+                    Label("No Matching Files", systemImage: "line.3.horizontal.decrease.circle")
+                } description: {
+                    Text("No file in the list matches the search and filters.")
+                } actions: {
+                    Button("Clear Search and Filters") { viewModel.filter = ResultFilter() }
                 }
             }
         }
+    }
+}
+
+/// The verdict and integrity filters, shared by the toolbar and the View menu.
+struct FilterPickers: View {
+    @Binding var filter: ResultFilter
+
+    var body: some View {
+        Picker("Verdict", selection: $filter.verdict) {
+            ForEach(VerdictFilter.allCases, id: \.self) { Text($0.label).tag($0) }
+        }
+        .pickerStyle(.inline)
+        Picker("Integrity", selection: $filter.integrity) {
+            ForEach(IntegrityFilter.allCases, id: \.self) { Text($0.label).tag($0) }
+        }
+        .pickerStyle(.inline)
+    }
+}
+
+private struct ShowsInspectorKey: FocusedValueKey {
+    typealias Value = Binding<Bool>
+}
+
+extension FocusedValues {
+    /// Whether the key window shows its inspector, for the View menu.
+    var showsInspector: Binding<Bool>? {
+        get { self[ShowsInspectorKey.self] }
+        set { self[ShowsInspectorKey.self] = newValue }
     }
 }
 
@@ -263,21 +318,33 @@ private struct DropOverlay: View {
     }
 }
 
-/// Status text and batch progress along the bottom of the window.
+/// Batch state on the left; the list's totals, or spectrogram rendering while
+/// there is any, on the right.
 private struct StatusBar: View {
     @ObservedObject var viewModel: ValidationViewModel
 
     var body: some View {
         HStack(spacing: 10) {
-            Text(viewModel.statusMessage.isEmpty ? "Ready" : viewModel.statusMessage)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            Spacer(minLength: 0)
             if viewModel.isRunning, viewModel.totalCount > 0 {
                 ProgressView(value: Double(viewModel.completedCount), total: Double(viewModel.totalCount))
-                    .frame(width: 140)
+                    .frame(width: 100)
                     .accessibilityLabel("Analysis progress")
                     .accessibilityValue("\(viewModel.completedCount) of \(viewModel.totalCount) files")
+            } else if viewModel.isImporting {
+                ProgressView()
+                    .accessibilityLabel("Adding files")
+            }
+            Text(viewModel.batchStatus)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(viewModel.batchStatus)
+                // Measured first, so the totals can use all the width left over.
+                .layoutPriority(1)
+            Spacer(minLength: 0)
+            if let status = viewModel.spectrogramStatus {
+                spectrogram(status)
+            } else if !viewModel.results.isEmpty {
+                totals
             }
         }
         .font(.callout)
@@ -288,6 +355,50 @@ private struct StatusBar: View {
         .frame(maxWidth: .infinity)
         .background(.bar)
         .overlay(alignment: .top) { Divider() }
+    }
+
+    private var totals: some View {
+        let summary = BatchSummary(
+            outcomes: viewModel.results.map(\.outcome),
+            visibleCount: viewModel.visibleResults.count
+        )
+        return ViewThatFits(in: .horizontal) {
+            Text(summary.text())
+            Text(summary.text(limit: 4))
+            Text(summary.text(limit: 2))
+            Text(summary.countText)
+        }
+        .lineLimit(1)
+        .monospacedDigit()
+        .help(summary.text())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(summary.text())
+    }
+
+    @ViewBuilder
+    private func spectrogram(_ status: SpectrogramStatus) -> some View {
+        switch status {
+        case .rendering:
+            ProgressView()
+                .accessibilityHidden(true)
+            Text(status.text)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        case .failed:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            Text(status.text)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(status.text)
+            Button("Dismiss", systemImage: "xmark.circle.fill") {
+                viewModel.dismissSpectrogramError()
+            }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.plain)
+            .help("Dismiss this message")
+        }
     }
 }
 
@@ -693,13 +804,17 @@ final class SpectrogramWindowManager: NSObject, NSWindowDelegate {
     private var controllersByFilePath: [String: NSWindowController] = [:]
     private var filePathByWindowID: [ObjectIdentifier: String] = [:]
 
+    /// Brings an open window for the file forward. False when there is none.
+    func showExisting(for fileURL: URL) -> Bool {
+        guard let window = controllersByFilePath[fileURL.standardizedFileURL.path]?.window else { return false }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        return true
+    }
+
     func present(_ presentation: SpectrogramPresentation) {
+        if showExisting(for: presentation.fileURL) { return }
         let filePath = presentation.fileURL.standardizedFileURL.path
-        if let existingController = controllersByFilePath[filePath], let existingWindow = existingController.window {
-            existingWindow.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
 
         let rootView = SpectrogramDetailView(presentation: presentation)
         let host = NSHostingController(rootView: rootView)
@@ -1043,6 +1158,12 @@ final class ValidationViewModel: ObservableObject {
     @Published var isRunning = false
     @Published private(set) var isImporting = false
     @Published var statusMessage = ""
+    /// Cancellation was requested and running files have not stopped yet.
+    @Published private(set) var isCancelling = false
+    @Published private(set) var spectrogramStatus: SpectrogramStatus?
+    @Published var selection = Set<ValidationResult.ID>()
+    @Published var filter = ResultFilter()
+    @Published var isSearchPresented = false
     @Published private(set) var completedCount = 0
     @Published private(set) var totalCount = 0
     @Published var deepAnalysisEnabled = true
@@ -1052,6 +1173,7 @@ final class ValidationViewModel: ObservableObject {
     private let maxConcurrentAnalyses: Int
     private let analysisOperation: @Sendable (URL, Bool) -> RunResult
     private var validationTask: Task<Void, Never>?
+    private var renderingFiles: [URL] = []
 
     private let supportedAudioExtensions: Set<String> = [
         "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "aiff", "aif", "alac"
@@ -1068,6 +1190,43 @@ final class ValidationViewModel: ObservableObject {
     ) {
         self.maxConcurrentAnalyses = max(1, maxConcurrentAnalyses)
         self.analysisOperation = analysisOperation
+    }
+
+    /// Text for the batch side of the status bar. A pending cancellation wins
+    /// over any other message until it completes.
+    var batchStatus: String {
+        if isCancelling { return "Cancelling…" }
+        return statusMessage.isEmpty ? "Ready" : statusMessage
+    }
+
+    var visibleResults: [ValidationResult] {
+        results.filter {
+            filter.includes(
+                fileName: $0.fileURL.lastPathComponent, outcome: $0.outcome, integrity: $0.integrity
+            )
+        }
+    }
+
+    /// Selected rows that the filter shows, so no action reaches a hidden file.
+    var selectedResults: [ValidationResult] {
+        selection.isEmpty ? [] : visibleResults.filter { selection.contains($0.id) }
+    }
+
+    func fileURLs(for ids: Set<ValidationResult.ID>) -> [URL] {
+        visibleResults.filter { ids.contains($0.id) }.map(\.fileURL)
+    }
+
+    /// A spectrogram shows one file.
+    var canShowSpectrogram: Bool { selectedResults.count == 1 }
+
+    func showSelectedSpectrogram() {
+        let selected = selectedResults
+        guard selected.count == 1 else { return }
+        showSpectrogram(for: selected[0].fileURL)
+    }
+
+    func showSelectedInFinder() {
+        showInFinder(selectedResults.map(\.fileURL))
     }
 
     /// The queue is fixed while files are being discovered or analysed.
@@ -1114,6 +1273,8 @@ final class ValidationViewModel: ObservableObject {
         queuedFiles.removeAll()
         results.removeAll()
         trainingSamples.removeAll()
+        selection.removeAll()
+        filter = ResultFilter()
         completedCount = 0
         totalCount = 0
         statusMessage = ""
@@ -1127,8 +1288,8 @@ final class ValidationViewModel: ObservableObject {
     }
 
     func cancelValidation() {
-        guard let validationTask else { return }
-        statusMessage = "Cancelling analysis…"
+        guard let validationTask, !isCancelling else { return }
+        isCancelling = true
         validationTask.cancel()
     }
 
@@ -1138,6 +1299,7 @@ final class ValidationViewModel: ObservableObject {
         isRunning = true
         defer {
             isRunning = false
+            isCancelling = false
             validationTask = nil
         }
 
@@ -1145,7 +1307,7 @@ final class ValidationViewModel: ObservableObject {
         let includeTechnicalEvidence = deepAnalysisEnabled
         completedCount = 0
         totalCount = files.count
-        statusMessage = "Analysing 0 of \(files.count) files…"
+        statusMessage = "Analysing 0 of \(BatchSummary.files(files.count))…"
         if trainingModeEnabled {
             trainingSamples.removeAll()
         }
@@ -1191,7 +1353,7 @@ final class ValidationViewModel: ObservableObject {
 
                 apply(output)
                 completedCount += 1
-                statusMessage = "Analysing \(completedCount) of \(files.count) files…"
+                statusMessage = "Analysing \(completedCount) of \(BatchSummary.files(files.count))…"
 
                 if nextFileIndex < files.count {
                     let file = files[nextFileIndex]
@@ -1210,16 +1372,13 @@ final class ValidationViewModel: ObservableObject {
 
         if Task.isCancelled {
             markUnfinishedAsCancelled()
-            statusMessage = "Analysis cancelled after \(completedCount) of \(files.count) files."
+            statusMessage = "Analysis cancelled after \(completedCount) of \(BatchSummary.files(files.count))."
             return
         }
 
         let failedCount = results.filter { $0.state == .failed }.count
-        if failedCount == 0 {
-            statusMessage = "Validation completed for \(results.count) file(s)."
-        } else {
-            statusMessage = "Validation completed with \(failedCount) failure(s)."
-        }
+        statusMessage = "Analysed \(BatchSummary.files(results.count))"
+            + (failedCount == 0 ? "." : ", \(failedCount) could not be analysed.")
         if trainingModeEnabled {
             let trainableCount = trainingSamples.filter(\.isTrainable).count
             statusMessage += " Training rows: \(trainingSamples.count) (\(trainableCount) trainable)."
@@ -1334,7 +1493,10 @@ final class ValidationViewModel: ObservableObject {
                 }
                 return self.defaultResult(for: file, metadata: candidate.metadata)
             }
-            statusMessage = "Queued \(queuedFiles.count) file(s)."
+            let addedCount = candidateByURL.keys.filter { existingByURL[$0] == nil }.count
+            statusMessage = addedCount == 0
+                ? "Those files are already in the list."
+                : "Added \(BatchSummary.files(addedCount))."
         }
     }
 
@@ -1414,12 +1576,33 @@ final class ValidationViewModel: ObservableObject {
         }
     }
 
-    func openInFinder(url: URL) {
-        NSWorkspace.shared.activateFileViewerSelecting([url])
+    func showInFinder(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
+    }
+
+    func dismissSpectrogramError() {
+        if case .failed = spectrogramStatus { spectrogramStatus = nil }
+    }
+
+    func showSpectrogram(for url: URL) {
+        Task { await presentSpectrogram(for: url) }
     }
 
     func presentSpectrogram(for url: URL) async {
-        statusMessage = "Rendering spectrogram for \(url.lastPathComponent)..."
+        if SpectrogramWindowManager.shared.showExisting(for: url) { return }
+        guard !renderingFiles.contains(url) else { return }
+        renderingFiles.append(url)
+        spectrogramStatus = .rendering(fileNames: renderingFiles.map(\.lastPathComponent))
+        var failure: SpectrogramStatus?
+        defer {
+            renderingFiles.removeAll { $0 == url }
+            // Other files may still be rendering; an error outlasts them only
+            // when nothing else is left to report.
+            spectrogramStatus = renderingFiles.isEmpty
+                ? failure
+                : .rendering(fileNames: renderingFiles.map(\.lastPathComponent))
+        }
         do {
             let renderOutput = try await Task.detached(priority: .userInitiated) {
                 try SpectrogramRenderer.render(fileURL: url)
@@ -1437,9 +1620,8 @@ final class ValidationViewModel: ObservableObject {
                 cutoffHz: cutoffHz
             )
             SpectrogramWindowManager.shared.present(presentation)
-            statusMessage = "Rendered spectrogram for \(url.lastPathComponent)."
         } catch {
-            statusMessage = "Failed to render spectrogram: \(error.localizedDescription)"
+            failure = .failed(fileName: url.lastPathComponent, message: error.localizedDescription)
         }
     }
 
@@ -6015,6 +6197,131 @@ nonisolated enum IntegritySummary: Equatable, Comparable {
         case .notChecked: return .neutral
         case .clear: return .positive
         case .finding(let finding): return finding.severity.tone
+        }
+    }
+}
+
+/// Which verdicts the table shows.
+nonisolated enum VerdictFilter: CaseIterable, Sendable {
+    case all, transcoded, defective, inconclusive, noLossyTrace, lossyAsExpected, noVerdict
+
+    /// Nil for the two filters that cover more than one outcome.
+    private var outcome: ResultOutcome? {
+        switch self {
+        case .all, .noVerdict: return nil
+        case .transcoded: return .transcoded
+        case .defective: return .defective
+        case .inconclusive: return .inconclusive
+        case .noLossyTrace: return .noLossyTrace
+        case .lossyAsExpected: return .lossyAsExpected
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .all: return "All Verdicts"
+        case .noVerdict: return "No Verdict"
+        default: return outcome?.label ?? ""
+        }
+    }
+
+    func includes(_ candidate: ResultOutcome) -> Bool {
+        switch self {
+        case .all: return true
+        case .noVerdict: return !Self.allCases.contains { $0.outcome == candidate }
+        default: return outcome == candidate
+        }
+    }
+}
+
+/// Which integrity results the table shows, by the worst finding.
+nonisolated enum IntegrityFilter: CaseIterable, Sendable {
+    case all, issues, notes, clear, notChecked
+
+    var label: String {
+        switch self {
+        case .all: return "All Integrity Results"
+        case .issues: return "Defects and Warnings"
+        case .notes: return "Information Only"
+        case .clear: return IntegritySummary.clear.label
+        case .notChecked: return IntegritySummary.notChecked.label
+        }
+    }
+
+    func includes(_ summary: IntegritySummary) -> Bool {
+        switch (self, summary) {
+        case (.all, _), (.clear, .clear), (.notChecked, .notChecked): return true
+        case (.issues, .finding(let finding)): return finding.severity >= .warning
+        case (.notes, .finding(let finding)): return finding.severity == .info
+        default: return false
+        }
+    }
+}
+
+/// The filename search and category filters applied to the table.
+nonisolated struct ResultFilter: Equatable, Sendable {
+    var searchText = ""
+    var verdict = VerdictFilter.all
+    var integrity = IntegrityFilter.all
+
+    private var query: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var hasCategoryFilter: Bool { verdict != .all || integrity != .all }
+    var isActive: Bool { hasCategoryFilter || !query.isEmpty }
+
+    var categoryDescription: String {
+        let active = [verdict == .all ? nil : verdict.label, integrity == .all ? nil : integrity.label]
+        return hasCategoryFilter ? active.compactMap { $0 }.joined(separator: ", ") : "Off"
+    }
+
+    func includes(fileName: String, outcome: ResultOutcome, integrity summary: IntegritySummary) -> Bool {
+        verdict.includes(outcome) && integrity.includes(summary)
+            && (query.isEmpty || fileName.localizedStandardContains(query))
+    }
+}
+
+/// Totals for the whole list, with how many files the filter shows.
+nonisolated struct BatchSummary {
+    let total: Int
+    let visible: Int
+    /// Outcomes present, those needing attention first.
+    let counts: [(outcome: ResultOutcome, count: Int)]
+
+    init(outcomes: [ResultOutcome], visibleCount: Int) {
+        total = outcomes.count
+        visible = visibleCount
+        counts = Dictionary(grouping: outcomes, by: { $0 })
+            .map { (outcome: $0.key, count: $0.value.count) }
+            .sorted { $0.outcome < $1.outcome }
+    }
+
+    static func files(_ count: Int) -> String { count == 1 ? "1 file" : "\(count) files" }
+
+    var countText: String {
+        (visible == total ? "" : "Showing \(visible) · ") + Self.files(total)
+    }
+
+    /// The count, then up to `limit` outcomes: "12 files: 1 defective, 2 inconclusive".
+    /// The outcomes always cover the whole list, not only the files shown.
+    func text(limit: Int? = nil) -> String {
+        let shown = counts.prefix(limit ?? counts.count)
+        guard !shown.isEmpty else { return countText }
+        let parts = shown.map { "\($0.count) \($0.outcome.label.lowercased())" }
+        return countText + ": " + parts.joined(separator: ", ") + (shown.count < counts.count ? "…" : "")
+    }
+}
+
+/// Spectrogram work, reported apart from the batch.
+nonisolated enum SpectrogramStatus: Equatable, Sendable {
+    case rendering(fileNames: [String])
+    case failed(fileName: String, message: String)
+
+    var text: String {
+        switch self {
+        case .rendering(let names):
+            return names.count == 1 ? "Drawing spectrogram of \(names[0])…" : "Drawing \(names.count) spectrograms…"
+        case .failed(let name, let message):
+            return "No spectrogram for \(name): \(message)"
         }
     }
 }
