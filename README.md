@@ -18,7 +18,7 @@ xcodebuild -scheme BitCheck -destination 'platform=macOS' build | xcbeautify
 
 Once running:
 
-- Drag audio files or folders anywhere onto the window, or use **Add Files** and **Add Folder** in the toolbar.
+- Drag audio files or folders onto the list, which shows a blue border when it will take them, or use **Add Files** and **Add Folder** in the toolbar or the File menu.
 - Select **Analyse** to check every file that has no result yet, so adding to a finished list checks only the new files. To repeat a check, use **Analyse Selected**, or **Analyse All Again** in the **Options** menu. Bit Check processes a bounded number of files concurrently and shows progress; **Cancel** stops the batch and keeps every finished result, and also stops an import.
 - Review the format, estimated source, verdict, and integrity of each file. Control-click the column headers to show the optional **Folder**, **Cutoff** and **Confidence Score** columns.
 - Full-stream technical checks are enabled by default and can be disabled from the **Options** menu for a quicker spectral-only pass.
@@ -66,7 +66,14 @@ Colour only repeats what the symbol and text already say: green for nothing foun
 
 ### Spectrogram Viewer
 
-The spectrogram displays time on the horizontal axis and frequency on the vertical axis. A transcoded file often shows a horizontal shelf where an earlier encoder removed high-frequency content. Naturally bandwidth-limited recordings can look similar, so the app combines this view with several other spectral measurements.
+Each file opens in its own window, with time across, frequency upwards, and colour for level: the lighter, the louder, from −120 dBFS to 0 dBFS. For files with several channels it draws the first.
+
+- **Linear** shows a cutoff most clearly; **Log** gives low frequencies more room. Bit Check remembers your choice.
+- **Cutoff** marks the detected cutoff once the file has been analysed. It is unavailable when the verdict is **No lossy trace**.
+- **Grid** extends the axis marks across the plot.
+- Move the pointer over the plot to read the time, frequency, and level under it.
+
+A transcoded file often shows a horizontal shelf where an earlier encoder removed high-frequency content. Naturally bandwidth-limited recordings can look similar, so the app combines this view with several other spectral measurements.
 
 ## Algorithm
 
