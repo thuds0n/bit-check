@@ -517,14 +517,12 @@ struct BitCheckTests {
         let uncappedFrames = 1 + ((44_100 * 90 - SpectrogramRenderer.fftLength) / SpectrogramRenderer.hopLength)
 
         #expect(uncappedFrames > SpectrogramRenderer.maxDisplayColumns)
-        for image in [output.logImage, output.linearImage] {
-            let cgImage = try #require(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
-            #expect(cgImage.width == SpectrogramRenderer.maxDisplayColumns)
-            #expect(cgImage.height == SpectrogramRenderer.maxDisplayHeight)
+        for plot in [output.logPlot, output.linearPlot] {
+            #expect(plot.width == SpectrogramRenderer.maxDisplayColumns)
+            #expect(plot.height == SpectrogramRenderer.maxDisplayHeight)
+            #expect(plot.levels.count == plot.width * plot.height)
             // Every merged column is drawn, including the last one.
-            let pixels = try #require(cgImage.dataProvider?.data as Data?)
-            let lastColumnAlpha = (0..<cgImage.height).map { pixels[($0 * cgImage.bytesPerRow) + (cgImage.width - 1) * 4 + 3] }
-            #expect(lastColumnAlpha.contains { $0 > 0 })
+            #expect((0..<plot.height).contains { plot.levels[$0 * plot.width + plot.width - 1] > 0 })
         }
         #expect(abs(output.durationSeconds - 90) < 0.01)
         #expect(output.sampleRateHz == 44_100)
@@ -537,7 +535,7 @@ struct BitCheckTests {
         try writeSpectrogramSource(to: fileURL, sampleRate: 44_100, durationSeconds: 2)
 
         let output = try SpectrogramRenderer.render(fileURL: fileURL)
-        let cgImage = try #require(output.logImage.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let cgImage = try #require(output.logPlot.image.cgImage(forProposedRect: nil, context: nil, hints: nil))
 
         #expect(cgImage.width == 1 + ((44_100 * 2 - SpectrogramRenderer.fftLength) / SpectrogramRenderer.hopLength))
         #expect(cgImage.height == SpectrogramRenderer.maxDisplayHeight)
@@ -551,21 +549,89 @@ struct BitCheckTests {
         try writeSpectrogramSource(to: fileURL, sampleRate: 44_100, durationSeconds: 2)
 
         let output = try SpectrogramRenderer.render(fileURL: fileURL)
-        func brightestRow(_ image: NSImage) throws -> Double {
-            let cgImage = try #require(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
-            let pixels = try #require(cgImage.dataProvider?.data as Data?)
-            let brightness = (0..<cgImage.height).map { row in
-                let offset = (row * cgImage.bytesPerRow) + (cgImage.width / 2) * 4
-                return pixels[offset..<(offset + 3)].reduce(0) { $0 + Int($1) }
-            }
-            let peak = try #require(brightness.max())
+        for (plot, scale) in [(output.linearPlot, SpectrogramScale.linear), (output.logPlot, .logarithmic)] {
+            let axes = SpectrogramAxes(scale: scale, nyquistHz: 22_050, durationSeconds: 2)
+            let levels = (0..<plot.height).map { plot.levels[$0 * plot.width + plot.width / 2] }
+            let peak = try #require(levels.max())
             // Low log rows can share one bin, so take the middle of the peak.
-            let rows = brightness.indices.filter { brightness[$0] == peak }
-            return Double(rows.reduce(0, +)) / Double(rows.count) / Double(cgImage.height - 1)
+            let rows = levels.indices.filter { levels[$0] == peak }
+            let row = (Double(rows.reduce(0, +)) / Double(rows.count) + 0.5) / Double(plot.height)
+            #expect(abs(row - axes.fraction(hz: 1_000)) < 0.005)
+            // Half of full scale is −6 dBFS, less up to 1.5 dB between bins.
+            let level = plot.decibels(x: 0.5, y: row)
+            #expect(level < -5.5 && level > -8, "\(scale) reads \(level)")
         }
-        let logFraction = 1 - log(1_000.0 / 20) / log(22_050.0 / 20)
-        #expect(abs(try brightestRow(output.logImage) - logFraction) < 0.01)
-        #expect(abs(try brightestRow(output.linearImage) - (1 - 1_000.0 / 22_050)) < 0.01)
+    }
+
+    @Test func spectrogramReadsATonesOwnLevelAndSurvivesBadSamples() throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appending(path: "bit-check-spectrogram-level-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 96_000))
+        buffer.frameLength = 96_000
+        let samples = try #require(buffer.floatChannelData?[0])
+        // 1,500 Hz falls exactly on an FFT bin, so nothing leaks from its peak.
+        for index in 0..<96_000 { samples[index] = Float(sin(2 * .pi * 1_500 * Double(index) / 48_000)) }
+        samples[2_000] = .nan
+        samples[3_000] = .infinity
+        do {
+            let file = try AVAudioFile(forWriting: fileURL, settings: format.settings)
+            try file.write(from: buffer)
+        }
+
+        let output = try SpectrogramRenderer.render(fileURL: fileURL)
+        for plot in [output.linearPlot, output.logPlot] {
+            let column = plot.width / 2
+            let peak = try #require((0..<plot.height).map { plot.levels[$0 * plot.width + column] }.max())
+            #expect(peak >= 254, "Full scale reads \(peak) of 255")
+            #expect((0..<plot.height).allSatisfy { plot.levels[$0 * plot.width] == 0 })
+        }
+    }
+
+    @Test func spectrogramMarksACutoffOnlyWhereTheVerdictLeavesOne() {
+        func cutoff(_ outcome: ResultOutcome, analysed: Bool = true, hz: Double? = 16_600) -> SpectrogramCutoff {
+            SpectrogramCutoff(outcome: outcome, isAnalysed: analysed, cutoffHz: hz)
+        }
+        #expect(cutoff(.transcoded).hz == 16_600 && cutoff(.lossyAsExpected).hz == 16_600)
+        #expect(cutoff(.transcoded).summary == "Detected cutoff at 16.6 kHz.")
+        #expect(cutoff(.noLossyTrace) == .none && cutoff(.inconclusive, hz: nil) == .none)
+        #expect(cutoff(.notAnalysed, analysed: false, hz: nil).summary == "Not analysed yet.")
+    }
+
+    @Test func spectrogramPaletteGetsSteadilyLighter() {
+        let palette = SpectrogramRenderer.palette
+        #expect(palette.count == 768 && palette.prefix(3).allSatisfy { $0 == 0 })
+        let luminance = (0...255).map { level -> Double in
+            zip([0.2126, 0.7152, 0.0722], palette[(level * 3)..<(level * 3 + 3)]).reduce(0) {
+                $0 + $1.0 * pow(Double($1.1) / 255, 2.2)
+            }
+        }
+        // Rounding to 8 bits allows a hair's breadth either way.
+        #expect(zip(luminance, luminance.dropFirst()).allSatisfy { $1 >= $0 - 0.001 })
+        #expect(luminance[255] > 0.85)
+    }
+
+    @Test func spectrogramAxesUseRoundTicksThatFit() {
+        let linear = SpectrogramAxes(scale: .linear, nyquistHz: 22_050, durationSeconds: 222)
+        let tall = linear.frequencyTicks(height: 600)
+        #expect(tall.first == 0 && tall.last == 22_050 && tall.contains(16_000) && !tall.contains(15_000))
+        #expect(linear.frequencyTicks(height: 200).count < tall.count)
+        #expect(linear.timeTicks(width: 900) == stride(from: 0, through: 210, by: 30).map { $0 })
+        for scale in SpectrogramScale.allCases {
+            let axes = SpectrogramAxes(scale: scale, nyquistHz: 48_000, durationSeconds: 4_000)
+            for height in [150.0, 400, 900] {
+                let positions = axes.frequencyTicks(height: height).map { axes.fraction(hz: $0) * height }
+                #expect(zip(positions, positions.dropFirst()).allSatisfy { $0 - $1 >= 14 })
+            }
+            #expect(abs(axes.hz(fraction: axes.fraction(hz: 1_234)) - 1_234) < 0.001)
+        }
+        #expect(SpectrogramAxes.frequencyText(22_050) == "22.05 kHz" && SpectrogramAxes.frequencyText(20) == "20 Hz")
+        #expect(SpectrogramAxes.timeText(222) == "3:42" && SpectrogramAxes.timeText(4_000) == "1:06:40")
+        #expect(SpectrogramAxes.levelText(-0.2) == "0 dBFS" && SpectrogramAxes.levelText(-6.4) == "−6 dBFS")
+        #expect(SpectrogramAxes.levelText(-120) == "below −120 dBFS")
+        #expect(SpectrogramAxes.timeText(59.96, tenths: true) == "1:00.0")
+        #expect(SpectrogramAxes.timeText(61.25, tenths: true) == "1:01.3")
     }
 
     @Test func fullStreamReadCapturesClippingAndSilenceEvidence() throws {
@@ -2952,8 +3018,8 @@ struct BitCheckTests {
             let output = try SpectrogramRenderer.render(fileURL: URL(fileURLWithPath: spectrogramPath))
             fields["case"] = "\"spectrogram\""
             fields["file"] = "\"\((spectrogramPath as NSString).lastPathComponent)\""
-            fields["image_width"] = "\(Int(output.logImage.size.width))"
-            fields["image_height"] = "\(Int(output.logImage.size.height))"
+            fields["image_width"] = "\(output.logPlot.width)"
+            fields["image_height"] = "\(output.logPlot.height)"
             fields["duration_s"] = String(format: "%.1f", output.durationSeconds)
             fields["sample_rate"] = "\(output.sampleRateHz)"
         } else if let folderPath {

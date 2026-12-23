@@ -9,6 +9,9 @@ struct BitCheckApp: App {
         }
         // Wide enough for every default table column beside the inspector.
         .defaultSize(width: 1_240, height: 720)
+        // The menu bar already names the app. The window keeps its title for the
+        // Window menu and VoiceOver.
+        .windowToolbarStyle(.unified(showsTitle: false))
         .commands { BitCheckCommands() }
     }
 }

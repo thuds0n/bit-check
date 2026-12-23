@@ -873,12 +873,17 @@ timeBins     = 1 + (frames − 2048) / 512
 columns      = min(4096, timeBins)
 column(f)    = ⌊f × columns / timeBins⌋                       // frames spread evenly over columns
 peak[c][k]   = max over frames f in column c of |X_f[k]|      // per-bin maximum, not mean
-dBFS         = 20 × log₁₀(max(peak, 10⁻¹²) / (2048 / 4))      // N/4 = full-scale sine through a Hann window
+fullScale    = Σ w[n]                                          // a full-scale sine's peak in the packed FFT, which returns 2X
+dBFS         = 20 × log₁₀(max(peak, 10⁻¹²) / fullScale)
 intensity    = clamp((dBFS + 120) / 120, 0, 1)
-rows         = 320; with y = 0 at the top, log view maps row y to 20 Hz × (Nyquist / 20 Hz)^(1 − y/319), linear view to Nyquist × (1 − y/319)
+level        = round(255 × intensity)                          // one byte per pixel
+rows         = 1024, y = 0 at the top; row y spans the frequencies between the edges u = 1 − y/1024 and 1 − (y+1)/1024
+linear edge  = Nyquist × u
+log edge     = 20 Hz × (Nyquist / 20 Hz)^u
+row level    = loudest bin in the span, or a blend of the two nearest bins where the span is narrower than one bin
 ```
 
-Recordings shorter than about 47.6 s at 44.1 kHz (4,096 frames) keep one column per FFT frame. Longer recordings merge frames, so each image stays at most 4,096 × 320 RGBA pixels (5 MiB) regardless of duration or sample rate. Taking the per-bin maximum keeps short high-frequency bursts and the top edge of a shelf visible after merging; a mean would dilute them by the number of merged frames. Each column is converted to colour as soon as its last frame arrives, so only one column of magnitudes is kept, and the pixel bytes are handed to the image without a copy. A container that reports more frames than it decodes leaves trailing columns empty; those are cropped.
+Recordings shorter than about 47.6 s at 44.1 kHz (4,096 frames) keep one column per FFT frame. Longer recordings merge frames, so each image stays at most 4,096 × 1,024 one-byte pixels (4 MiB) regardless of duration or sample rate. Taking the per-bin maximum keeps short high-frequency bursts and the top edge of a shelf visible after merging; a mean would dilute them by the number of merged frames. Each column is converted to levels as soon as its last frame arrives, so only one column of magnitudes is kept. A 256-colour palette turns levels into colour when the image is drawn: Oklab lightness is 0.98 × t^0.9 for level t (0…1), with hue turning from 285° through red to 105° and chroma 0.21 × sin(π × t^0.8), so lightness alone tells the level. Samples that are not numbers draw as silence. A container that reports more frames than it decodes leaves trailing columns empty; those are cropped.
 
 ## Spectrogram Visual Guide
 

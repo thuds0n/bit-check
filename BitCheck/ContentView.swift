@@ -25,14 +25,22 @@ struct ContentView: View {
         // One drop target for the whole content area, so dropping works the
         // same way over the empty state and over a populated table.
         .contentShape(Rectangle())
-        .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isDropTargeted) { providers in
+        // Accepting no types while busy makes the system show that a drop
+        // would do nothing.
+        .onDrop(
+            of: viewModel.canChangeQueue ? [UTType.fileURL.identifier] : [],
+            isTargeted: $isDropTargeted
+        ) { providers in
             guard viewModel.canChangeQueue else { return false }
             viewModel.handleDrop(providers: providers)
             return true
         }
         .overlay {
-            if isDropTargeted {
-                DropOverlay(isEnabled: viewModel.canChangeQueue)
+            if isDropTargeted, viewModel.canChangeQueue {
+                Rectangle()
+                    .strokeBorder(Color.accentColor, lineWidth: 3)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -57,7 +65,8 @@ struct ContentView: View {
             .inspectorColumnWidth(min: 270, ideal: 320, max: 460)
         }
         .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
+            // The window shows no title, so the list's own controls lead.
+            ToolbarItemGroup(placement: .navigation) {
                 Button("Add Files", systemImage: "plus") {
                     viewModel.pickFiles()
                 }
@@ -73,7 +82,10 @@ struct ContentView: View {
                 }
                 .help("Remove every file from the list. The files themselves are not touched.")
                 .disabled(viewModel.queuedFiles.isEmpty || !viewModel.canChangeQueue)
+            }
 
+            ToolbarItemGroup(placement: .primaryAction) {
+                Spacer()
                 Menu {
                     FilterPickers(filter: $viewModel.filter)
                     Divider()
@@ -333,25 +345,6 @@ private struct StatusLabel: View {
     }
 }
 
-private struct DropOverlay: View {
-    let isEnabled: Bool
-
-    var body: some View {
-        RoundedRectangle(cornerRadius: 10)
-            .strokeBorder(isEnabled ? Color.accentColor : Color.secondary, lineWidth: 3)
-            .overlay {
-                Label(
-                    isEnabled ? "Drop to add files or folders" : "Files cannot be added while Bit Check is busy",
-                    systemImage: isEnabled ? "plus.circle.fill" : "nosign"
-                )
-                .font(.title2)
-            }
-            .padding(6)
-            .background(.background.opacity(0.85))
-            .allowsHitTesting(false)
-    }
-}
-
 /// Batch state on the left; the list's totals, or spectrogram rendering while
 /// there is any, on the right.
 private struct StatusBar: View {
@@ -566,269 +559,398 @@ private struct FindingRow: View {
     }
 }
 
-struct SpectrogramPresentation: Identifiable {
-    let id = UUID()
+/// One frequency scale's image, with the level behind every pixel.
+struct SpectrogramPlot {
+    let image: NSImage
+    /// One byte per pixel, row 0 at the top: 0 is −120 dBFS and 255 is 0 dBFS.
+    let levels: Data
+    let width: Int
+    let height: Int
+
+    /// The level at a position given as fractions from the top left.
+    func decibels(x: Double, y: Double) -> Double {
+        let column = min(width - 1, max(0, Int(x * Double(width))))
+        let row = min(height - 1, max(0, Int(y * Double(height))))
+        return (Double(levels[levels.startIndex + row * width + column]) / 255 - 1) * SpectrogramRenderer.rangeDB
+    }
+}
+
+struct SpectrogramPresentation {
     let fileURL: URL
-    let logImage: NSImage
-    let linearImage: NSImage
-    let fileType: String
-    let reportedBitrate: String
-    let reportedSampleRateHz: Int
+    let logPlot: SpectrogramPlot
+    let linearPlot: SpectrogramPlot
+    /// Format and bitrate, as the results table words them.
+    let formatText: String
+    let sampleRateHz: Int
+    let channelCount: Int
     let durationSeconds: Double
-    let cutoffHz: Double?
+
+    var subtitle: String {
+        var parts = [
+            formatText,
+            SpectrogramAxes.frequencyText(Double(sampleRateHz)),
+            SpectrogramAxes.timeText(durationSeconds),
+        ]
+        if channelCount > 1 { parts.append("Channel 1 of \(channelCount)") }
+        return parts.joined(separator: " · ")
+    }
+
+    /// The plot in words, for VoiceOver.
+    func summary(_ cutoff: SpectrogramCutoff) -> String {
+        let nyquist = SpectrogramAxes.frequencyText(Double(sampleRateHz) / 2)
+        let length = Duration.seconds(durationSeconds.rounded())
+            .formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide))
+        return "\(length), up to \(nyquist). \(cutoff.summary)"
+    }
+}
+
+/// What an analysis says about the file's cutoff.
+nonisolated enum SpectrogramCutoff: Equatable, Sendable {
+    case notAnalysed
+    /// Nothing was measured, or the verdict finds no sign of a lossy cutoff, so
+    /// a line would point at the natural edge of the recording.
+    case none
+    case detected(hz: Double)
+
+    init(outcome: ResultOutcome, isAnalysed: Bool, cutoffHz: Double?) {
+        if !isAnalysed {
+            self = .notAnalysed
+        } else if let cutoffHz, cutoffHz > 0, outcome != .noLossyTrace {
+            self = .detected(hz: cutoffHz)
+        } else {
+            self = .none
+        }
+    }
+
+    var hz: Double? {
+        if case .detected(let hz) = self { return hz }
+        return nil
+    }
+
+    var summary: String {
+        switch self {
+        case .notAnalysed: return "Not analysed yet."
+        case .none: return "No lossy cutoff detected."
+        case .detected(let hz): return "Detected cutoff at \(Self.text(hz))."
+        }
+    }
+
+    static func text(_ hz: Double) -> String { String(format: "%.1f kHz", hz / 1_000) }
+}
+
+nonisolated enum SpectrogramScale: String, CaseIterable, Sendable {
+    case linear, logarithmic
+
+    var label: String { self == .linear ? "Linear" : "Log" }
+}
+
+/// Where frequencies and times fall on the plot, and which ones to label.
+nonisolated struct SpectrogramAxes: Sendable {
+    static let lowestLogHz = 20.0
+
+    let scale: SpectrogramScale
+    let nyquistHz: Double
+    let durationSeconds: Double
+
+    /// Distance from the top of the plot, 0…1. The renderer places its rows
+    /// with the same function, so the image and the axis cannot disagree.
+    func fraction(hz: Double) -> Double {
+        let share: Double
+        switch scale {
+        case .linear: share = hz / nyquistHz
+        case .logarithmic: share = log(max(hz, Self.lowestLogHz) / Self.lowestLogHz) / log(nyquistHz / Self.lowestLogHz)
+        }
+        return 1 - min(1, max(0, share))
+    }
+
+    func hz(fraction: Double) -> Double {
+        let share = 1 - min(1, max(0, fraction))
+        switch scale {
+        case .linear: return share * nyquistHz
+        case .logarithmic: return Self.lowestLogHz * pow(nyquistHz / Self.lowestLogHz, share)
+        }
+    }
+
+    /// Round frequencies that fit the height, with the top of the range always
+    /// labelled.
+    func frequencyTicks(height: Double, spacing: Double = 32) -> [Double] {
+        let candidates: [Double]
+        switch scale {
+        case .linear:
+            let steps: [Double] = [500, 1_000, 2_000, 5_000, 10_000, 20_000, 50_000]
+            let step = steps.first { $0 / nyquistHz * height >= spacing } ?? nyquistHz
+            candidates = Array(stride(from: 0, to: nyquistHz, by: step))
+        case .logarithmic:
+            candidates = [20, 50, 100, 200, 500, 1_000, 2_000, 5_000, 10_000, 20_000, 50_000]
+        }
+        var ticks = [nyquistHz]
+        for hz in candidates.reversed() where hz < nyquistHz {
+            if (fraction(hz: hz) - fraction(hz: ticks[ticks.count - 1])) * height >= spacing * 0.7 { ticks.append(hz) }
+        }
+        return ticks.reversed()
+    }
+
+    /// Round times that fit the width.
+    func timeTicks(width: Double, spacing: Double = 70) -> [Double] {
+        guard durationSeconds > 0 else { return [0] }
+        let steps: [Double] = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1_800, 3_600, 7_200]
+        let step = steps.first { $0 / durationSeconds * width >= spacing } ?? durationSeconds
+        return (0...Int(durationSeconds / step)).map { Double($0) * step }
+    }
+
+    static func frequencyText(_ hz: Double) -> String {
+        guard hz >= 1_000 else { return "\(Int(hz.rounded())) Hz" }
+        return (hz / 1_000).formatted(.number.precision(.fractionLength(0...2)).grouping(.never)) + " kHz"
+    }
+
+    /// A level as drawn, whose lowest value stands for anything quieter.
+    static func levelText(_ decibels: Double) -> String {
+        let level = Int(-decibels.rounded())
+        if level >= Int(SpectrogramRenderer.rangeDB) { return "below −\(level) dBFS" }
+        return (level > 0 ? "−\(level)" : "0") + " dBFS"
+    }
+
+    /// Minutes and seconds, with hours when there are any and tenths when asked.
+    static func timeText(_ seconds: Double, tenths: Bool = false) -> String {
+        let total = max(0, tenths ? (seconds * 10).rounded() / 10 : seconds.rounded())
+        let whole = Int(total)
+        let end = tenths
+            ? String(format: "%04.1f", total - Double(whole / 60 * 60))
+            : String(format: "%02d", whole % 60)
+        return whole >= 3_600
+            ? String(format: "%d:%02d:", whole / 3_600, whole / 60 % 60) + end
+            : "\(whole / 60):" + end
+    }
 }
 
 private struct SpectrogramDetailView: View {
     let presentation: SpectrogramPresentation
-    @State private var showHorizontalGridLines = false
-    @State private var darkBackground = true
-    @State private var logScale = true
-    private let logFreqTicks: [Double] = [20000, 10000, 5000, 2000, 1000, 500, 200, 100, 50, 20]
-    private let minFreqHz: Double = 20.0
-    private let xTickCount = 11
-    private let yAxisWidth: CGFloat = 58
-    private let legendWidth: CGFloat = 50
-    private let axisStroke = Color.secondary.opacity(0.75)
+    /// Arrives or changes when the file is analysed after the window opens.
+    let cutoffUpdates: AnyPublisher<SpectrogramCutoff, Never>
+    @State private var cutoff = SpectrogramCutoff.notAnalysed
+    @AppStorage("spectrogramScale") private var scale = SpectrogramScale.linear
+    @AppStorage("spectrogramShowsCutoff") private var showsCutoff = true
+    @AppStorage("spectrogramShowsGrid") private var showsGrid = false
+
+    private static let margins = EdgeInsets(top: 14, leading: 74, bottom: 30, trailing: 78)
+
+    private var axes: SpectrogramAxes {
+        SpectrogramAxes(
+            scale: scale,
+            nyquistHz: Double(presentation.sampleRateHz) / 2,
+            durationSeconds: presentation.durationSeconds
+        )
+    }
+
+    private var plot: SpectrogramPlot { scale == .linear ? presentation.linearPlot : presentation.logPlot }
+    private var visibleCutoffHz: Double? { showsCutoff ? cutoff.hz : nil }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(presentation.fileURL.lastPathComponent)
-                    .font(.headline)
-                    .lineLimit(2)
-                Text(
-                    "\(presentation.fileType) • \(presentation.reportedBitrate) • \(presentation.reportedSampleRateHz.formatted()) Hz"
+        GeometryReader { proxy in
+            let margins = Self.margins
+            let size = CGSize(
+                width: max(1, proxy.size.width - margins.leading - margins.trailing),
+                height: max(1, proxy.size.height - margins.top - margins.bottom)
+            )
+            ZStack(alignment: .topLeading) {
+                Image(nsImage: plot.image)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: size.width, height: size.height)
+                    .overlay {
+                        SpectrogramMarks(axes: axes, showsGrid: showsGrid, cutoffHz: visibleCutoffHz)
+                    }
+                    .overlay {
+                        SpectrogramReadout(axes: axes, plot: plot)
+                    }
+                    .offset(x: margins.leading, y: margins.top)
+                SpectrogramAxisLabels(axes: axes, plotFrame: CGRect(
+                    origin: CGPoint(x: margins.leading, y: margins.top), size: size
+                ))
+            }
+        }
+        .background(.black)
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isImage)
+        .accessibilityLabel("Spectrogram of \(presentation.fileURL.lastPathComponent)")
+        .accessibilityValue(presentation.summary(cutoff))
+        .onReceive(cutoffUpdates) { cutoff = $0 }
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Picker("Frequency Scale", selection: $scale) {
+                    ForEach(SpectrogramScale.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .help("Linear shows a cutoff most clearly; Log gives low frequencies more room")
+
+                Toggle("Cutoff", isOn: $showsCutoff)
+                    .help(cutoff.hz == nil ? cutoff.summary : "Mark the detected cutoff")
+                    .disabled(cutoff.hz == nil)
+                Toggle("Grid", isOn: $showsGrid)
+                    .help("Show grid lines")
+            }
+        }
+    }
+}
+
+/// The grid and the detected cutoff, drawn over the image.
+private struct SpectrogramMarks: View {
+    let axes: SpectrogramAxes
+    let showsGrid: Bool
+    let cutoffHz: Double?
+
+    // Cool against a warm palette, so the line never reads as signal.
+    private static let cutoffColour = Color(red: 0.45, green: 0.9, blue: 1)
+
+    var body: some View {
+        Canvas { context, size in
+            if showsGrid {
+                var grid = Path()
+                for hz in axes.frequencyTicks(height: size.height) {
+                    let y = axes.fraction(hz: hz) * size.height
+                    grid.move(to: CGPoint(x: 0, y: y))
+                    grid.addLine(to: CGPoint(x: size.width, y: y))
+                }
+                for time in axes.timeTicks(width: size.width) {
+                    let x = time / axes.durationSeconds * size.width
+                    grid.move(to: CGPoint(x: x, y: 0))
+                    grid.addLine(to: CGPoint(x: x, y: size.height))
+                }
+                context.stroke(grid, with: .color(.white.opacity(0.22)), lineWidth: 1)
+            }
+            if let cutoffHz, cutoffHz > 0 {
+                let y = axes.fraction(hz: cutoffHz) * size.height
+                var line = Path()
+                line.move(to: CGPoint(x: 0, y: y))
+                line.addLine(to: CGPoint(x: size.width, y: y))
+                context.stroke(
+                    line, with: .color(Self.cutoffColour), style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])
                 )
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            }
-
-            HStack(spacing: 20) {
-                Toggle("Show grid lines", isOn: $showHorizontalGridLines)
-                    .toggleStyle(.switch)
-                    .font(.caption)
-                Toggle("Log scale", isOn: $logScale)
-                    .toggleStyle(.switch)
-                    .font(.caption)
-                Toggle("Dark background", isOn: $darkBackground)
-                    .toggleStyle(.switch)
-                    .font(.caption)
-            }
-
-            GeometryReader { proxy in
-                let xAxisBlockHeight: CGFloat = 42
-                let imageHeight = max(120, proxy.size.height - xAxisBlockHeight - 6)
-
-                VStack(spacing: 6) {
-                    HStack(spacing: 0) {
-                        Color.clear
-                            .frame(width: yAxisWidth, height: imageHeight)
-                            .overlay(alignment: .topTrailing) {
-                            GeometryReader { axisGeo in
-                                ZStack(alignment: .topTrailing) {
-                                    Path { path in
-                                        path.move(to: CGPoint(x: axisGeo.size.width, y: 0))
-                                        path.addLine(to: CGPoint(x: axisGeo.size.width, y: axisGeo.size.height))
-
-                                        for freq in activeFreqTicks {
-                                            let y = yTickPosition(freqHz: freq, height: axisGeo.size.height)
-                                            path.move(to: CGPoint(x: axisGeo.size.width - 7, y: y))
-                                            path.addLine(to: CGPoint(x: axisGeo.size.width, y: y))
-                                        }
-                                    }
-                                    .stroke(axisStroke, lineWidth: 1)
-
-                                    ForEach(activeFreqTicks, id: \.self) { freq in
-                                        let y = yTickPosition(freqHz: freq, height: axisGeo.size.height)
-                                        Text(formatFreqLabel(freq))
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .frame(width: axisGeo.size.width - 11, alignment: .trailing)
-                                            .position(x: (axisGeo.size.width - 11) / 2, y: y)
-                                    }
-                                }
-                            }
-                        }
-
-                        ZStack(alignment: .topLeading) {
-                            (darkBackground ? Color.black : Color.white)
-
-                            Image(nsImage: activeImage)
-                                .resizable()
-                                .interpolation(.none)
-                                .frame(maxWidth: .infinity, minHeight: imageHeight, maxHeight: imageHeight)
-                                .clipped()
-
-                            if showHorizontalGridLines {
-                                GeometryReader { imageGeo in
-                                    Path { path in
-                                        for freq in activeFreqTicks {
-                                            let y = yTickPosition(freqHz: freq, height: imageGeo.size.height)
-                                            path.move(to: CGPoint(x: 0, y: y))
-                                            path.addLine(to: CGPoint(x: imageGeo.size.width, y: y))
-                                        }
-                                    }
-                                    .stroke(Color.black.opacity(0.40), lineWidth: 1)
-                                }
-                            }
-
-                            if let cutoffHz = presentation.cutoffHz, cutoffHz > 0 {
-                                GeometryReader { imageGeo in
-                                    let y = yTickPosition(freqHz: cutoffHz, height: imageGeo.size.height)
-                                    ZStack(alignment: .topLeading) {
-                                        Path { path in
-                                            path.move(to: CGPoint(x: 0, y: y))
-                                            path.addLine(to: CGPoint(x: imageGeo.size.width, y: y))
-                                        }
-                                        .stroke(Color.yellow.opacity(0.90), lineWidth: 1.5)
-                                        Text(String(format: "%.1f kHz", cutoffHz / 1_000.0))
-                                            .font(.caption2)
-                                            .foregroundStyle(Color.yellow)
-                                            .padding(.horizontal, 4)
-                                            .background(Color.black.opacity(0.50))
-                                            .position(x: imageGeo.size.width - 36, y: y - 8)
-                                    }
-                                }
-                            }
-                        }
-                        .frame(maxWidth: .infinity, minHeight: imageHeight, maxHeight: imageHeight)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-
-                        dbLegendView
-                            .frame(width: legendWidth, height: imageHeight)
-                            .padding(.leading, 6)
-                    }
-
-                    HStack(spacing: 0) {
-                        Color.clear.frame(width: yAxisWidth)
-
-                        VStack(spacing: 4) {
-                            GeometryReader { axisGeo in
-                                Path { path in
-                                    path.move(to: CGPoint(x: 0, y: 0))
-                                    path.addLine(to: CGPoint(x: axisGeo.size.width, y: 0))
-
-                                    for index in 0..<xTickCount {
-                                        let x = xTickPosition(index: index, width: axisGeo.size.width)
-                                        path.move(to: CGPoint(x: x, y: 0))
-                                        path.addLine(to: CGPoint(x: x, y: 7))
-                                    }
-                                }
-                                .stroke(axisStroke, lineWidth: 1)
-                            }
-                            .frame(height: 8)
-
-                            GeometryReader { labelGeo in
-                                ZStack(alignment: .leading) {
-                                    ForEach(0..<xTickCount, id: \.self) { index in
-                                        let ratio = Double(index) / Double(max(xTickCount - 1, 1))
-                                        let x = xTickPosition(index: index, width: labelGeo.size.width)
-                                        Text(formatTimestamp(presentation.durationSeconds * ratio))
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .position(x: x, y: 7)
-                                    }
-                                }
-                            }
-                            .frame(height: 14)
-
-                            Text("Time (min:sec)")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .center)
-                        }
-                        // Spacer matching legend width so time axis aligns under the image
-                        Color.clear.frame(width: legendWidth + 6)
-                    }
-                }
+                let label = context.resolve(
+                    Text("Detected cutoff \(SpectrogramCutoff.text(cutoffHz))")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Self.cutoffColour)
+                )
+                let text = label.measure(in: size)
+                // Above the line, where a cutoff leaves silence, unless there
+                // is no room.
+                let top = y >= text.height + 10 ? y - text.height - 8 : y + 6
+                let box = CGRect(x: size.width - text.width - 18, y: top, width: text.width + 12, height: text.height + 4)
+                context.fill(Path(roundedRect: box, cornerRadius: 4), with: .color(.black.opacity(0.7)))
+                context.draw(label, at: CGPoint(x: box.midX, y: box.midY))
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .allowsHitTesting(false)
     }
+}
 
-    private func formatTimestamp(_ seconds: Double) -> String {
-        let total = max(0, Int(seconds.rounded()))
-        let minutes = total / 60
-        let remainder = total % 60
-        return String(format: "%d:%02d", minutes, remainder)
-    }
+/// Time, frequency and level under the pointer. Its own view, so moving the
+/// pointer redraws nothing else.
+private struct SpectrogramReadout: View {
+    let axes: SpectrogramAxes
+    let plot: SpectrogramPlot
+    @State private var pointer: CGPoint?
 
-    private var nyquistHz: Double { Double(presentation.reportedSampleRateHz) / 2.0 }
-
-    private var activeImage: NSImage { logScale ? presentation.logImage : presentation.linearImage }
-
-    /// Linear ticks at 2 kHz steps from 0 up to Nyquist
-    private var linearFreqTicks: [Double] {
-        stride(from: 0.0, through: nyquistHz, by: 2000.0).map { $0 }
-    }
-
-    private var activeFreqTicks: [Double] {
-        logScale ? logFreqTicks.filter { $0 <= nyquistHz } : linearFreqTicks
-    }
-
-    private func yTickPosition(freqHz: Double, height: CGFloat) -> CGFloat {
-        if logScale {
-            let logFrac = log(max(freqHz, minFreqHz) / minFreqHz) / log(nyquistHz / minFreqHz)
-            let frac = 1.0 - logFrac
-            return (height * CGFloat(max(0.0, min(1.0, frac)))).rounded()
-        } else {
-            let frac = 1.0 - freqHz / nyquistHz
-            return (height * CGFloat(max(0.0, min(1.0, frac)))).rounded()
+    var body: some View {
+        GeometryReader { proxy in
+            Color.clear
+                .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    if case .active(let location) = phase { pointer = location } else { pointer = nil }
+                }
+                .overlay(alignment: .topLeading) {
+                    if let pointer {
+                        crosshair(at: pointer, size: proxy.size)
+                    }
+                }
         }
     }
 
-    private func formatFreqLabel(_ hz: Double) -> String {
-        hz >= 1_000 ? "\(Int(hz / 1_000)) kHz" : "\(Int(hz)) Hz"
+    private func crosshair(at point: CGPoint, size: CGSize) -> some View {
+        let x = point.x / size.width
+        let y = point.y / size.height
+        let level = plot.decibels(x: x, y: y)
+        let text = [
+            SpectrogramAxes.timeText(x * axes.durationSeconds, tenths: true),
+            SpectrogramAxes.frequencyText((axes.hz(fraction: y) / 10).rounded() * 10),
+            SpectrogramAxes.levelText(level),
+        ].joined(separator: "   ")
+        return Canvas { context, size in
+            var lines = Path()
+            lines.move(to: CGPoint(x: point.x, y: 0))
+            lines.addLine(to: CGPoint(x: point.x, y: size.height))
+            lines.move(to: CGPoint(x: 0, y: point.y))
+            lines.addLine(to: CGPoint(x: size.width, y: point.y))
+            context.stroke(lines, with: .color(.white.opacity(0.35)), lineWidth: 1)
+            let label = context.resolve(
+                Text(text).font(.system(size: 11, weight: .medium).monospacedDigit()).foregroundStyle(.white)
+            )
+            let measured = label.measure(in: size)
+            // Beside the pointer, flipping before it would leave the plot.
+            let width = measured.width + 14
+            let height = measured.height + 8
+            let box = CGRect(
+                x: point.x + 14 + width <= size.width ? point.x + 14 : max(0, point.x - 14 - width),
+                y: point.y + 14 + height <= size.height ? point.y + 14 : max(0, point.y - 14 - height),
+                width: width, height: height
+            )
+            context.fill(Path(roundedRect: box, cornerRadius: 5), with: .color(.black.opacity(0.8)))
+            context.draw(label, at: CGPoint(x: box.midX, y: box.midY))
+        }
+        .allowsHitTesting(false)
     }
+}
 
-    // Gradient stops match colourMap, reversed so top = 0 dB (white) and bottom = -120 dB (black)
-    private let dbGradientStops: [Gradient.Stop] = [
-        .init(color: .white,                                          location: 0.000), // 0 dB
-        .init(color: Color(red: 1,       green: 1,     blue: 0),     location: 0.222), // yellow
-        .init(color: Color(red: 1,       green: 100/255, blue: 0),   location: 0.444), // orange
-        .init(color: Color(red: 88/255,  green: 0,     blue: 88/255), location: 0.667), // dark purple
-        .init(color: .black,                                          location: 1.000), // -120 dB
-    ]
+/// Frequency, time and level labels around the plot.
+private struct SpectrogramAxisLabels: View {
+    let axes: SpectrogramAxes
+    let plotFrame: CGRect
 
-    private var dbLegendView: some View {
-        Color.clear
-            .overlay {
-                GeometryReader { geo in
-                    ZStack(alignment: .topLeading) {
-                        // Colour gradient bar
-                        LinearGradient(stops: dbGradientStops, startPoint: .top, endPoint: .bottom)
-                            .frame(width: 10, height: geo.size.height)
-                            .clipShape(RoundedRectangle(cornerRadius: 2))
-                            .position(x: 5, y: geo.size.height / 2)
-
-                        // Tick marks on right edge of bar
-                        Path { path in
-                            for db in stride(from: 0.0, through: -120.0, by: -20.0) {
-                                let y = (-db / 120.0) * geo.size.height
-                                path.move(to: CGPoint(x: 10, y: y))
-                                path.addLine(to: CGPoint(x: 14, y: y))
-                            }
-                        }
-                        .stroke(axisStroke, lineWidth: 1)
-
-                        // dB labels
-                        ForEach(stride(from: 0.0, through: -120.0, by: -20.0).map { $0 }, id: \.self) { db in
-                            let y = ((-db / 120.0) * geo.size.height).rounded()
-                            Text(db == 0 ? "0 dB" : "\(Int(db))")
-                                .font(.system(size: 8))
-                                .foregroundStyle(.secondary)
-                                .frame(width: legendWidth - 17, alignment: .leading)
-                                .position(x: 17 + (legendWidth - 17) / 2, y: y)
-                        }
-                    }
-                }
+    var body: some View {
+        Canvas { context, size in
+            func label(_ text: String, at point: CGPoint, anchor: UnitPoint) {
+                context.draw(
+                    Text(text).font(.system(size: 11).monospacedDigit()).foregroundStyle(.white.opacity(0.8)),
+                    at: point, anchor: anchor
+                )
             }
-    }
+            var ticks = Path()
+            func tick(from start: CGPoint, dx: Double, dy: Double) {
+                ticks.move(to: start)
+                ticks.addLine(to: CGPoint(x: start.x + dx, y: start.y + dy))
+            }
 
-    private func xTickPosition(index: Int, width: CGFloat) -> CGFloat {
-        let divisor = CGFloat(max(xTickCount - 1, 1))
-        return (width * CGFloat(index) / divisor).rounded()
+            for hz in axes.frequencyTicks(height: plotFrame.height) {
+                let y = plotFrame.minY + axes.fraction(hz: hz) * plotFrame.height
+                tick(from: CGPoint(x: plotFrame.minX - 1, y: y), dx: -5, dy: 0)
+                label(SpectrogramAxes.frequencyText(hz), at: CGPoint(x: plotFrame.minX - 10, y: y), anchor: .trailing)
+            }
+
+            let times = axes.timeTicks(width: plotFrame.width)
+            let usesTenths = times.count > 1 && times[1] < 1
+            for time in times {
+                let x = plotFrame.minX + (axes.durationSeconds > 0 ? time / axes.durationSeconds : 0) * plotFrame.width
+                tick(from: CGPoint(x: x, y: plotFrame.maxY + 1), dx: 0, dy: 5)
+                label(
+                    SpectrogramAxes.timeText(time, tenths: usesTenths),
+                    at: CGPoint(x: x, y: plotFrame.maxY + 9), anchor: .top
+                )
+            }
+
+            let bar = CGRect(x: plotFrame.maxX + 14, y: plotFrame.minY, width: 10, height: plotFrame.height)
+            context.fill(Path(bar), with: .linearGradient(
+                Gradient(colors: SpectrogramRenderer.legendColours),
+                startPoint: CGPoint(x: bar.midX, y: bar.maxY), endPoint: CGPoint(x: bar.midX, y: bar.minY)
+            ))
+            let step = plotFrame.height >= 480 ? 10.0 : 20.0
+            for level in stride(from: 0, through: SpectrogramRenderer.rangeDB, by: step) {
+                let y = bar.minY + level / SpectrogramRenderer.rangeDB * bar.height
+                tick(from: CGPoint(x: bar.maxX + 1, y: y), dx: 4, dy: 0)
+                label(level == 0 ? "0 dBFS" : "−\(Int(level))", at: CGPoint(x: bar.maxX + 9, y: y), anchor: .leading)
+            }
+            context.stroke(ticks, with: .color(.white.opacity(0.5)), lineWidth: 1)
+        }
+        .allowsHitTesting(false)
     }
 }
 
@@ -837,6 +959,8 @@ final class SpectrogramWindowManager: NSObject, NSWindowDelegate {
     static let shared = SpectrogramWindowManager()
     private var controllersByFilePath: [String: NSWindowController] = [:]
     private var filePathByWindowID: [ObjectIdentifier: String] = [:]
+    /// Where the next window goes, so each one leaves the last one's title visible.
+    private var nextTopLeft: NSPoint?
 
     /// Brings an open window for the file forward. False when there is none.
     func showExisting(for fileURL: URL) -> Bool {
@@ -846,23 +970,33 @@ final class SpectrogramWindowManager: NSObject, NSWindowDelegate {
         return true
     }
 
-    func present(_ presentation: SpectrogramPresentation) {
+    func present(_ presentation: SpectrogramPresentation, cutoff: AnyPublisher<SpectrogramCutoff, Never>) {
         if showExisting(for: presentation.fileURL) { return }
         let filePath = presentation.fileURL.standardizedFileURL.path
 
-        let rootView = SpectrogramDetailView(presentation: presentation)
+        let rootView = SpectrogramDetailView(presentation: presentation, cutoffUpdates: cutoff)
         let host = NSHostingController(rootView: rootView)
+        host.sceneBridgingOptions = [.toolbars]
+        // Otherwise the controller replaces the minimum size set below.
+        host.sizingOptions = []
         let window = NSWindow(contentViewController: host)
-        window.title = "Spectrogram"
+        window.title = presentation.fileURL.lastPathComponent
+        window.subtitle = presentation.subtitle
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
-        window.setContentSize(NSSize(width: 960, height: 560))
-        window.minSize = NSSize(width: 700, height: 380)
+        window.toolbarStyle = .unified
+        // The plot is dark whatever the system appearance, as images and video
+        // are shown, so faint high frequencies stay visible.
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.backgroundColor = .black
+        window.setContentSize(NSSize(width: 1_080, height: 620))
+        window.contentMinSize = NSSize(width: 640, height: 340)
         window.isReleasedWhenClosed = false
         window.delegate = self
         let controller = NSWindowController(window: window)
         controllersByFilePath[filePath] = controller
         filePathByWindowID[ObjectIdentifier(window)] = filePath
-        window.center()
+        if nextTopLeft == nil { window.center() }
+        nextTopLeft = window.cascadeTopLeft(from: nextTopLeft ?? NSPoint(x: window.frame.minX, y: window.frame.maxY))
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -873,13 +1007,17 @@ final class SpectrogramWindowManager: NSObject, NSWindowDelegate {
         guard let filePath = filePathByWindowID[windowID] else { return }
         controllersByFilePath[filePath] = nil
         filePathByWindowID[windowID] = nil
+        if controllersByFilePath.isEmpty { nextTopLeft = nil }
     }
 }
 
 nonisolated enum SpectrogramRenderer {
     static let fftLength = 2048
     static let hopLength = 512
-    static let maxDisplayHeight = 320
+    /// One row per frequency bin on the linear scale.
+    static let maxDisplayHeight = 1024
+    /// Levels from this far below full scale up to full scale are drawn.
+    static let rangeDB = 120.0
     /// Upper bound on image width. Longer inputs merge consecutive FFT frames
     /// into one display column, so image memory no longer grows with duration.
     static let maxDisplayColumns = 4096
@@ -915,28 +1053,29 @@ nonisolated enum SpectrogramRenderer {
 
         var hannWindow = [Float](repeating: 0, count: fftLength)
         vDSP_hann_window(&hannWindow, vDSP_Length(fftLength), Int32(vDSP_HANN_NORM))
+        // The packed real FFT returns twice the transform, so a full-scale sine
+        // peaks at the sum of the window.
+        let fullScale = vDSP.sum(hannWindow)
         let log2n = vDSP_Length(log2(Double(fftLength)))
         guard let fft = vDSP.FFT(log2n: log2n, radix: .radix2, ofType: DSPSplitComplex.self) else {
             throw SpectrogramError.fftSetupFailed
         }
 
-        // Row → FFT bin lookups for both frequency scales. Row 0 is the top of
-        // the image, so the highest frequency comes first.
         let nyquistHz = Double(sampleRate) / 2.0
-        let minFreqHz = 20.0
-        let logMin = log(minFreqHz)
-        let logMax = log(nyquistHz)
-        let rowSpan = Double(max(displayHeight - 1, 1))
-        let logBins: [Int] = (0..<displayHeight).map { y in
-            let freqHz = exp(logMin + (logMax - logMin) * (1 - Double(y) / rowSpan))
-            return max(0, min(freqBins - 1, Int((freqHz / nyquistHz * Double(freqBins - 1)).rounded())))
+        func rows(_ scale: SpectrogramScale) -> [RowSource] {
+            let axes = SpectrogramAxes(scale: scale, nyquistHz: nyquistHz, durationSeconds: 0)
+            return (0..<displayHeight).map { row in
+                func bin(_ edge: Int) -> Double {
+                    axes.hz(fraction: Double(edge) / Double(displayHeight)) / nyquistHz * Double(freqBins)
+                }
+                return RowSource(from: bin(row + 1), to: bin(row), binCount: freqBins)
+            }
         }
-        let linearBins: [Int] = (0..<displayHeight).map { y in
-            max(0, min(freqBins - 1, Int(((1 - Double(y) / rowSpan) * Double(freqBins - 1)).rounded())))
-        }
+        let logRows = rows(.logarithmic)
+        let linearRows = rows(.linear)
 
-        let logPixels = try PixelBuffer(width: columns, height: displayHeight)
-        let linearPixels = try PixelBuffer(width: columns, height: displayHeight)
+        let logPixels = PixelBuffer(width: columns, height: displayHeight)
+        let linearPixels = PixelBuffer(width: columns, height: displayHeight)
 
         var samples = [Float]()
         samples.reserveCapacity(fftLength + Int(decodeChunkFrames))
@@ -955,10 +1094,10 @@ nonisolated enum SpectrogramRenderer {
 
         func flushColumn() {
             guard currentColumn >= 0 else { return }
-            normalise(peak: columnPeak, into: &intensities)
-            for y in 0..<displayHeight {
-                logPixels.set(x: currentColumn, y: y, intensity: intensities[logBins[y]])
-                linearPixels.set(x: currentColumn, y: y, intensity: intensities[linearBins[y]])
+            normalise(peak: columnPeak, fullScale: fullScale, into: &intensities)
+            intensities.withUnsafeBufferPointer { bins in
+                logPixels.setColumn(currentColumn, rows: logRows, bins: bins)
+                linearPixels.setColumn(currentColumn, rows: linearRows, bins: bins)
             }
             lastWrittenColumn = currentColumn
         }
@@ -1016,20 +1155,20 @@ nonisolated enum SpectrogramRenderer {
         // empty; crop them rather than draw a blank band.
         let width = lastWrittenColumn + 1
         return SpectrogramRenderOutput(
-            logImage: try logPixels.makeImage(width: width),
-            linearImage: try linearPixels.makeImage(width: width),
+            logPlot: try logPixels.makePlot(width: width),
+            linearPlot: try linearPixels.makePlot(width: width),
             sampleRateHz: sampleRate,
+            channelCount: Int(format.channelCount),
             durationSeconds: Double(framesRead) / Double(sampleRate)
         )
     }
 
     /// Converts per-bin peak magnitudes to 0…1 display intensity over −120…0 dBFS.
-    /// The reference is the peak magnitude of a full-scale sine through a Hann
-    /// window, N/4 (N = fftLength), so 0 dBFS maps to white.
-    private static func normalise(peak: [Float], into intensities: inout [Float]) {
+    /// `fullScale` is the peak magnitude of a full-scale sine.
+    private static func normalise(peak: [Float], fullScale: Float, into intensities: inout [Float]) {
         var floor: Float = 1.0e-12
-        var reference = Float(fftLength / 4)
-        var scale: Float = 1.0 / 120.0
+        var reference = fullScale
+        var scale = Float(1 / rangeDB)
         var offset: Float = 1.0
         var low: Float = 0
         var high: Float = 1
@@ -1069,98 +1208,136 @@ nonisolated enum SpectrogramRenderer {
         }
     }
 
-    /// One RGBA image's pixels. The bytes are handed to Core Graphics without a
-    /// copy, so each finished image owns the only full-size buffer.
+    /// The part of the spectrum one row shows. Where a row covers whole bins it
+    /// takes the loudest, so narrow peaks survive; where bins are wider than
+    /// rows it blends its two neighbours, so low frequencies are not blocky.
+    private struct RowSource {
+        let first: Int
+        let last: Int
+        /// How far to blend from `first` to `last`; nil takes the maximum.
+        let blend: Float?
+
+        init(from low: Double, to high: Double, binCount: Int) {
+            let top = binCount - 1
+            if high - low > 0.999_999 {
+                first = min(top, max(0, Int(low.rounded())))
+                last = min(top, max(first, Int(high.rounded()) - 1))
+                blend = nil
+            } else {
+                let centre = min(Double(top), max(0, (low + high) / 2))
+                first = Int(centre)
+                last = min(top, first + 1)
+                blend = Float(centre - Double(first))
+            }
+        }
+    }
+
+    /// One image's levels, a byte per pixel. The palette turns them into colour
+    /// when drawn, so an image needs a quarter of the memory of an RGBA one.
     private final class PixelBuffer {
-        private let data: NSMutableData
-        private let bytes: UnsafeMutablePointer<UInt8>
+        private var bytes: [UInt8]
         private let capacityWidth: Int
         private let height: Int
 
-        init(width: Int, height: Int) throws {
-            guard let data = NSMutableData(length: width * height * 4) else {
-                throw SpectrogramError.imageCreationFailed
-            }
-            self.data = data
-            self.bytes = data.mutableBytes.assumingMemoryBound(to: UInt8.self)
-            self.capacityWidth = width
+        init(width: Int, height: Int) {
+            bytes = [UInt8](repeating: 0, count: width * height)
+            capacityWidth = width
             self.height = height
         }
 
-        func set(x: Int, y: Int, intensity value: Float) {
-            let colour = SpectrogramRenderer.colourMap(value)
-            let offset = ((y * capacityWidth) + x) * 4
-            // Alpha fades near-silence to transparent; fully opaque at value >= 0.1 (≈ −108 dBFS).
-            let alpha = min(1.0, value * 10.0)
-            // Premultiply RGB by alpha for correct compositing.
-            bytes[offset] = UInt8((Float(colour.r) * alpha).rounded())
-            bytes[offset + 1] = UInt8((Float(colour.g) * alpha).rounded())
-            bytes[offset + 2] = UInt8((Float(colour.b) * alpha).rounded())
-            bytes[offset + 3] = UInt8((alpha * 255.0).rounded())
+        func setColumn(_ column: Int, rows: [RowSource], bins: UnsafeBufferPointer<Float>) {
+            bytes.withUnsafeMutableBufferPointer { bytes in
+                var offset = column
+                for row in rows {
+                    var value = bins[row.first]
+                    if let blend = row.blend {
+                        value += (bins[row.last] - value) * blend
+                    } else if row.last > row.first {
+                        for bin in (row.first + 1)...row.last { value = max(value, bins[bin]) }
+                    }
+                    // A float file can hold samples that are not numbers; they
+                    // draw as silence.
+                    bytes[offset] = value > 0 ? UInt8((min(1, value) * 255).rounded()) : 0
+                    offset += capacityWidth
+                }
+            }
         }
 
-        func makeImage(width: Int) throws -> NSImage {
-            if width < capacityWidth {
-                // Compact rows in place to the cropped stride.
-                for y in 1..<height {
-                    memmove(bytes + (y * width * 4), bytes + (y * capacityWidth * 4), width * 4)
+        func makePlot(width: Int) throws -> SpectrogramPlot {
+            var levels = Data(capacity: width * height)
+            bytes.withUnsafeBufferPointer { bytes in
+                for row in 0..<height {
+                    let start = row * capacityWidth
+                    levels.append(UnsafeBufferPointer(rebasing: bytes[start..<(start + width)]))
                 }
-                data.length = width * height * 4
             }
-            guard let provider = CGDataProvider(data: data as CFData) else { throw SpectrogramError.imageCreationFailed }
             guard
+                let provider = CGDataProvider(data: levels as CFData),
+                let sRGB = CGColorSpace(name: CGColorSpace.sRGB),
+                let space = CGColorSpace(indexedBaseSpace: sRGB, last: 255, colorTable: palette),
                 let cgImage = CGImage(
                     width: width,
                     height: height,
                     bitsPerComponent: 8,
-                    bitsPerPixel: 32,
-                    bytesPerRow: width * 4,
-                    space: CGColorSpaceCreateDeviceRGB(),
-                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                    bitsPerPixel: 8,
+                    bytesPerRow: width,
+                    space: space,
+                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
                     provider: provider,
                     decode: nil,
-                    shouldInterpolate: false,
+                    shouldInterpolate: true,
                     intent: .defaultIntent
                 )
             else {
                 throw SpectrogramError.imageCreationFailed
             }
-            return NSImage(cgImage: cgImage, size: NSSize(width: width, height: height))
+            return SpectrogramPlot(
+                image: NSImage(cgImage: cgImage, size: NSSize(width: width, height: height)),
+                levels: levels, width: width, height: height
+            )
         }
     }
 
-    // Heat palette: black (-120 dB) → dark purple → orange → yellow → white (0 dB)
-    private static let colourStops: [(pos: Float, r: Float, g: Float, b: Float)] = [
-        (0.000,   0,   0,   0),   // black
-        (0.333,  88,   0,  88),   // dark purple
-        (0.556, 255, 100,   0),   // orange
-        (0.778, 255, 255,   0),   // yellow
-        (1.000, 255, 255, 255),   // white
-    ]
-
-    fileprivate static func colourMap(_ value: Float) -> (r: UInt8, g: UInt8, b: UInt8) {
-        let v = max(0.0, min(1.0, value))
-        let stops = colourStops
-        var lo = stops[0]
-        var hi = stops[stops.count - 1]
-        for i in 0..<(stops.count - 1) where v >= stops[i].pos && v <= stops[i + 1].pos {
-            lo = stops[i]; hi = stops[i + 1]
-            break
+    /// Colours for levels 0…255 as RGB triples. Lightness rises evenly with
+    /// level in a perceptual space (Oklab) while the hue turns from violet
+    /// through red to yellow, so brightness alone tells the level.
+    static let palette: [UInt8] = (0...255).flatMap { level -> [UInt8] in
+        let t = Double(level) / 255
+        let lightness = 0.98 * pow(t, 0.9)
+        let hue = (285 + 180 * t) * .pi / 180
+        let chroma = 0.21 * sin(.pi * pow(t, 0.8))
+        let a = chroma * cos(hue)
+        let b = chroma * sin(hue)
+        let l = pow(lightness + 0.3963377774 * a + 0.2158037573 * b, 3)
+        let m = pow(lightness - 0.1055613458 * a - 0.0638541728 * b, 3)
+        let s = pow(lightness - 0.0894841775 * a - 1.2914855480 * b, 3)
+        return [
+            4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+            -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+            -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
+        ].map { linear in
+            let value = min(1, max(0, linear))
+            let encoded = value <= 0.0031308 ? 12.92 * value : 1.055 * pow(value, 1 / 2.4) - 0.055
+            return UInt8((encoded * 255).rounded())
         }
-        let range = hi.pos - lo.pos
-        let t = range > 0 ? (v - lo.pos) / range : 0
-        return (
-            UInt8((lo.r + t * (hi.r - lo.r)).rounded()),
-            UInt8((lo.g + t * (hi.g - lo.g)).rounded()),
-            UInt8((lo.b + t * (hi.b - lo.b)).rounded())
+    }
+
+    /// The palette from quietest to loudest, for the legend.
+    static let legendColours: [Color] = stride(from: 0, through: 255, by: 15).map { level in
+        Color(
+            .sRGB,
+            red: Double(palette[level * 3]) / 255,
+            green: Double(palette[level * 3 + 1]) / 255,
+            blue: Double(palette[level * 3 + 2]) / 255
         )
     }
 }
 
 struct SpectrogramRenderOutput {
-    let logImage: NSImage
-    let linearImage: NSImage
+    let logPlot: SpectrogramPlot
+    let linearPlot: SpectrogramPlot
     let sampleRateHz: Int
+    let channelCount: Int
     let durationSeconds: Double
 }
 
@@ -1811,19 +1988,23 @@ final class ValidationViewModel: ObservableObject {
             let renderOutput = try await Task.detached(priority: .userInitiated) {
                 try SpectrogramRenderer.render(fileURL: url)
             }.value
-            let metadata = metadata(for: url)
-            let cutoffHz = results.first(where: { $0.fileURL == url })?.cutoffHz
+            let formatText = results.first { $0.fileURL == url }?.formatText ?? metadata(for: url).displayFormat
             let presentation = SpectrogramPresentation(
                 fileURL: url,
-                logImage: renderOutput.logImage,
-                linearImage: renderOutput.linearImage,
-                fileType: metadata.displayFormat,
-                reportedBitrate: metadata.reportedBitrate,
-                reportedSampleRateHz: renderOutput.sampleRateHz,
-                durationSeconds: renderOutput.durationSeconds,
-                cutoffHz: cutoffHz
+                logPlot: renderOutput.logPlot,
+                linearPlot: renderOutput.linearPlot,
+                formatText: formatText,
+                sampleRateHz: renderOutput.sampleRateHz,
+                channelCount: renderOutput.channelCount,
+                durationSeconds: renderOutput.durationSeconds
             )
-            SpectrogramWindowManager.shared.present(presentation)
+            // Follows the file's row, and keeps the last value once it is gone.
+            let cutoff = $results
+                .compactMap { rows in rows.first { $0.fileURL == url } }
+                .map { SpectrogramCutoff(outcome: $0.outcome, isAnalysed: $0.analysis != nil, cutoffHz: $0.cutoffHz) }
+                .removeDuplicates()
+                .eraseToAnyPublisher()
+            SpectrogramWindowManager.shared.present(presentation, cutoff: cutoff)
         } catch {
             failure = .failed(fileName: url.lastPathComponent, message: error.localizedDescription)
         }
