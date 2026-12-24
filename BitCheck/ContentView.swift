@@ -47,12 +47,6 @@ struct ContentView: View {
             StatusBar(viewModel: viewModel)
         }
         .navigationTitle("Bit Check")
-        .searchable(
-            text: $viewModel.filter.searchText,
-            isPresented: $viewModel.isSearchPresented,
-            placement: .toolbar,
-            prompt: "Search files and folders"
-        )
         .focusedSceneObject(viewModel)
         .onChange(of: undoManager, initial: true) { viewModel.undoManager = undoManager }
         .focusedSceneValue(\.showsInspector, $showsInspector)
@@ -62,30 +56,43 @@ struct ContentView: View {
                 showSpectrogram: { url in viewModel.showSpectrogram(for: url) },
                 showInFinder: { url in viewModel.showInFinder([url]) }
             )
-            .inspectorColumnWidth(min: 270, ideal: 320, max: 460)
+            // With the window's minimum width, leaves room for every toolbar item.
+            .inspectorColumnWidth(min: 270, ideal: 320, max: 380)
+            // Declared by the inspector so the button keeps to the window's corner,
+            // in the same place whether the pane is open or not.
+            .toolbar {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Spacer()
+                    Button(showsInspector ? "Hide Inspector" : "Show Inspector", systemImage: "info.circle") {
+                        showsInspector.toggle()
+                    }
+                    .help(showsInspector ? "Hide the inspector" : "Show details for the selected file")
+                }
+            }
         }
         .toolbar {
-            // The window shows no title, so the list's own controls lead.
-            ToolbarItemGroup(placement: .navigation) {
-                Button("Add Files", systemImage: "plus") {
+            // Fill the list and analyse it on the left; look closer and narrow
+            // the list down on the right. Everything else is in the menu bar.
+            ToolbarItem(placement: .navigation) {
+                Button("Add", systemImage: "plus") {
                     viewModel.pickFiles()
                 }
+                .help("Add audio files or folders")
                 .disabled(!viewModel.canChangeQueue)
-
-                Button("Add Folder", systemImage: "folder.badge.plus") {
-                    viewModel.pickFolder()
-                }
-                .disabled(!viewModel.canChangeQueue)
-
-                Button("Clear List", systemImage: "text.badge.xmark") {
-                    viewModel.clearQueue()
-                }
-                .help("Remove every file from the list. The files themselves are not touched.")
-                .disabled(viewModel.queuedFiles.isEmpty || !viewModel.canChangeQueue)
+            }
+            ToolbarItem(placement: .navigation) {
+                AnalyseControl(viewModel: viewModel)
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
                 Spacer()
+                Button("Spectrogram", systemImage: "waveform") {
+                    viewModel.showSelectedSpectrogram()
+                }
+                .labelStyle(.titleAndIcon)
+                .help("Show the spectrogram of the selected file")
+                .disabled(!viewModel.canShowSpectrogram)
+
                 Menu {
                     FilterPickers(filter: $viewModel.filter)
                     Divider()
@@ -101,47 +108,18 @@ struct ContentView: View {
                 }
                 .help("Show only files with a chosen verdict or integrity result")
                 .accessibilityValue(viewModel.filter.categoryDescription)
-
-                Menu("Training", systemImage: "wrench.and.screwdriver") {
-                    Toggle("Training Mode", isOn: $viewModel.trainingModeEnabled)
-                    Button("Export Training CSV") {
-                        viewModel.exportTrainingCSV()
-                    }
-                    .disabled(viewModel.trainingSamples.isEmpty || viewModel.isRunning)
-                }
-
-                Menu("Options", systemImage: "slider.horizontal.3") {
-                    Toggle("Full-stream technical checks", isOn: $viewModel.deepAnalysisEnabled)
-                    Divider()
-                    Button("Analyse All Again") { viewModel.analyseAllAgain() }
-                        .disabled(viewModel.queuedFiles.isEmpty || !viewModel.canChangeQueue)
-                }
-                .disabled(viewModel.isRunning)
-
-                if viewModel.isRunning || viewModel.isImporting {
-                    Button("Cancel", systemImage: "stop.fill", role: .cancel) {
-                        viewModel.cancelWork()
-                    }
-                    .labelStyle(.titleAndIcon)
-                    .disabled(viewModel.isCancelling)
-                } else {
-                    Button("Analyse", systemImage: "play.fill") {
-                        viewModel.startValidation()
-                    }
-                    .labelStyle(.titleAndIcon)
-                    .buttonStyle(.borderedProminent)
-                    .help(
-                        viewModel.hasUnfinishedFiles || viewModel.queuedFiles.isEmpty
-                            ? "Analyse the files that have no result yet"
-                            : "Every file has a result. Use Analyse Selected or Analyse All Again to repeat."
-                    )
-                    .disabled(!viewModel.hasUnfinishedFiles)
-                }
-
-                Button(showsInspector ? "Hide Inspector" : "Show Inspector", systemImage: "sidebar.trailing") {
-                    showsInspector.toggle()
-                }
-                .help(showsInspector ? "Hide the inspector" : "Show details for the selected file")
+                .disabled(viewModel.queuedFiles.isEmpty)
+            }
+            ToolbarItem(placement: .primaryAction) {
+                SearchField(
+                    text: $viewModel.filter.searchText,
+                    isFocusRequested: $viewModel.isSearchPresented,
+                    prompt: "Search"
+                )
+                // Fixed, and narrow enough for the smallest list: the toolbar hides
+                // a field that does not fit and overlaps one that changes width.
+                .frame(width: 150)
+                .help("Search file and folder names")
             }
         }
     }
@@ -152,11 +130,8 @@ struct ContentView: View {
         } description: {
             Text("Drop audio files or folders here to check whether their quality matches their format.")
         } actions: {
-            HStack {
-                Button("Add Files…") { viewModel.pickFiles() }
-                Button("Add Folder…") { viewModel.pickFolder() }
-            }
-            .disabled(!viewModel.canChangeQueue)
+            Button("Add Files or Folders…") { viewModel.pickFiles() }
+                .disabled(!viewModel.canChangeQueue)
         }
     }
 
@@ -287,6 +262,98 @@ struct ContentView: View {
                 }
             }
         }
+    }
+}
+
+/// The system's search field as an ordinary toolbar item. `searchable` always
+/// puts its field last, over the inspector, but search belongs to the list and
+/// the corner to the inspector's button.
+private struct SearchField: NSViewRepresentable {
+    @Binding var text: String
+    /// Set to move the keyboard to the field; cleared once it has moved.
+    @Binding var isFocusRequested: Bool
+    let prompt: String
+
+    func makeNSView(context: Context) -> NSSearchField {
+        let field = NSSearchField()
+        field.placeholderString = prompt
+        field.setAccessibilityLabel("Search files and folders")
+        field.delegate = context.coordinator
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return field
+    }
+
+    func updateNSView(_ field: NSSearchField, context: Context) {
+        context.coordinator.text = $text
+        if field.stringValue != text { field.stringValue = text }
+        guard isFocusRequested else { return }
+        // After this update, which must not change state itself.
+        Task { @MainActor in
+            field.window?.makeFirstResponder(field)
+            isFocusRequested = false
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+
+    final class Coordinator: NSObject, NSSearchFieldDelegate {
+        var text: Binding<String>
+
+        init(text: Binding<String>) { self.text = text }
+
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSSearchField else { return }
+            text.wrappedValue = field.stringValue
+        }
+    }
+}
+
+/// Starts or stops work. While files are waiting, a click analyses them and the
+/// arrow offers the rest; once every file has a result, a click opens the menu.
+private struct AnalyseControl: View {
+    @ObservedObject var viewModel: ValidationViewModel
+
+    var body: some View {
+        if viewModel.isRunning || viewModel.isImporting {
+            Button("Cancel", systemImage: "stop.fill", role: .cancel) {
+                viewModel.cancelWork()
+            }
+            .labelStyle(.titleAndIcon)
+            .help(viewModel.isImporting ? "Stop adding files" : "Stop, and keep every finished result")
+            .disabled(viewModel.isCancelling)
+        } else if viewModel.hasUnfinishedFiles {
+            Menu {
+                moreActions
+            } label: {
+                label
+            } primaryAction: {
+                viewModel.startValidation()
+            }
+            .labelStyle(.titleAndIcon)
+            .help("Analyse the files that have no result yet")
+        } else {
+            Menu {
+                moreActions
+            } label: {
+                label
+            }
+            .labelStyle(.titleAndIcon)
+            .help(viewModel.queuedFiles.isEmpty ? "Add files to analyse them" : "Every file has a result")
+            .disabled(viewModel.queuedFiles.isEmpty || !viewModel.canChangeQueue)
+        }
+    }
+
+    private var label: some View { Label("Analyse", systemImage: "play.fill") }
+
+    /// Repeating an analysis and choosing its depth.
+    @ViewBuilder private var moreActions: some View {
+        Button("Analyse Selected") { viewModel.analyseSelected() }
+            .disabled(!viewModel.canChangeQueue || viewModel.selectedResults.isEmpty)
+        Button("Analyse All Again") { viewModel.analyseAllAgain() }
+            .disabled(!viewModel.canChangeQueue || viewModel.queuedFiles.isEmpty)
+        Divider()
+        Toggle("Full-Stream Technical Checks", isOn: $viewModel.deepAnalysisEnabled)
     }
 }
 
@@ -442,7 +509,7 @@ private struct ResultInspectorView: View {
         } else if results.isEmpty {
             ContentUnavailableView(
                 "No Selection",
-                systemImage: "sidebar.trailing",
+                systemImage: "info.circle",
                 description: Text("Select a file to see its details.")
             )
         } else {
@@ -1548,23 +1615,16 @@ final class ValidationViewModel: ObservableObject {
 
     func pickFiles() {
         let panel = NSOpenPanel()
-        panel.canChooseDirectories = false
+        panel.canChooseDirectories = true
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = true
-        panel.allowedContentTypes = [.audio]
+        // The types also decide which folders and drives can be chosen.
+        panel.allowedContentTypes = [.audio, .folder, .volume]
+        panel.prompt = "Add"
+        panel.message = "Choose audio files, or folders to add everything inside them."
 
         guard panel.runModal() == .OK else { return }
         enqueue(urls: panel.urls)
-    }
-
-    func pickFolder() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-
-        guard panel.runModal() == .OK, let folder = panel.url else { return }
-        enqueue(urls: [folder])
     }
 
     func handleDrop(providers: [NSItemProvider]) {
