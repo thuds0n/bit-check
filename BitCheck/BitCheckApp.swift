@@ -34,6 +34,10 @@ private struct BitCheckCommands: Commands {
                 .keyboardShortcut(.delete, modifiers: [.command, .option])
                 .disabled(!canChangeQueue || !hasFiles)
             Divider()
+            Button("Export Results…") { viewModel?.exportResults() }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(viewModel?.canExportResults != true)
+            Divider()
             Button("View Spectrogram") { viewModel?.showSelectedSpectrogram() }
                 .keyboardShortcut("y")
                 .disabled(viewModel?.canShowSpectrogram != true)

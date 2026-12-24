@@ -2365,6 +2365,163 @@ struct BitCheckTests {
         #expect(viewModel.copyText(for: []).isEmpty)
     }
 
+    /// Reads quoted CSV back into rows, as a spreadsheet would.
+    private func parseCSV(_ data: Data) throws -> [[String]] {
+        #expect(data.starts(with: [0xEF, 0xBB, 0xBF]))
+        let text = try #require(String(data: data.dropFirst(3), encoding: .utf8))
+        var rows: [[String]] = []
+        var row: [String] = []
+        var cell = String.UnicodeScalarView()
+        var isQuoted = false
+        let scalars = Array(text.unicodeScalars)
+        var index = 0
+        while index < scalars.count {
+            let scalar = scalars[index]
+            let next = index + 1 < scalars.count ? scalars[index + 1] : nil
+            index += 1
+            switch scalar {
+            case "\"" where isQuoted && next == "\"":
+                cell.append(scalar)
+                index += 1
+            case "\"": isQuoted.toggle()
+            case _ where isQuoted: cell.append(scalar)
+            case ",", "\r":
+                row.append(String(cell))
+                cell.removeAll()
+                if scalar == "\r" {
+                    #expect(next == "\n")
+                    index += 1
+                    rows.append(row)
+                    row = []
+                }
+            default: Issue.record("Unquoted text in the CSV")
+            }
+        }
+        #expect(!isQuoted && row.isEmpty)
+        return rows
+    }
+
+    private func exportedCells(_ row: ValidationResult) -> [String: String] {
+        let fields = ResultsCSV.fields(for: row)
+        #expect(fields.count == ResultsCSV.header.count)
+        return Dictionary(uniqueKeysWithValues: zip(ResultsCSV.header, fields))
+    }
+
+    private let scoreColumn = "Confidence Score (out of 100, not a probability)"
+
+    @MainActor
+    @Test func exportedColumnsFollowTheTableAndInspector() {
+        let tier = SourceEstimate.lossy(LossySource(
+            kbps: 128, codec: .unknown, codecBasis: .none, tierBasis: .cutoff(ladder: .mp3Reference), evidenceHz: 16_000
+        ))
+        func cells(_ verdict: AnalysisVerdict, _ source: SourceEstimate) -> [String: String] {
+            var row = result(for: URL(fileURLWithPath: "/Music/Album/Song.flac"))
+            row.state = .done
+            row.confidence = "72%"
+            row.cutoffHz = 16_040
+            row.analysis = inspectionResult(verdict: verdict, source: source, stream: StreamProperties(
+                containerTypeID: kAudioFileFLACType, codec: .flac, sampleRateHz: 44_100, channelCount: 2,
+                declaredFrames: 44_100 * 8, audioDataByteCount: 900_000
+            ))
+            return exportedCells(row)
+        }
+
+        let transcoded = cells(.likelyTranscoded(estimatedSource: "128 kbps"), tier)
+        #expect(transcoded == [
+            "File Name": "Song.flac", "Folder": "/Music/Album", "Format": "FLAC", "Codec": "FLAC",
+            "Bitrate (kbps)": "900", "Sample Rate (Hz)": "44100", "Channels": "2", "Duration (seconds)": "8.0",
+            "Verdict": "Likely transcoded", "Estimated Source": "128 kbps", scoreColumn: "72",
+            "Integrity": "Not checked", "Integrity Detail": "", "Detected Cutoff (kHz)": "16.0",
+            "Explanation": ResultOutcome.transcoded.explanation ?? "",
+        ])
+
+        let inconclusive = cells(.inconclusive(reason: nil), tier)
+        #expect(inconclusive["Estimated Source"] == "Unclear" && inconclusive[scoreColumn] == "")
+        // The natural edge of a recording is not a lossy cutoff.
+        let clean = cells(.likelyAuthentic, .lossless)
+        #expect(clean["Estimated Source"] == "None found" && clean["Detected Cutoff (kHz)"] == "")
+    }
+
+    @MainActor
+    @Test func exportMarksFilesWithoutAResult() {
+        func cells(_ state: ValidationState, _ analysis: RunResult? = nil) -> [String: String] {
+            var row = result(for: URL(fileURLWithPath: "/tmp/file.wav"))
+            row.state = state
+            row.analysis = analysis
+            row.analysisStatus = analysis?.analysisStatus ?? ""
+            return exportedCells(row)
+        }
+        let unreadable = StreamIntegrityEvidence(
+            declaredFrames: 0, decodedFrames: 0, sampleRate: 44_100, channelCount: 2, clippedSamples: 0,
+            longestSilentFrames: 0, peakAmplitude: 0, readError: "unsupported", openFailed: true
+        )
+        let undecodable = cells(.failed, inspectionResult(verdict: nil, technicalEvidence: unreadable))
+        let short = cells(.failed, inspectionResult(verdict: nil))
+        #expect(undecodable["Verdict"] == "Could not decode" && undecodable["Integrity"] == "Unreadable")
+        #expect(undecodable["Integrity Detail"]?.isEmpty == false)
+        #expect(short["Verdict"] == "No estimate" && short["Explanation"]?.hasPrefix("Audio too short.") == true)
+        let pending = cells(.pending)
+        let cancelled = cells(.cancelled)
+        #expect(pending["Verdict"] == "Not analysed" && cancelled["Verdict"] == "Cancelled")
+        for row in [undecodable, short, pending, cancelled] {
+            #expect(row["Estimated Source"] == "" && row[scoreColumn] == "" && row["Detected Cutoff (kHz)"] == "")
+            #expect(row["Explanation"]?.isEmpty == false && !row.values.contains("—"))
+        }
+        #expect(pending["Format"] == "WAV · Lossless" && pending["Codec"] == "")
+    }
+
+    @MainActor
+    @Test func exportKeepsAwkwardNamesInOneHarmlessCell() throws {
+        // A combining mark after a quote or a sign makes one Character of both.
+        let names = [
+            "Plain, with comma.wav", "Say \"hi\".wav", "Two\nlines\r\nhere.wav", "Beyoncé – 東京.wav",
+            "Quote\"\u{301},=1+1.wav", "=1+1.wav", "+61.wav", "-1.wav", "@SUM(A1).wav", "=\u{301}1.wav", "\t=1.wav",
+        ]
+        let rows = names.map { result(for: URL(fileURLWithPath: "/tmp/=Folder").appending(path: $0)) }
+        let parsed = try parseCSV(ResultsCSV.data(for: rows))
+        #expect(parsed.first == ResultsCSV.header && parsed.count == names.count + 1)
+        #expect(parsed.allSatisfy { $0.count == ResultsCSV.header.count })
+        for (index, (name, row)) in zip(names, parsed.dropFirst()).enumerated() {
+            #expect(Array(row[0].utf8) == Array((index < 5 ? name : "'" + name).utf8))
+            #expect(row[1] == "/tmp/=Folder")
+        }
+    }
+
+    @MainActor
+    @Test func exportHoldsTheRowsShownInTheirOrder() async throws {
+        let directory = try makeTemporaryDirectory("bit-check-export")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let viewModel = ValidationViewModel()
+        #expect(!viewModel.canExportResults)
+        viewModel.results = ["Live B.wav", "Studio.wav", "Live A.wav"].map {
+            result(for: URL(fileURLWithPath: "/tmp/\($0)"))
+        }
+        viewModel.filter.searchText = "live"
+        viewModel.sortOrder = [KeyPathComparator(\.sortFileName, order: .reverse)]
+        #expect(viewModel.canExportResults)
+
+        let file = directory.appending(path: "results.csv")
+        await viewModel.writeResults(viewModel.visibleResults, to: file)
+        #expect(try parseCSV(Data(contentsOf: file)).map { $0[0] } == ["File Name", "Live B.wav", "Live A.wav"])
+        #expect(viewModel.batchStatus == "Exported 2 files to “results.csv”.")
+
+        await viewModel.writeResults(viewModel.visibleResults, to: directory.appending(path: "missing/results.csv"))
+        #expect(viewModel.batchStatus.hasPrefix("Could not export the results: "))
+
+        viewModel.filter.searchText = "nothing"
+        #expect(!viewModel.canExportResults)
+    }
+
+    @Test func exportPanelStatesItsScopeAndLocalDate() throws {
+        #expect(ResultsCSV.panelMessage(rowCount: 1, totalCount: 1) == "Exports 1 file, in the order shown.")
+        #expect(ResultsCSV.panelMessage(rowCount: 2, totalCount: 9)
+            == "Exports only the 2 files shown, of 9 in the list, in the order shown.")
+        // 24 December in Sydney, still the 23rd in UTC.
+        let date = Date(timeIntervalSince1970: 1_798_030_800)
+        let sydney = try #require(TimeZone(identifier: "Australia/Sydney"))
+        #expect(ResultsCSV.defaultFileName(for: date, timeZone: sydney) == "Bit Check Results 2026-12-24.csv")
+    }
+
     @Test func needsReviewCoversVerdictsAndIntegrity() {
         var filter = ResultFilter()
         filter.needsReview = true

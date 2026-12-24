@@ -31,9 +31,10 @@ The work is deliberately staged. Repository accuracy, testability, correctness, 
 - Recursive discovery of supported audio files
 - Native toolbar and a dense, single-line results table that fills the window: File, Format, Estimated Source, Verdict, and Integrity, with optional Cutoff and Confidence Score columns
 - Verdict and Integrity shown as symbol, text, and colour together, derived from the typed verdict and the worst integrity finding; filenames and measurements stay neutral
-- Short verdict labels in the table and inspector; exported CSV files keep the longer wording
+- Short verdict labels in the table and inspector; the training CSV keeps the longer wording
 - Detail inspector for the selected result: verdict and what it means, typed source estimate, integrity findings, stream properties, measured bandwidth, detailed evidence, and spectrogram access
 - Finder reveal action
+- Results CSV export of the rows the table shows, in its order, with files that have no result marked as such
 - Training CSV export
 - Separate spectrogram windows keyed by file path
 
@@ -82,7 +83,7 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 ### Verification status
 
 - The application builds successfully with the current Xcode toolchain.
-- The focused unit suite executes successfully: 99 tests covering the current foundation contracts, the explicit stream and source model, table and inspector content, filters and batch summary, list editing and undo, imports, repeat analysis, batch and spectrogram status, spectrogram size, orientation, level, palette and axis ticks, native and externally encoded codec corpora, granular tier mapping, temporal evidence, lossless bandwidth-edge assessment, edge-wall and transient-bandwidth evidence, full-stream technical evidence, clipping grading, MPEG frame integrity, bounded concurrency, and cancellation.
+- The focused unit suite executes successfully: 104 tests covering the current foundation contracts, the explicit stream and source model, table and inspector content, filters and batch summary, list editing and undo, results export, imports, repeat analysis, batch and spectrogram status, spectrogram size, orientation, level, palette and axis ticks, native and externally encoded codec corpora, granular tier mapping, temporal evidence, lossless bandwidth-edge assessment, edge-wall and transient-bandwidth evidence, full-stream technical evidence, clipping grading, MPEG frame integrity, bounded concurrency, and cancellation.
 - The unit-test target now contains deterministic coverage for codec routing, absolute bandwidth mapping, independent training labels, distributed window selection, all-channel analysis, cutoff fusion, generated PCM metadata, native AAC/ALAC/FLAC encoding and transcoding, verdicts, confidence caps, stable result identity, and technical-quality measurements. The UI-test target remains template-only.
 - A read-only external corpus currently contributes 137 tracks: 56 filename-labelled bitrate mismatches, 39 composite technical-defect labels, and 42 unlabelled tracks. These are useful silver labels, not independent ground truth; the unlabelled group is excluded from scoring because it may include material added after the reference scan.
 - The original gap-based mapping matched 14 of 56 precise bitrate labels. Reclassifying the retained cutoffs by the nearest granular tier maps 37 of 56 to the same tier, but performance remains highly uneven by label and is not a held-out result.
@@ -219,8 +220,9 @@ The spectrogram changes do not touch analysis, so batch time and memory are unch
 - [x] Add accessible spectrogram summaries
 - [x] Rebuild the spectrogram window: finer detail, even palette, adaptive axes, and a pointer readout
 - [x] Show only a border for file drops, and leave the app name to the menu bar
+- [x] Export the results list as a CSV file for spreadsheets
 - [ ] Zoom into part of a spectrogram, and draw every channel
-- [ ] Preserve a read-only workflow while considering later Finder tags and export actions
+- [ ] Preserve a read-only workflow while considering later Finder tags
 
 ### Stage 5 — Advanced multi-signal detection
 
