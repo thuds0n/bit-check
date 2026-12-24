@@ -70,7 +70,8 @@ Each file opens in its own window, with time across, frequency upwards, and colo
 
 - **Linear** shows a cutoff most clearly; **Log** gives low frequencies more room. Bit Check remembers your choice.
 - **Cutoff** marks the detected cutoff once the file has been analysed. It is unavailable when the verdict is **No lossy trace**.
-- **Grid** extends the axis marks across the plot.
+- **Grid** extends the labelled axis marks across the plot. The shorter marks fall at round values between them: every 1 kHz on Linear for 44.1 to 96 kHz files at the usual window size.
+- The axes always label the top frequency the file can hold and its exact length.
 - Move the pointer over the plot to read the time, frequency, and level under it.
 
 A transcoded file often shows a horizontal shelf where an earlier encoder removed high-frequency content. Naturally bandwidth-limited recordings can look similar, so the app combines this view with several other spectral measurements.
