@@ -711,9 +711,22 @@ nonisolated enum SpectrogramScale: String, CaseIterable, Sendable {
     var label: String { self == .linear ? "Linear" : "Log" }
 }
 
+/// Values to mark along one axis, lowest first.
+nonisolated struct SpectrogramTicks: Equatable, Sendable {
+    var labelled: [Double]
+    /// Shorter marks between the labels.
+    var minor: [Double]
+}
+
 /// Where frequencies and times fall on the plot, and which ones to label.
 nonisolated struct SpectrogramAxes: Sendable {
     static let lowestLogHz = 20.0
+    /// Least distance between the centres of two frequency labels.
+    static let labelPitch = 13.0
+    /// How far the top label may rise to clear the one below it.
+    static let topLabelRise = 10.0
+    /// Least distance from a minor mark to the end of its axis.
+    private static let minorClearance = 4.0
 
     let scale: SpectrogramScale
     let nyquistHz: Double
@@ -738,31 +751,102 @@ nonisolated struct SpectrogramAxes: Sendable {
         }
     }
 
-    /// Round frequencies that fit the height, with the top of the range always
-    /// labelled.
-    func frequencyTicks(height: Double, spacing: Double = 32) -> [Double] {
+    /// Round frequencies that fit the height, between the ends of the range,
+    /// which always have a label.
+    func frequencyTicks(height: Double) -> SpectrogramTicks {
+        let lowest: Double
         let candidates: [Double]
+        let minor: [Double]
         switch scale {
         case .linear:
-            let steps: [Double] = [500, 1_000, 2_000, 5_000, 10_000, 20_000, 50_000]
-            let step = steps.first { $0 / nyquistHz * height >= spacing } ?? nyquistHz
-            candidates = Array(stride(from: 0, to: nyquistHz, by: step))
+            let steps: [(step: Double, minor: Double)] = [
+                (500, 100), (1_000, 500), (2_000, 1_000), (5_000, 1_000), (10_000, 2_000), (20_000, 5_000),
+                (50_000, 10_000),
+            ]
+            let (step, minorStep) = steps.first { $0.step / nyquistHz * height >= 32 } ?? (nyquistHz, nyquistHz)
+            lowest = 0
+            candidates = Array(stride(from: step, to: nyquistHz, by: step))
+            minor = Array(stride(from: minorStep, to: nyquistHz, by: minorStep))
         case .logarithmic:
-            candidates = [20, 50, 100, 200, 500, 1_000, 2_000, 5_000, 10_000, 20_000, 50_000]
+            lowest = Self.lowestLogHz
+            // Most useful first. Lossy cutoffs mostly fall from 15 to 20 kHz.
+            candidates = [20_000, 10_000, 5_000, 2_000, 1_000, 500, 200, 100, 50, 50_000, 15_000]
+            minor = [10, 100, 1_000, 10_000, 100_000].flatMap { decade in (1...9).map { Double($0) * decade } }
         }
-        var ticks = [nyquistHz]
-        for hz in candidates.reversed() where hz < nyquistHz {
-            if (fraction(hz: hz) - fraction(hz: ticks[ticks.count - 1])) * height >= spacing * 0.7 { ticks.append(hz) }
+        func distance(_ a: Double, _ b: Double) -> Double { abs(fraction(hz: a) - fraction(hz: b)) * height }
+        var labelled = [lowest, nyquistHz]
+        for hz in candidates where hz > lowest && hz < nyquistHz {
+            // The top label can rise out of the way, so it needs less room.
+            let clearsTop = distance(hz, nyquistHz) >= Self.labelPitch - Self.topLabelRise
+            if clearsTop, labelled.allSatisfy({ $0 == nyquistHz || distance(hz, $0) >= Self.labelPitch + 3 }) {
+                labelled.append(hz)
+            }
         }
-        return ticks.reversed()
+        return SpectrogramTicks(
+            labelled: labelled.sorted(),
+            minor: minor.filter {
+                $0 > lowest && $0 < nyquistHz && !labelled.contains($0)
+                    && distance($0, nyquistHz) >= Self.minorClearance
+            }
+        )
     }
 
-    /// Round times that fit the width.
-    func timeTicks(width: Double, spacing: Double = 70) -> [Double] {
-        guard durationSeconds > 0 else { return [0] }
-        let steps: [Double] = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1_800, 3_600, 7_200]
-        let step = steps.first { $0 / durationSeconds * width >= spacing } ?? durationSeconds
-        return (0...Int(durationSeconds / step)).map { Double($0) * step }
+    /// How far above its tick the top label sits to clear the one below.
+    func topLabelOffset(_ labelled: [Double], height: Double) -> Double {
+        guard let next = labelled.dropLast().last else { return 0 }
+        return min(Self.topLabelRise, max(0, Self.labelPitch - fraction(hz: next) * height))
+    }
+
+    /// Round times that fit the width, between the start and the exact end.
+    /// The first and last labels sit inside the plot's edges.
+    func timeTicks(width: Double) -> SpectrogramTicks {
+        guard durationSeconds > 0 else { return SpectrogramTicks(labelled: [0], minor: []) }
+        let steps: [(step: Double, minor: Double)] = [
+            (0.1, 0.02), (0.2, 0.05), (0.5, 0.1), (1, 0.2), (2, 0.5), (5, 1), (10, 2), (15, 5), (30, 10), (60, 15),
+            (120, 30), (300, 60), (600, 120), (900, 300), (1_800, 600), (3_600, 900), (7_200, 1_800),
+            (14_400, 3_600), (21_600, 3_600), (43_200, 10_800), (86_400, 21_600),
+        ]
+        // From the centre of a label to the far side of one inside an edge, at
+        // no more than 7 points a character.
+        func room(_ step: Double) -> Double { Double(timeLabel(durationSeconds, step: step).count) * 7 * 1.5 + 8 }
+        let (step, minorStep) = steps.first { $0.step / durationSeconds * width >= max(70, room($0.step)) }
+            ?? (durationSeconds, durationSeconds)
+
+        func multiples(of interval: Double) -> [Double] {
+            (0...Int(durationSeconds / interval)).map { Double($0) * interval }
+        }
+        let end = timeLabel(durationSeconds, step: step)
+        var labelled = multiples(of: step).filter {
+            (durationSeconds - $0) / durationSeconds * width >= room(step) && timeLabel($0, step: step) != end
+        }
+        if labelled.first != 0 { labelled.insert(0, at: 0) }
+        if timeLabel(0, step: step) != end { labelled.append(durationSeconds) }
+        return SpectrogramTicks(labelled: labelled, minor: multiples(of: minorStep).filter { time in
+            (durationSeconds - time) / durationSeconds * width >= Self.minorClearance
+                && labelled.allSatisfy { abs($0 - time) > minorStep / 10 }
+        })
+    }
+
+    /// A time as its axis words it: in tenths when labels are closer than a
+    /// second, or when rounding a length would misplace it between close labels.
+    private func timeLabel(_ time: Double, step: Double) -> String {
+        let isWhole = (time * 10).rounded() == time.rounded() * 10
+        return Self.timeText(time, tenths: step < 1 || (step < 5 && !isWhole))
+    }
+
+    /// The wording of a set of labelled times, whose second one is their step.
+    func timeLabels(_ labelled: [Double]) -> [String] {
+        labelled.map { timeLabel($0, step: labelled.dropFirst().first ?? 1) }
+    }
+
+    /// The unit at the head of the frequency axis, for `frequencyLabel`.
+    var frequencyUnit: String { scale == .linear ? "kHz" : "Hz" }
+
+    /// A frequency without its unit: 22.05 on the linear scale, 22.05k on the log one.
+    func frequencyLabel(_ hz: Double) -> String {
+        if scale == .logarithmic, hz < 1_000 { return "\(Int(hz.rounded()))" }
+        let thousands = (hz / 1_000).formatted(.number.precision(.fractionLength(0...3)).grouping(.never))
+        return scale == .linear ? thousands : thousands + "k"
     }
 
     static func frequencyText(_ hz: Double) -> String {
@@ -799,7 +883,7 @@ private struct SpectrogramDetailView: View {
     @AppStorage("spectrogramShowsCutoff") private var showsCutoff = true
     @AppStorage("spectrogramShowsGrid") private var showsGrid = false
 
-    private static let margins = EdgeInsets(top: 14, leading: 74, bottom: 30, trailing: 78)
+    private static let margins = EdgeInsets(top: 34, leading: 56, bottom: 30, trailing: 70)
 
     private var axes: SpectrogramAxes {
         SpectrogramAxes(
@@ -816,8 +900,8 @@ private struct SpectrogramDetailView: View {
         GeometryReader { proxy in
             let margins = Self.margins
             let size = CGSize(
-                width: max(1, proxy.size.width - margins.leading - margins.trailing),
-                height: max(1, proxy.size.height - margins.top - margins.bottom)
+                width: max(1, (proxy.size.width - margins.leading - margins.trailing).rounded(.down)),
+                height: max(1, (proxy.size.height - margins.top - margins.bottom).rounded(.down))
             )
             ZStack(alignment: .topLeading) {
                 Image(nsImage: plot.image)
@@ -862,11 +946,34 @@ private struct SpectrogramDetailView: View {
     }
 }
 
+/// One-point lines that fall on whole pixels, so all of them look equally sharp.
+private struct SpectrogramLines {
+    let displayScale: Double
+    private(set) var path = Path()
+
+    init(displayScale: Double) { self.displayScale = displayScale }
+
+    /// The nudge settles exact halves, so a grid line and its tick, measured
+    /// from different origins, always round the same way.
+    private func aligned(_ centre: Double) -> Double {
+        ((centre - 0.5) * displayScale + 0.001).rounded() / displayScale
+    }
+
+    mutating func addHorizontal(y: Double, from x: Double, length: Double) {
+        path.addRect(CGRect(x: x, y: aligned(y), width: length, height: 1))
+    }
+
+    mutating func addVertical(x: Double, from y: Double, length: Double) {
+        path.addRect(CGRect(x: aligned(x), y: y, width: 1, height: length))
+    }
+}
+
 /// The grid and the detected cutoff, drawn over the image.
 private struct SpectrogramMarks: View {
     let axes: SpectrogramAxes
     let showsGrid: Bool
     let cutoffHz: Double?
+    @Environment(\.displayScale) private var displayScale
 
     // Cool against a warm palette, so the line never reads as signal.
     private static let cutoffColour = Color(red: 0.45, green: 0.9, blue: 1)
@@ -874,18 +981,15 @@ private struct SpectrogramMarks: View {
     var body: some View {
         Canvas { context, size in
             if showsGrid {
-                var grid = Path()
-                for hz in axes.frequencyTicks(height: size.height) {
-                    let y = axes.fraction(hz: hz) * size.height
-                    grid.move(to: CGPoint(x: 0, y: y))
-                    grid.addLine(to: CGPoint(x: size.width, y: y))
+                // The border already marks both ends of each axis.
+                var grid = SpectrogramLines(displayScale: displayScale)
+                for hz in axes.frequencyTicks(height: size.height).labelled.dropFirst().dropLast() {
+                    grid.addHorizontal(y: axes.fraction(hz: hz) * size.height, from: 0, length: size.width)
                 }
-                for time in axes.timeTicks(width: size.width) {
-                    let x = time / axes.durationSeconds * size.width
-                    grid.move(to: CGPoint(x: x, y: 0))
-                    grid.addLine(to: CGPoint(x: x, y: size.height))
+                for time in axes.timeTicks(width: size.width).labelled.dropFirst().dropLast() {
+                    grid.addVertical(x: time / axes.durationSeconds * size.width, from: 0, length: size.height)
                 }
-                context.stroke(grid, with: .color(.white.opacity(0.22)), lineWidth: 1)
+                context.fill(grid.path, with: .color(.white.opacity(0.14)))
             }
             if let cutoffHz, cutoffHz > 0 {
                 let y = axes.fraction(hz: cutoffHz) * size.height
@@ -970,54 +1074,89 @@ private struct SpectrogramReadout: View {
     }
 }
 
-/// Frequency, time and level labels around the plot.
+/// The plot's border, with frequency, time and level marks around it.
 private struct SpectrogramAxisLabels: View {
     let axes: SpectrogramAxes
     let plotFrame: CGRect
+    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
-        Canvas { context, size in
+        Canvas { context, _ in
+            let plot = plotFrame
+            let bar = CGRect(x: plot.maxX + 16, y: plot.minY, width: 10, height: plot.height)
             func label(_ text: String, at point: CGPoint, anchor: UnitPoint) {
                 context.draw(
                     Text(text).font(.system(size: 11).monospacedDigit()).foregroundStyle(.white.opacity(0.8)),
                     at: point, anchor: anchor
                 )
             }
-            var ticks = Path()
-            func tick(from start: CGPoint, dx: Double, dy: Double) {
-                ticks.move(to: start)
-                ticks.addLine(to: CGPoint(x: start.x + dx, y: start.y + dy))
-            }
-
-            for hz in axes.frequencyTicks(height: plotFrame.height) {
-                let y = plotFrame.minY + axes.fraction(hz: hz) * plotFrame.height
-                tick(from: CGPoint(x: plotFrame.minX - 1, y: y), dx: -5, dy: 0)
-                label(SpectrogramAxes.frequencyText(hz), at: CGPoint(x: plotFrame.minX - 10, y: y), anchor: .trailing)
-            }
-
-            let times = axes.timeTicks(width: plotFrame.width)
-            let usesTenths = times.count > 1 && times[1] < 1
-            for time in times {
-                let x = plotFrame.minX + (axes.durationSeconds > 0 ? time / axes.durationSeconds : 0) * plotFrame.width
-                tick(from: CGPoint(x: x, y: plotFrame.maxY + 1), dx: 0, dy: 5)
-                label(
-                    SpectrogramAxes.timeText(time, tenths: usesTenths),
-                    at: CGPoint(x: x, y: plotFrame.maxY + 9), anchor: .top
+            func unit(_ text: String, x: Double, anchor: UnitPoint) {
+                context.draw(
+                    Text(text).font(.system(size: 11)).foregroundStyle(.white.opacity(0.55)),
+                    at: CGPoint(x: x, y: plot.minY - 23), anchor: anchor
                 )
             }
+            var major = SpectrogramLines(displayScale: displayScale)
+            var minor = SpectrogramLines(displayScale: displayScale)
+            // Marks at either end run on from the border, which lies just outside.
+            func row(_ fraction: Double) -> Double {
+                plot.minY + fraction * plot.height + (fraction <= 0 ? -0.5 : fraction >= 1 ? 0.5 : 0)
+            }
+            func column(_ time: Double) -> Double {
+                let fraction = axes.durationSeconds > 0 ? time / axes.durationSeconds : 0
+                return plot.minX + fraction * plot.width + (fraction <= 0 ? -0.5 : fraction >= 1 ? 0.5 : 0)
+            }
 
-            let bar = CGRect(x: plotFrame.maxX + 14, y: plotFrame.minY, width: 10, height: plotFrame.height)
+            let frequencies = axes.frequencyTicks(height: plot.height)
+            for hz in frequencies.minor {
+                minor.addHorizontal(y: row(axes.fraction(hz: hz)), from: plot.minX - 4, length: 3)
+            }
+            let rise = axes.topLabelOffset(frequencies.labelled, height: plot.height)
+            for hz in frequencies.labelled {
+                let y = row(axes.fraction(hz: hz))
+                major.addHorizontal(y: y, from: plot.minX - 7, length: 6)
+                label(
+                    axes.frequencyLabel(hz),
+                    at: CGPoint(x: plot.minX - 11, y: hz == axes.nyquistHz ? y - rise : y), anchor: .trailing
+                )
+            }
+            unit(axes.frequencyUnit, x: plot.minX - 11, anchor: .trailing)
+
+            let times = axes.timeTicks(width: plot.width)
+            for time in times.minor {
+                minor.addVertical(x: column(time), from: plot.maxY + 1, length: 3)
+            }
+            for (time, text) in zip(times.labelled, axes.timeLabels(times.labelled)) {
+                let x = column(time)
+                major.addVertical(x: x, from: plot.maxY + 1, length: 6)
+                // The first and last labels stay within the plot's width, clear
+                // of the frequency axis and the legend.
+                let anchor: UnitPoint = time <= 0 ? .topLeading : time >= axes.durationSeconds ? .topTrailing : .top
+                label(text, at: CGPoint(x: x, y: plot.maxY + 10), anchor: anchor)
+            }
+
             context.fill(Path(bar), with: .linearGradient(
                 Gradient(colors: SpectrogramRenderer.legendColours),
                 startPoint: CGPoint(x: bar.midX, y: bar.maxY), endPoint: CGPoint(x: bar.midX, y: bar.minY)
             ))
-            let step = plotFrame.height >= 480 ? 10.0 : 20.0
-            for level in stride(from: 0, through: SpectrogramRenderer.rangeDB, by: step) {
-                let y = bar.minY + level / SpectrogramRenderer.rangeDB * bar.height
-                tick(from: CGPoint(x: bar.maxX + 1, y: y), dx: 4, dy: 0)
-                label(level == 0 ? "0 dBFS" : "−\(Int(level))", at: CGPoint(x: bar.maxX + 9, y: y), anchor: .leading)
+            let step = plot.height >= 480 ? 10 : 20
+            for level in stride(from: 0, through: Int(SpectrogramRenderer.rangeDB), by: step / 2) {
+                let y = row(Double(level) / SpectrogramRenderer.rangeDB)
+                if level.isMultiple(of: step) {
+                    major.addHorizontal(y: y, from: bar.maxX + 1, length: 6)
+                    label(level == 0 ? "0" : "−\(level)", at: CGPoint(x: bar.maxX + 11, y: y), anchor: .leading)
+                } else {
+                    minor.addHorizontal(y: y, from: bar.maxX + 1, length: 3)
+                }
             }
-            context.stroke(ticks, with: .color(.white.opacity(0.5)), lineWidth: 1)
+            unit("dBFS", x: bar.minX, anchor: .leading)
+
+            // Silence is as black as the window, so the edges need drawing.
+            var border = Path(plot.insetBy(dx: -0.5, dy: -0.5))
+            border.addRect(bar.insetBy(dx: -0.5, dy: -0.5))
+            context.stroke(border, with: .color(.white.opacity(0.35)), lineWidth: 1)
+            context.fill(major.path, with: .color(.white.opacity(0.6)))
+            context.fill(minor.path, with: .color(.white.opacity(0.35)))
         }
         .allowsHitTesting(false)
     }

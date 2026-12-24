@@ -630,20 +630,86 @@ struct BitCheckTests {
         #expect(luminance[255] > 0.85)
     }
 
-    @Test func spectrogramAxesUseRoundTicksThatFit() {
-        let linear = SpectrogramAxes(scale: .linear, nyquistHz: 22_050, durationSeconds: 222)
-        let tall = linear.frequencyTicks(height: 600)
-        #expect(tall.first == 0 && tall.last == 22_050 && tall.contains(16_000) && !tall.contains(15_000))
-        #expect(linear.frequencyTicks(height: 200).count < tall.count)
-        #expect(linear.timeTicks(width: 900) == stride(from: 0, through: 210, by: 30).map { $0 })
-        for scale in SpectrogramScale.allCases {
-            let axes = SpectrogramAxes(scale: scale, nyquistHz: 48_000, durationSeconds: 4_000)
-            for height in [150.0, 400, 900] {
-                let positions = axes.frequencyTicks(height: height).map { axes.fraction(hz: $0) * height }
-                #expect(zip(positions, positions.dropFirst()).allSatisfy { $0 - $1 >= 14 })
-            }
-            #expect(abs(axes.hz(fraction: axes.fraction(hz: 1_234)) - 1_234) < 0.001)
+    @Test func spectrogramFrequencyTicksFitAndKeepTheCutoffRange() {
+        func ticks(_ scale: SpectrogramScale, _ nyquistHz: Double, height: Double) -> SpectrogramTicks {
+            SpectrogramAxes(scale: scale, nyquistHz: nyquistHz, durationSeconds: 1).frequencyTicks(height: height)
         }
+        let linear = ticks(.linear, 22_050, height: 576)
+        #expect(linear.labelled == Array(stride(from: 0, through: 20_000, by: 2_000)) + [22_050])
+        #expect(linear.minor == Array(stride(from: 1_000, through: 21_000, by: 2_000)))
+        #expect(ticks(.linear, 22_050, height: 276).labelled == [0, 5_000, 10_000, 15_000, 20_000, 22_050])
+
+        let log = ticks(.logarithmic, 22_050, height: 576)
+        #expect(log.labelled == [20, 50, 100, 200, 500, 1_000, 2_000, 5_000, 10_000, 15_000, 20_000, 22_050])
+        #expect(log.minor.contains(16_000) == false && log.minor.contains(9_000) && log.minor.contains(30))
+
+        for scale in SpectrogramScale.allCases {
+            for nyquistHz in [4_000.0, 5_512.5, 8_000, 11_025, 16_000, 22_050, 24_000, 44_100, 48_000, 96_000, 192_000] {
+                let axes = SpectrogramAxes(scale: scale, nyquistHz: nyquistHz, durationSeconds: 1)
+                for height in stride(from: 276.0, through: 1_400, by: 25) {
+                    let ticks = axes.frequencyTicks(height: height)
+                    #expect(ticks.labelled.first == (scale == .linear ? 0 : 20) && ticks.labelled.last == nyquistHz)
+                    #expect(Set(ticks.labelled).isDisjoint(with: ticks.minor))
+                    var centres = ticks.labelled.map { axes.fraction(hz: $0) * height }
+                    centres[centres.count - 1] -= axes.topLabelOffset(ticks.labelled, height: height)
+                    #expect(
+                        zip(centres, centres.dropFirst()).allSatisfy { $0 - $1 >= SpectrogramAxes.labelPitch - 0.001 },
+                        "\(scale) \(nyquistHz) at \(height)"
+                    )
+                    // Common lossless rates keep the label a cutoff is read against.
+                    if (22_050...48_000).contains(nyquistHz), scale == .logarithmic {
+                        #expect(ticks.labelled.contains(20_000), "\(nyquistHz) at \(height)")
+                    }
+                }
+                #expect(abs(axes.hz(fraction: axes.fraction(hz: 1_234)) - 1_234) < 0.001)
+            }
+        }
+    }
+
+    @Test func spectrogramTimeTicksEndAtTheExactLength() {
+        func axes(_ seconds: Double) -> SpectrogramAxes {
+            SpectrogramAxes(scale: .linear, nyquistHz: 22_050, durationSeconds: seconds)
+        }
+        let short = axes(33.02).timeTicks(width: 950)
+        #expect(short.labelled == [0, 5, 10, 15, 20, 25, 30, 33.02] && short.minor.contains(31))
+        // 3:30 stands too close to the end to keep its label, not its mark.
+        #expect(axes(212).timeTicks(width: 900).labelled == [0, 30, 60, 90, 120, 150, 180, 212])
+        #expect(axes(212).timeTicks(width: 900).minor.contains(210))
+        #expect(axes(600).timeTicks(width: 900).labelled.suffix(2) == [540, 600])
+        #expect(axes(0).timeTicks(width: 900).labelled == [0])
+        #expect(axes(0.046).timeTicks(width: 900).labelled == [0])
+
+        // Close labels show a part second at the end; distant ones round it.
+        let brief = axes(7.6)
+        #expect(brief.timeLabels(brief.timeTicks(width: 954).labelled).suffix(2) == ["0:07", "0:07.6"])
+        #expect(axes(33.02).timeLabels(short.labelled).suffix(2) == ["0:30", "0:33"])
+
+        for seconds in [0.06, 0.3, 1.04, 4.97, 9.6, 10.4, 33.4, 59.7, 61, 185, 222, 3_599.6, 3_605, 4_200, 20_000, 40_293, 108_000] {
+            let axes = axes(seconds)
+            for width in stride(from: 514.0, through: 2_400, by: 47) {
+                let ticks = axes.timeTicks(width: width)
+                let labels = axes.timeLabels(ticks.labelled)
+                #expect(ticks.labelled.first == 0 && ticks.labelled.last == seconds)
+                #expect(ticks.labelled.count > 2 || seconds < 0.1)
+                #expect(Set(labels).count == labels.count, "\(labels)")
+                // The ends of each label, the first and last lying inside the plot.
+                let spans = zip(ticks.labelled, labels).map { time, text -> ClosedRange<Double> in
+                    let size = Double(text.count) * 7
+                    let x = time / seconds * width
+                    let start = time == 0 ? 0 : time == seconds ? x - size : x - size / 2
+                    return start...(start + size)
+                }
+                #expect(zip(spans, spans.dropFirst()).allSatisfy { $1.lowerBound - $0.upperBound >= 6 }, "\(labels) at \(width)")
+                #expect(ticks.minor.allSatisfy { $0 > 0 && $0 < seconds })
+            }
+        }
+    }
+
+    @Test func spectrogramWordsItsValues() {
+        let linear = SpectrogramAxes(scale: .linear, nyquistHz: 22_050, durationSeconds: 1)
+        let log = SpectrogramAxes(scale: .logarithmic, nyquistHz: 22_050, durationSeconds: 1)
+        #expect([0, 500, 2_000, 11_025, 22_050].map(linear.frequencyLabel) == ["0", "0.5", "2", "11.025", "22.05"])
+        #expect([20, 500, 1_000, 22_050].map(log.frequencyLabel) == ["20", "500", "1k", "22.05k"])
         #expect(SpectrogramAxes.frequencyText(22_050) == "22.05 kHz" && SpectrogramAxes.frequencyText(20) == "20 Hz")
         #expect(SpectrogramAxes.timeText(222) == "3:42" && SpectrogramAxes.timeText(4_000) == "1:06:40")
         #expect(SpectrogramAxes.levelText(-0.2) == "0 dBFS" && SpectrogramAxes.levelText(-6.4) == "−6 dBFS")
