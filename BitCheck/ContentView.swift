@@ -2567,7 +2567,7 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         fileURL: URL,
         audioFile: AVAudioFile?
     ) -> StreamProperties {
-        func property<Value>(_ id: AudioFilePropertyID, _ initial: Value) -> Value? {
+        func property<Value: BitwiseCopyable>(_ id: AudioFilePropertyID, _ initial: Value) -> Value? {
             var value = initial
             var size = UInt32(MemoryLayout<Value>.size)
             return AudioFileGetProperty(audioFileID, id, &size, &value) == noErr ? value : nil
