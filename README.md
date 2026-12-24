@@ -18,19 +18,19 @@ xcodebuild -scheme BitCheck -destination 'platform=macOS' build | xcbeautify
 
 Once running:
 
-- Drag audio files or folders onto the list, which shows a blue border when it will take them, or use **Add Files** and **Add Folder** in the toolbar or the File menu.
-- Select **Analyse** to check every file that has no result yet, so adding to a finished list checks only the new files. To repeat a check, use **Analyse Selected**, or **Analyse All Again** in the **Options** menu. Bit Check processes a bounded number of files concurrently and shows progress; **Cancel** stops the batch and keeps every finished result, and also stops an import.
+- Drag audio files or folders onto the list, which shows a blue border when it will take them, or use **Add** in the toolbar, which takes both.
+- Select **Analyse** to check every file that has no result yet, so adding to a finished list checks only the new files. To repeat a check, use **Analyse Selected** or **Analyse All Again**, under the arrow beside the button or in the **Analysis** menu. Bit Check processes a bounded number of files concurrently and shows progress; **Cancel** stops the batch and keeps every finished result, and also stops an import.
 - Review the format, estimated source, verdict, and integrity of each file. Control-click the column headers to show the optional **Folder**, **Cutoff** and **Confidence Score** columns.
-- Full-stream technical checks are enabled by default and can be disabled from the **Options** menu for a quicker spectral-only pass.
-- Select a result to see its details in the inspector: what the verdict means, the estimated source, integrity findings, file properties, and the measurements behind them. Show or hide it from the toolbar or with ⌥⌘I.
-- Double-click a result, or select it and press Space, to open its spectrogram. **Show in Finder** reveals every selected file.
+- Full-stream technical checks are enabled by default and can be disabled in the same menu for a quicker spectral-only pass.
+- Select a result to see its details in the inspector: what the verdict means, the estimated source, integrity findings, file properties, and the measurements behind them. Show or hide it with the info button in the toolbar or with ⌥⌘I.
+- Double-click a result, or select it and press Space or click **Spectrogram** in the toolbar, to open its spectrogram. **Show in Finder** reveals every selected file.
 - Search file and folder names with ⌘F, or use the **Filter** menu. **Needs Review** shows every file with a likely transcode, a defect, a warning, or no clear answer. The status bar totals always cover the whole list.
 - Press Delete to remove the selected files from the list. Removing files and **Clear List** can be undone until the next analysis starts, and never touch the files themselves.
 - Copy the selected results with ⌘C and paste them into a spreadsheet, one line per file: path, format, estimated source, verdict, and integrity.
 
 | Command | Shortcut |
 |---|---|
-| Add Files / Add Folder | ⌘O / ⇧⌘O |
+| Add Files or Folders | ⌘O |
 | Analyse / Analyse Selected | ⌘R / ⇧⌘R |
 | Cancel | ⌘. |
 | View Spectrogram | ⌘Y |

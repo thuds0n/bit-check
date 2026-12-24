@@ -123,7 +123,7 @@ Current codec cutoff tables, formulas, and thresholds are maintained in `CALCULA
 - Spectral measurements of AAC and HE-AAC streams shift slightly with unrelated changes to memory allocation: a single unused allocation in sample loading moved cutoff, stability and confidence values on 19 of 20 AAC files, and occasionally a confidence percentage. Other codecs are unaffected, and no verdict or source label changed across the controlled corpus. The source of the sensitivity (decoder output or vector arithmetic) is not yet located.
 - Batch analysis is bounded to at most four concurrent files and supports cancellation, but it does not yet persist interrupted queue state across application launches.
 - Spectrogram rendering streams the file in chunks and caps each image at 4,096 × 1,024 one-byte pixels, so memory no longer grows with duration or sample rate. Render time still grows linearly with duration because every FFT frame is computed.
-- Full-stream technical checks participate in the normal result path by default and can be disabled from the Options menu. Unreadable streams, decode failures, empty streams, material duration shortfalls and more than one second of missing MPEG frames are defects that override the verdict. Clipping over at least 5% of programme time, MPEG sync loss and smaller frame shortfalls are warnings. Lighter clipping, inter-sample peaks on lossless streams and long silence are informational. Warnings and information never change the verdict. Results carry the findings as data for the inspector. The Integrity column shows the worst finding, "Clear" when every check ran to completion and found nothing, and "Not checked" otherwise.
+- Full-stream technical checks participate in the normal result path by default and can be disabled from the Analysis menu. Unreadable streams, decode failures, empty streams, material duration shortfalls and more than one second of missing MPEG frames are defects that override the verdict. Clipping over at least 5% of programme time, MPEG sync loss and smaller frame shortfalls are warnings. Lighter clipping, inter-sample peaks on lossless streams and long silence are informational. Warnings and information never change the verdict. Results carry the findings as data for the inspector. The Integrity column shows the worst finding, "Clear" when every check ran to completion and found nothing, and "Not checked" otherwise.
 - A header that understates the stream length cannot be detected: the system decoder stops at the declared length. Truncated WAV and ADTS files also look intact, because the decoder derives their length from the bytes present.
 
 ### Product and project consistency
@@ -200,8 +200,8 @@ The spectrogram changes do not touch analysis, so batch time and memory are unch
 
 ### Stage 4 — Native macOS workflow
 
-- [x] Move Add Files, Add Folder, Clear, Run, and Cancel into a native toolbar workflow
-- [x] Move training controls into a secondary toolbar menu
+- [x] Move adding, analysing, and cancelling into a native toolbar workflow
+- [x] Keep only everyday actions in the toolbar, in working order, with the rest in the menu bar
 - [x] Simplify the main table to the most decision-relevant columns
 - [x] Add a detail inspector for codec metadata, evidence, confidence, and spectrogram access
 - [x] Colour only Verdict and Integrity, from typed results, always with a symbol and text
