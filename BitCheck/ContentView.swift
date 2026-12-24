@@ -2024,6 +2024,39 @@ final class ValidationViewModel: ObservableObject {
         }
     }
 
+    /// Whether there are rows to export. The list must be at rest, so a file
+    /// never mixes finished results with ones about to change.
+    var canExportResults: Bool { canChangeQueue && !visibleResults.isEmpty }
+
+    /// Saves the rows the table shows, in its order.
+    func exportResults() {
+        guard canExportResults else { return }
+        // Taken before the panel opens, so the file holds what its message says.
+        let rows = visibleResults
+        let panel = NSSavePanel()
+        panel.title = "Export Results"
+        panel.prompt = "Export"
+        panel.message = ResultsCSV.panelMessage(rowCount: rows.count, totalCount: results.count)
+        panel.nameFieldStringValue = ResultsCSV.defaultFileName()
+        panel.allowedContentTypes = [.commaSeparatedText]
+
+        guard panel.runModal() == .OK, let destinationURL = panel.url else { return }
+        Task { await writeResults(rows, to: destinationURL) }
+    }
+
+    func writeResults(_ rows: [ValidationResult], to destinationURL: URL) async {
+        do {
+            // Grading thousands of rows takes long enough to notice.
+            try await Task.detached(priority: .userInitiated) {
+                try ResultsCSV.data(for: rows).write(to: destinationURL, options: .atomic)
+            }.value
+            // Only the name, since a full path would push the totals off the status bar.
+            statusMessage = "Exported \(BatchSummary.files(rows.count)) to “\(destinationURL.lastPathComponent)”."
+        } catch {
+            statusMessage = "Could not export the results: \(error.localizedDescription)"
+        }
+    }
+
     func enqueue(urls: [URL]) {
         guard !urls.isEmpty, canChangeQueue else { return }
         isImporting = true
@@ -2271,7 +2304,7 @@ final class ValidationViewModel: ObservableObject {
             "mpeg_resyncs",
             "mpeg_missing_frames"
         ] + ExplicitResultCSV.header
-        var lines = [header.map(Self.csvEscape).joined(separator: ",")]
+        var lines = [header.map(ResultsCSV.quoted).joined(separator: ",")]
         for sample in trainingSamples {
             let features = sample.features
             var row: [String] = []
@@ -2328,14 +2361,9 @@ final class ValidationViewModel: ObservableObject {
             row.append(technical?.mpegFrames.map { String($0.resyncs.count) } ?? "")
             row.append(technical?.mpegFrames.map { String($0.missingFrames) } ?? "")
             row.append(contentsOf: ExplicitResultCSV.fields(stream: sample.stream, source: sample.source))
-            lines.append(row.map(Self.csvEscape).joined(separator: ","))
+            lines.append(row.map(ResultsCSV.quoted).joined(separator: ","))
         }
         return lines.joined(separator: "\n")
-    }
-
-    private static func csvEscape(_ value: String) -> String {
-        let escaped = value.replacingOccurrences(of: "\"", with: "\"\"")
-        return "\"\(escaped)\""
     }
 
     private static func timestampForFileName() -> String {
@@ -5611,6 +5639,101 @@ nonisolated enum ExplicitResultCSV {
     }
 }
 
+/// The results list as a spreadsheet file, in the table's own wording.
+nonisolated enum ResultsCSV {
+    static let header = [
+        "File Name",
+        "Folder",
+        "Format",
+        "Codec",
+        "Bitrate (kbps)",
+        "Sample Rate (Hz)",
+        "Channels",
+        "Duration (seconds)",
+        "Verdict",
+        "Estimated Source",
+        "Confidence Score (out of 100, not a probability)",
+        "Integrity",
+        "Integrity Detail",
+        "Detected Cutoff (kHz)",
+        "Explanation",
+    ]
+
+    /// A cell is empty where the app shows a dash or nothing.
+    static func fields(for row: ValidationResult) -> [String] {
+        let stream = row.knownStream
+        let integrity = row.integrity
+        let cutoff = SpectrogramCutoff(
+            outcome: row.outcome, isAnalysed: row.analysis != nil, cutoffHz: row.cutoffHz
+        )
+        func positive(_ value: Int?) -> String { value.flatMap { $0 > 0 ? String($0) : nil } ?? "" }
+        func number(_ value: Double?, _ format: String) -> String {
+            value.map { String(format: format, $0) } ?? ""
+        }
+        var integrityDetail = ""
+        if case .finding = integrity { integrityDetail = integrity.detail }
+        return [
+            row.fileURL.lastPathComponent,
+            row.fileURL.deletingLastPathComponent().path,
+            stream?.containerTypeID.map(ResultInspection.containerName) ?? row.fileType,
+            stream?.codec.map(ResultInspection.name) ?? "",
+            positive(row.formatSortKey.kbps),
+            positive(stream?.sampleRateHz.map { Int($0.rounded()) }),
+            positive(stream?.channelCount),
+            number(stream?.durationSeconds, "%.1f"),
+            row.outcome.label,
+            row.analysis?.source == nil ? "" : row.sourceText,
+            row.sortConfidencePercent < 0 ? "" : String(row.sortConfidencePercent),
+            integrity.label,
+            integrityDetail,
+            number(cutoff.hz.map { $0 / 1_000 }, "%.1f"),
+            row.outcomeDetail,
+        ]
+    }
+
+    /// UTF-8 with a byte order mark, without which Excel misreads accented
+    /// names, and the line endings RFC 4180 asks for.
+    ///
+    /// File URLs split an accented letter in two. Joining them again lets a
+    /// spreadsheet find a name as it is typed, and macOS treats both as one path.
+    static func data(for rows: [ValidationResult]) -> Data {
+        let lines = [header] + rows.map(fields)
+        let text = lines
+            .map { line in
+                line.map { quoted(inert($0.precomposedStringWithCanonicalMapping)) }.joined(separator: ",") + "\r\n"
+            }
+            .joined()
+        return Data([0xEF, 0xBB, 0xBF]) + Data(text.utf8)
+    }
+
+    /// Spreadsheets run a cell that begins with one of these as a formula, even
+    /// when it is quoted, and file names are not trusted. An apostrophe makes it text.
+    static func inert(_ value: String) -> String {
+        // Scalars, because a combining mark would hide the sign in a Character.
+        guard let first = value.unicodeScalars.first, "=+-@\t\r\n".unicodeScalars.contains(first) else {
+            return value
+        }
+        return "'" + value
+    }
+
+    static func quoted(_ value: String) -> String {
+        // Literal, or a quote followed by a combining mark would be missed.
+        let escaped = value.replacingOccurrences(of: "\"", with: "\"\"", options: .literal)
+        return "\"\(escaped)\""
+    }
+
+    static func panelMessage(rowCount: Int, totalCount: Int) -> String {
+        rowCount == totalCount
+            ? "Exports \(BatchSummary.files(rowCount)), in the order shown."
+            : "Exports only the \(BatchSummary.files(rowCount)) shown, of \(totalCount) in the list, in the order shown."
+    }
+
+    static func defaultFileName(for date: Date = .now, timeZone: TimeZone = .current) -> String {
+        let day = date.formatted(Date.ISO8601FormatStyle(timeZone: timeZone).year().month().day())
+        return "Bit Check Results \(day).csv"
+    }
+}
+
 nonisolated private struct QueuedFileCandidate: Sendable {
     let fileURL: URL
     let metadata: FileMetadata
@@ -6632,7 +6755,7 @@ nonisolated enum ResultTone: Equatable {
 /// What the Verdict column and the inspector headline show for a file: the
 /// class of its verdict, or its run state when it has none. Declared in sort
 /// order, files that need attention first. `AnalysisVerdict.label` keeps the
-/// longer wording used in CSV exports.
+/// longer wording used in the training CSV.
 nonisolated enum ResultOutcome: Int, CaseIterable, Comparable, Sendable {
     case defective
     case transcoded
@@ -7514,7 +7637,7 @@ nonisolated enum TrainingLabelParser {
     }
 }
 
-struct ValidationResult: Identifiable {
+nonisolated struct ValidationResult: Identifiable, Sendable {
     // Worked out once: the table reads these for every row at each update.
     let id: String
     let sortFileName: String
@@ -7583,7 +7706,7 @@ struct ValidationResult: Identifiable {
     }
 
     /// Import reads the stream; a failed analysis may not have.
-    private var knownStream: StreamProperties? { analysis?.stream ?? stream }
+    var knownStream: StreamProperties? { analysis?.stream ?? stream }
 
     /// Codec and bitrate, e.g. "MP3 · 320 kbps". The stated bitrate is used
     /// when the stream has one, otherwise the measured average.

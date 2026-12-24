@@ -27,12 +27,14 @@ Once running:
 - Search file and folder names with ⌘F, or use the **Filter** menu. **Needs Review** shows every file with a likely transcode, a defect, a warning, or no clear answer. The status bar totals always cover the whole list.
 - Press Delete to remove the selected files from the list. Removing files and **Clear List** can be undone until the next analysis starts, and never touch the files themselves.
 - Copy the selected results with ⌘C and paste them into a spreadsheet, one line per file: path, format, estimated source, verdict, and integrity.
+- Save the list as a CSV file with **Export Results…** in the **File** menu. See [Exporting Results](#exporting-results).
 
 | Command | Shortcut |
 |---|---|
 | Add Files or Folders | ⌘O |
 | Analyse / Analyse Selected | ⌘R / ⇧⌘R |
 | Cancel | ⌘. |
+| Export Results | ⇧⌘E |
 | View Spectrogram | ⌘Y |
 | Show in Finder | ⌥⌘R |
 | Remove from List / Clear List | ⌫ / ⌥⌘⌫ |
@@ -63,6 +65,17 @@ The confidence score, out of 100, is a heuristic for the strength of the source 
 The detected cutoff is kept separate from the estimated source bitrate. A premature, stable cutoff in a lossless container is evidence of an earlier lossy source; a spectrum extending towards Nyquist without a clear shelf supports a lossless interpretation.
 
 Colour only repeats what the symbol and text already say: green for nothing found, orange for something to review, and red for a likely transcode or a defect.
+
+### Exporting Results
+
+**Export Results…** saves the files the table currently shows, in its current order. A search or filter leaves the rest out, and the save panel says how many files will be saved; clear the search and filters to export the whole list. The command is available when no import or analysis is running.
+
+Each file is one row: name, folder, format, codec, bitrate, sample rate, channels, duration, verdict, estimated source, confidence score, integrity with the detail of its most serious finding, detected cutoff, and a short explanation.
+
+- Files without a result are included, and **Verdict** says why: **Not analysed**, **Cancelled**, **Could not decode** or **No estimate**.
+- The confidence score is filled in only where the verdict supports an estimate. As in the app, it is not a probability.
+- The detected cutoff is left empty for **No lossy trace**, where it would only mark the natural edge of the recording.
+- The file is UTF-8 and opens in Numbers and Excel. A name that begins with `=`, `+`, `-` or `@` gets a leading apostrophe, so a spreadsheet does not run it as a formula.
 
 ### Spectrogram Viewer
 
