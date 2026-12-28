@@ -576,6 +576,7 @@ A default-on full-stream pass decodes the whole stream, grades what it finds, an
 ```
 chunkFrames = 32768
 declaredFrames = container length reported by the decoder
+    linear PCM in WAV, RF64 or BW64: max(that length, stated data size / bytes per frame)
 
 while declaredFrames == 0 or decodedFrames < declaredFrames:
     read min(chunkFrames, declaredFrames - decodedFrames) frames
@@ -656,6 +657,12 @@ Rationale:
 - **Duration.** The shortfall must exceed both one second and 0.5% of the declared length. This leaves headroom for codec priming, padding and estimated lengths. A file whose decodable audio ends early, or whose header claims more frames than exist, ends at end-of-file before the declared length.
 - **Silence.** Long silence is common in hidden tracks and classical recordings, so it is informational only.
 
+### WAV stated length
+
+The system decoder shortens a cut-off WAV file's length to the bytes present, so the size is read from the header itself: the `data` chunk size, or the 64-bit size in the `ds64` chunk when an RF64 or BW64 file gives the `data` size as `FFFFFFFF`. The audio then ends at end-of-file before the declared length, and the duration rule above applies.
+
+A program writing to a stream cannot return to fill the size in. These values are therefore placeholders, not lengths, and are ignored: 0, `7FFF0000`–`8000FFFF`, and `FFFF0000` or above. The system decoder finds no audio behind a size of 0, so that file still reports `emptyStream`.
+
 ### MPEG audio frame check
 
 The system decoder conceals MPEG frame damage and reports a shortened stream as complete, so MPEG audio files (Layer I–III format IDs, or an `mp3`, `mp2`, `mp1` or `mpga` extension) are also walked as bytes, memory-mapped, without decoding.
@@ -693,7 +700,8 @@ A frame whose header is valid counts even when damage follows it, so inserted by
 Limits of what the system decoder exposes:
 
 - A header that understates the length is invisible, because decoding stops at the declared length.
-- Truncated WAV and ADTS files report a length derived from the bytes present, so they look intact.
+- ADTS files, and MP3 files without a Xing, Info or VBRI frame count, state no length, so a truncated one looks intact. The decoder reports none for a cut-off Ogg file either, and a missing end-of-stream mark is not checked.
+- A truncated WAV file is found only when its header states a size and it holds linear PCM.
 - An MP4 that has lost its sample tables cannot be opened and reports `unreadable`.
 
 When spectral analysis fails, the full-stream pass still runs and the result keeps no verdict. A truncation or decode failure found there gives the row the defect label. An `unreadable` stream reads "Could not decode" instead, because a valid stream can use features the system decoder does not support, such as the very small fixed FLAC block sizes some encoders write.

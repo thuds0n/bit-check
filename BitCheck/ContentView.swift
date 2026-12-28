@@ -2493,9 +2493,16 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         let format = audioFile.processingFormat
         let sampleRate = format.sampleRate
         let channelCount = Int(format.channelCount)
-        let declaredFrames = max(0, audioFile.length)
+        let storedFormat = audioFile.fileFormat.streamDescription.pointee
+        let formatID = storedFormat.mFormatID
+        // The system shortens a cut-off WAV file's length to the bytes that are
+        // left, so the length its header states is read separately.
+        var declaredFrames = max(0, audioFile.length)
+        if formatID == kAudioFormatLinearPCM, storedFormat.mBytesPerFrame > 0,
+           let bytes = waveDeclaredDataBytes(file: file) {
+            declaredFrames = max(declaredFrames, AVAudioFramePosition(bytes / Int(storedFormat.mBytesPerFrame)))
+        }
         let chunkFrames: AVAudioFrameCount = 32_768
-        let formatID = audioFile.fileFormat.streamDescription.pointee.mFormatID
         // A WAV or AIFF extension can hold ADPCM or µ-law; only linear PCM,
         // ALAC and FLAC are graded as lossless.
         let detectedCodec = CodecProfile.detect(formatID: formatID, fileExtension: file.pathExtension)
@@ -2871,6 +2878,41 @@ nonisolated enum NativeTrueBitrateAnalyzer {
                 )
             }
             position += 1
+        }
+        return nil
+    }
+
+    // MARK: - WAV declared length
+
+    /// The size a WAV, RF64 or BW64 header gives for its audio, or nil when it
+    /// gives none: a program that writes to a stream cannot go back to fill the
+    /// size in, and leaves zero or a value near a 32-bit limit.
+    static func waveDeclaredDataBytes(file: URL) -> Int? {
+        guard let data = try? Data(contentsOf: file, options: .alwaysMapped) else { return nil }
+        return data.withUnsafeBytes { bytes in waveDeclaredDataBytes(bytes: bytes) }
+    }
+
+    static func waveDeclaredDataBytes(bytes: UnsafeRawBufferPointer) -> Int? {
+        let isLong = matches(bytes, at: 0, "RF64") || matches(bytes, at: 0, "BW64")
+        guard isLong || matches(bytes, at: 0, "RIFF"), matches(bytes, at: 8, "WAVE") else { return nil }
+        var longSize: Int?
+        var offset = 12
+        // Far more chunks than a real file has, in case one is broken.
+        for _ in 0..<1_000 {
+            guard let size = littleEndianUInt32(bytes, at: offset + 4) else { return nil }
+            if matches(bytes, at: offset, "data") {
+                // 64-bit files keep the size in the `ds64` chunk instead.
+                if isLong, size == 0xFFFF_FFFF { return longSize }
+                let isPlaceholder = size == 0 || (0x7FFF_0000...0x8000_FFFF).contains(size) || size >= 0xFFFF_0000
+                return isPlaceholder ? nil : size
+            }
+            if isLong, matches(bytes, at: offset, "ds64"),
+               let low = littleEndianUInt32(bytes, at: offset + 16),
+               let high = littleEndianUInt32(bytes, at: offset + 20),
+               high < 1 << 16, low > 0 || high > 0 {
+                longSize = high << 32 | low
+            }
+            offset += 8 + size + size % 2
         }
         return nil
     }
@@ -6559,7 +6601,7 @@ nonisolated struct IntegrityFinding: Equatable, Sendable, Identifiable {
         case decodeFailure
         /// The stream opened and decoded no frames.
         case emptyStream
-        /// Fewer frames decoded than the container declares.
+        /// Fewer frames decoded than the file's header declares.
         case durationShortfall
         /// MPEG audio frames are missing against the Xing, Info or VBRI count.
         case frameCountShortfall

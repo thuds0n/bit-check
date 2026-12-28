@@ -982,6 +982,77 @@ struct BitCheckTests {
         try expectDefectiveResult(for: truncatedAAC)
     }
 
+    @Test func truncatedWAVIsTechnicallyDefective() throws {
+        let directory = try makeTemporaryDirectory("bit-check-truncated-wav")
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let intact = directory.appending(path: "intact.wav")
+        try writeBroadbandSource(to: intact, durationSeconds: 8)
+        let whole = NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: intact)
+        #expect(whole.declaredFrames == 8 * 48_000)
+        #expect(whole.decodedFrames == 8 * 48_000)
+        #expect(whole.defects.isEmpty)
+
+        // The system reports only the audio that is left; the header still
+        // states all 8 s.
+        let truncated = directory.appending(path: "truncated.wav")
+        try truncate(intact, to: truncated, keeping: 0.6)
+        #expect(try AVAudioFile(forReading: truncated).length < 5 * 48_000)
+        let evidence = NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: truncated)
+        #expect(evidence.readError == nil)
+        #expect(evidence.reachedEndOfFileEarly)
+        #expect(evidence.declaredFrames == 8 * 48_000)
+        #expect(abs(evidence.decodedSeconds - 4.8) < 0.1)
+        #expect(evidence.defects.map(\.kind) == [.durationShortfall])
+        try expectDefectiveResult(for: truncated)
+
+        // Written to a stream, the same bytes carry a placeholder size.
+        var bytes = try Data(contentsOf: intact)
+        let sizeOffset = try #require(bytes.range(of: Data("data".utf8))).upperBound
+        for placeholder: UInt32 in [0x7FFF_F000, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF] {
+            for index in 0..<4 { bytes[sizeOffset + index] = UInt8(truncatingIfNeeded: placeholder >> (8 * index)) }
+            let streamed = directory.appending(path: "streamed-\(placeholder).wav")
+            try bytes.write(to: streamed)
+            let evidence = NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: streamed)
+            #expect(evidence.decodedFrames == 8 * 48_000)
+            #expect(evidence.defects.isEmpty, "\(placeholder): \(evidence.findingKeys)")
+        }
+    }
+
+    @Test func waveHeaderStatesItsDataSize() {
+        func little(_ value: UInt64, _ count: Int) -> [UInt8] {
+            (0..<count).map { UInt8(truncatingIfNeeded: value >> (8 * UInt64($0))) }
+        }
+        func chunk(_ id: String, _ body: [UInt8], size: UInt64? = nil) -> [UInt8] {
+            Array(id.utf8) + little(size ?? UInt64(body.count), 4) + body
+        }
+        func size(_ form: String, _ chunks: [UInt8]...) -> Int? {
+            let bytes = Array(form.utf8) + little(0, 4) + Array("WAVE".utf8) + chunks.flatMap { $0 }
+            return bytes.withUnsafeBytes { NativeTrueBitrateAnalyzer.waveDeclaredDataBytes(bytes: $0) }
+        }
+        let format = chunk("fmt ", Array(repeating: 0, count: 16))
+        let long = chunk("ds64", little(0, 8) + little(6_000_000_000, 8) + little(0, 12))
+        let unset = chunk("ds64", little(0, 28))
+        let data = chunk("data", [1, 2, 3, 4], size: 1_000)
+        let longData = chunk("data", [1, 2, 3, 4], size: 0xFFFF_FFFF)
+
+        #expect(size("RIFF", format, data) == 1_000)
+        // An odd-sized chunk is followed by a padding byte.
+        #expect(size("RIFF", format, chunk("LIST", [0, 0, 0]) + [0], data) == 1_000)
+        #expect(size("RF64", long, format, longData) == 6_000_000_000)
+        #expect(size("BW64", long, format, longData) == 6_000_000_000)
+        #expect(size("RF64", long, format, data) == 1_000)
+        // No size stated, or nothing to read it from.
+        #expect(size("RF64", unset, format, longData) == nil)
+        #expect(size("RF64", chunk("ds64", little(.max, 8) + little(.max, 8) + little(0, 12)), longData) == nil)
+        #expect(size("RIFF", format, longData) == nil)
+        #expect(size("RIFF", format, chunk("data", [], size: 0)) == nil)
+        #expect(size("RIFF", format) == nil)
+        #expect(size("RIFF", chunk("LIST", [], size: 0xFFFF_FFF0)) == nil)
+        #expect(size("FORM", format, data) == nil)
+        #expect([UInt8]().withUnsafeBytes { NativeTrueBitrateAnalyzer.waveDeclaredDataBytes(bytes: $0) } == nil)
+    }
+
     @Test func headerDurationBeyondDecodedFramesIsTechnicallyDefective() throws {
         let directory = try makeTemporaryDirectory("bit-check-header-mismatch")
         defer { try? FileManager.default.removeItem(at: directory) }
