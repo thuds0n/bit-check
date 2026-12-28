@@ -711,6 +711,208 @@ struct BitCheckTests {
         #expect(SpectrogramAxes.timeText(61.25, tenths: true) == "1:01.3")
     }
 
+    @Test func tagsAreWordedAlikeAcrossFormats() {
+        let id3 = MusicTags(items: [
+            ("id3/TIT2", " Title\n"), ("id3/TPE1", "Artist"), ("id3/TPE2", "Artist"), ("id3/TALB", "Album"),
+            ("id3/TRCK", "03/12"), ("id3/TPOS", "1/1"), ("id3/TDRC", "1999-06-12"), ("id3/TORY", "1975"),
+        ])
+        #expect(id3.title == "Title" && id3.album == "Album" && id3.track == "3 of 12" && id3.year == "1999")
+        let vorbis = MusicTags(items: [
+            ("vorb/Artist", "One"), ("vorb/ARTIST", "Two"), ("vorb/ARTIST", "One"), ("vorb/ALBUM ARTIST", "Various"),
+            ("vorb/TRACKNUMBER", "3"), ("vorb/TRACKTOTAL", "12"), ("vorb/DATE", "c. 1970"),
+        ])
+        #expect(vorbis.artist == "One, Two" && vorbis.albumArtist == "Various")
+        #expect(vorbis.track == "3 of 12" && vorbis.year == "c. 1970")
+        let iTunes = MusicTags(items: [
+            ("itsk/\u{A9}nam", "Title"), ("itsk/\u{A9}ART", "Artist"), ("itsk/aART", "Band"),
+            ("itsk/\u{A9}day", "2001-02-03T08:00:00Z"),
+        ])
+        #expect(iTunes.title == "Title" && iTunes.artist == "Artist" && iTunes.albumArtist == "Band")
+        #expect(iTunes.year == "2001")
+        #expect(MusicTags(items: [("common/title", "Other"), ("id3/TIT2", "First")]).title == "First")
+        #expect(MusicTags(items: [("id3/TIT2", " \0 "), ("id3/TRCK", "0/0")]).isEmpty)
+
+        #expect(MusicTags.position("A1") == "A1" && MusicTags.position("0") == nil && MusicTags.position("7/") == "7")
+        #expect(MusicTags.cleaned("Two\nlines\tand\0more") == "Two lines and more")
+        #expect(MusicTags.cleaned(String(repeating: "a", count: 5_000))?.count == 1_000)
+        #expect(MusicTags.cleaned("a" + String(repeating: "\u{301}", count: 5_000))?.unicodeScalars.count == 1_000)
+        #expect(MusicTags.cleaned("می\u{200C}خواهم") == "می\u{200C}خواهم")
+        let crowd = (0..<500).map { MusicTags.Item(key: "vorb/ARTIST", text: "Artist number \($0)") }
+        #expect(MusicTags(items: crowd).artist?.count == 1_000)
+        #expect(MusicTags.year("20231105") == "2023" && MusicTags.year("20239905") == "20239905")
+        #expect(TagReader.numberPair(Data([0, 0, 0, 3, 1, 4, 0, 0])) == "3/260" && TagReader.numberPair(Data([0, 0])) == nil)
+        #expect(TagReader.repaired("BjÃ¶rk") == "Björk" && TagReader.repaired("Björk") == "Björk")
+        #expect(TagReader.repaired("日本") == "日本")
+    }
+
+    @Test func tagsAndArtworkAreReadFromFiles() async throws {
+        let directory = try makeTemporaryDirectory("bit-check-tags")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "source.wav")
+        let flac = directory.appending(path: "plain.flac")
+        try writeSpectrogramSource(to: source, sampleRate: 44_100, durationSeconds: 1)
+        try convert(source, to: flac, fileFormat: "flac", dataFormat: "flac")
+        #expect(await TagReader.read(source, container: kAudioFileWAVEType) == MusicTags())
+        #expect(await TagReader.read(flac, container: kAudioFileFLACType) == MusicTags())
+        #expect(await TagReader.read(directory.appending(path: "missing.flac"), container: nil).isEmpty)
+
+        func big(_ value: Int) -> Data { Data([24, 16, 8, 0].map { UInt8(value >> $0 & 0xFF) }) }
+        func little(_ value: Int) -> Data { Data(big(value).reversed()) }
+        func image(width: Int) throws -> Data {
+            let bitmap = try #require(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: 100, bitsPerSample: 8, samplesPerPixel: 3,
+                hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+            ))
+            return try #require(bitmap.representation(using: .png, properties: [:]))
+        }
+
+        // WAV: text the system misreads, after an odd-sized chunk to step over.
+        func info(_ id: String, _ text: Data) -> Data {
+            Data(id.utf8) + little(text.count) + text + Data(count: text.count % 2)
+        }
+        let list = Data("INFO".utf8) + info("INAM", Data("Ágætis\0".utf8)) + info("IART", Data([0x42, 0xE9]))
+            + info("IPRD", Data("Album".utf8)) + info("ICRD", Data("1999".utf8)) + info("IPRT", Data("3".utf8))
+        var wave = try Data(contentsOf: source) + Data("junk".utf8) + little(3) + Data(count: 4)
+            + Data("LIST".utf8) + little(list.count) + list
+        wave.replaceSubrange(4..<8, with: little(wave.count - 8))
+        let taggedWave = directory.appending(path: "tagged.wav")
+        try wave.write(to: taggedWave)
+        let waveTags = await TagReader.read(taggedWave, container: kAudioFileWAVEType)
+        #expect(waveTags.title == "Ágætis" && waveTags.artist == "Bé" && waveTags.album == "Album")
+        #expect(waveTags.year == "1999" && waveTags.track == "3" && !waveTags.hasArtwork)
+        // Leftovers after the text, and a missing byte after an odd size.
+        var loose = Data("INAM".utf8) + little(8) + Data("Real\0OLD".utf8)
+        loose += Data("IART".utf8) + little(3) + Data("One".utf8)
+        loose += Data("IPRD".utf8) + little(2) + Data("Al".utf8)
+        #expect(TagReader.waveInfo(in: loose).map(\.text) == ["Real", "One", "Al"])
+        // A 64-bit file, with its text after the audio and in a second list.
+        func chunk(_ id: String, _ body: Data) -> Data { Data(id.utf8) + little(body.count) + body }
+        let unknownSize = Data(repeating: 0xFF, count: 4)
+        var long = Data("RF64".utf8) + unknownSize + Data("WAVE".utf8)
+        long += chunk("ds64", Data(count: 8) + little(6) + Data(count: 16))
+        long += chunk("LIST", Data("INFO".utf8) + info("ISFT", Data("Writer".utf8)))
+        long += Data("data".utf8) + unknownSize + Data(count: 6)
+        long += chunk("LIST", list)
+        let longWave = directory.appending(path: "long.wav")
+        try long.write(to: longWave)
+        #expect(TagReader.waveInfo(of: longWave).first?.text == "Ágætis")
+        // Cut anywhere, a file must fail quietly.
+        for length in stride(from: 0, to: wave.count, by: 997) + [wave.count - 9, wave.count - 1] {
+            try wave.prefix(length).write(to: taggedWave)
+            _ = TagReader.waveInfo(of: taggedWave)
+        }
+
+        // FLAC: comments and two pictures, the front cover second.
+        func picture(_ kind: Int, _ data: Data) -> Data {
+            big(kind) + big(9) + Data("image/png".utf8) + big(0) + Data(count: 16) + big(data.count) + data
+        }
+        func block(_ type: UInt8, _ body: Data) -> Data { Data([type]) + big(body.count).dropFirst() + body }
+        let comments = ["TITLE=Títle", "ARTIST=One", "ARTIST=Two", "ALBUM=Album", "TRACKNUMBER=3"]
+        let vorbis = little(0) + little(comments.count) + comments.reduce(Data()) { $0 + little($1.utf8.count) + Data($1.utf8) }
+        let front = try image(width: 200)
+        let plain = try Data(contentsOf: flac)
+        let blocks = try block(4, vorbis) + block(6, picture(4, image(width: 50))) + block(6, picture(3, front))
+        // The first block, the stream's own properties, is always 34 bytes long.
+        // Its last-block flag is cleared, and the audio's other blocks follow.
+        var tagged = plain.prefix(4) + Data([plain[4] & 0x7F]) + plain[5..<42] + blocks
+        if plain[4] & 0x80 == 0 {
+            // Any comments already there would be a second set.
+            var offset = 42
+            var isLast = false
+            while !isLast {
+                isLast = plain[offset] & 0x80 != 0
+                offset += 4 + plain[(offset + 1)..<(offset + 4)].reduce(0) { $0 << 8 | Int($1) }
+            }
+            tagged += block(0x81, Data(count: 16)) + plain[offset...]
+        } else {
+            tagged += block(0x81, Data(count: 16)) + plain[42...]
+        }
+        // Named as something else, as a renamed download can be.
+        for name in ["tagged.flac", "tagged.m4a"] {
+            let file = directory.appending(path: name)
+            try tagged.write(to: file)
+            let tags = await TagReader.read(file, container: kAudioFileFLACType)
+            #expect(tags.title == "Títle" && tags.artist == "One, Two" && tags.track == "3" && tags.hasArtwork, "\(name)")
+            #expect(TagReader.flacContents(of: file, wantsPicture: true)?.picture == front)
+            let artwork = try #require(await TagReader.artwork(of: file, container: kAudioFileFLACType, maxPixels: 100))
+            #expect(artwork.width == 100 && artwork.height == 50)
+        }
+        // The cover as a comment instead of a block of its own.
+        let coverComment = Data(("METADATA_BLOCK_PICTURE=" + picture(3, front).base64EncodedString()).utf8)
+        let coverBlock = block(4, little(0) + little(1) + little(coverComment.count) + coverComment)
+        let audioStart = 42 + blocks.count
+        let commented = directory.appending(path: "commented.flac")
+        try (tagged.prefix(42) + coverBlock + tagged.dropFirst(audioStart)).write(to: commented)
+        #expect(await TagReader.read(commented, container: kAudioFileFLACType).hasArtwork)
+        #expect(await TagReader.artwork(of: commented, container: kAudioFileFLACType, maxPixels: 100)?.width == 100)
+        let cut = directory.appending(path: "cut.flac")
+        for length in stride(from: 0, to: 42 + blocks.count, by: 13) {
+            try tagged.prefix(length).write(to: cut)
+            _ = TagReader.flacContents(of: cut, wantsPicture: true)
+        }
+        // An ID3 tag in front hides the comments from the system. They win, and it fills the gaps.
+        var frames = Data("TIT2".utf8) + big(4) + Data(count: 3) + Data("ID3".utf8)
+        frames += Data("TYER".utf8) + big(5) + Data(count: 3) + Data("1999".utf8)
+        let prefixed = directory.appending(path: "prefixed.flac")
+        let id3Header = Data("ID3".utf8) + Data([3, 0, 0, 0, 0, 0, UInt8(frames.count)])
+        try (id3Header + frames + tagged).write(to: prefixed)
+        let both = await TagReader.read(prefixed, container: kAudioFileFLACType)
+        #expect(both.title == "Títle" && both.album == "Album" && both.year == "1999" && both.hasArtwork)
+        #expect(TagReader.picture(in: big(3) + big(.init(Int32.max))) == nil)
+    }
+
+    @Test func slowTagReadsAreAbandoned() async {
+        #expect(await TagReader.limited(to: .seconds(60)) { 1 } == 1)
+        // Neither the time limit nor cancelling waits for work that ignores both.
+        let clock = ContinuousClock()
+        let start = clock.now
+        let stuck: @Sendable () async -> Int = {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global().asyncAfter(deadline: .now() + 20) { continuation.resume(returning: 1) }
+            }
+        }
+        #expect(await TagReader.limited(to: .milliseconds(50), stuck) == nil)
+        let task = Task { await TagReader.limited(to: .seconds(60), stuck) }
+        task.cancel()
+        #expect(await task.value == nil)
+        #expect(clock.now - start < .seconds(15))
+    }
+
+    @Test @MainActor func importedTagsReachTheInspectorTheTableAndSearch() async throws {
+        let directory = try makeTemporaryDirectory("bit-check-tag-import")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appending(path: "01.wav")
+        try writeSpectrogramSource(to: file, sampleRate: 44_100, durationSeconds: 1)
+        let text = Data("INFOIART".utf8) + Data([6, 0, 0, 0]) + Data("Björk".utf8)
+        var wave = try Data(contentsOf: file) + Data("LIST".utf8) + Data([UInt8(text.count), 0, 0, 0]) + text
+        let size = UInt32(wave.count - 8)
+        wave.replaceSubrange(4..<8, with: (0..<4).map { UInt8(size >> ($0 * 8) & 0xFF) })
+        try wave.write(to: file)
+
+        let viewModel = ValidationViewModel(analysisOperation: { _, _ in fatalError("Not analysed here") })
+        viewModel.enqueue(urls: [file])
+        while viewModel.isImporting { try await Task.sleep(for: .milliseconds(10)) }
+        let row = try #require(viewModel.results.first)
+        #expect(row.tags.artist == "Björk" && row.sortArtist == "björk" && row.sortAlbum.isEmpty)
+        #expect(ResultInspection(result: row).tags == [.init(label: "Artist", value: "Björk")])
+        viewModel.filter.searchText = "bjork"
+        #expect(viewModel.visibleResults.count == 1)
+        viewModel.filter.searchText = "nobody"
+        #expect(viewModel.visibleResults.isEmpty)
+    }
+
+    @Test func inspectorLeavesOutARepeatedAlbumArtist() {
+        var tags = MusicTags()
+        tags.artist = "Band"
+        tags.albumArtist = "Band"
+        func labels() -> [String] {
+            ResultInspection(state: .pending, status: "", stream: nil, analysis: nil, tags: tags).tags.map(\.label)
+        }
+        #expect(labels() == ["Artist"])
+        tags.albumArtist = "Various"
+        #expect(labels() == ["Artist", "Album artist"])
+    }
+
     @Test func fullStreamReadCapturesClippingAndSilenceEvidence() throws {
         let fileURL = FileManager.default.temporaryDirectory
             .appending(path: "bit-check-technical-quality-\(UUID().uuidString).wav")

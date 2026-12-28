@@ -3,6 +3,7 @@ import Accelerate
 import AVFoundation
 import AudioToolbox
 import Combine
+import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -119,7 +120,7 @@ struct ContentView: View {
                 // Fixed, and narrow enough for the smallest list: the toolbar hides
                 // a field that does not fit and overlaps one that changes width.
                 .frame(width: 150)
-                .help("Search file and folder names")
+                .help("Search file names, folders and tags")
             }
         }
     }
@@ -161,6 +162,24 @@ struct ContentView: View {
             }
             .width(min: 90, ideal: 160)
             .customizationID("folder")
+            .defaultVisibility(.hidden)
+
+            TableColumn("Artist", value: \.sortArtist) { item in
+                Text(item.tags.artist ?? "—")
+                    .lineLimit(1)
+                    .help(item.tags.artist ?? "")
+            }
+            .width(min: 90, ideal: 150)
+            .customizationID("artist")
+            .defaultVisibility(.hidden)
+
+            TableColumn("Album", value: \.sortAlbum) { item in
+                Text(item.tags.album ?? "—")
+                    .lineLimit(1)
+                    .help(item.tags.album ?? "")
+            }
+            .width(min: 90, ideal: 160)
+            .customizationID("album")
             .defaultVisibility(.hidden)
 
             TableColumn("Format", value: \.formatSortKey) { item in
@@ -277,7 +296,7 @@ private struct SearchField: NSViewRepresentable {
     func makeNSView(context: Context) -> NSSearchField {
         let field = NSSearchField()
         field.placeholderString = prompt
-        field.setAccessibilityLabel("Search files and folders")
+        field.setAccessibilityLabel("Search files, folders and tags")
         field.delegate = context.coordinator
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -563,6 +582,17 @@ private struct ResultInspectorView: View {
                 ForEach(inspection.levels, content: InspectionRowView.init)
             }
 
+            Section("Tags") {
+                if result.tags.hasArtwork {
+                    ArtworkView(file: result.fileURL, container: result.knownStream?.containerTypeID)
+                }
+                if inspection.tags.isEmpty {
+                    Text(result.tags.hasArtwork ? "No text tags." : "No tags found.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(inspection.tags, content: InspectionRowView.init)
+            }
+
             rows("File", inspection.stream)
             rows("Measured Bandwidth", inspection.bandwidth)
 
@@ -584,6 +614,52 @@ private struct ResultInspectorView: View {
             Section(title) {
                 ForEach(rows, content: InspectionRowView.init)
             }
+        }
+    }
+}
+
+/// A file's cover, read when the file is selected. Its space is taken from the
+/// start, so the rows below do not move when it arrives.
+private struct ArtworkView: View {
+    let file: URL
+    let container: AudioFileTypeID?
+    @State private var image: CGImage?
+    @State private var hasFailed = false
+    @Environment(\.displayScale) private var displayScale
+
+    private static let side = 120.0
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(decorative: image, scale: displayScale)
+                    .resizable()
+                    .scaledToFit()
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+            } else {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(.quaternary)
+                    .overlay {
+                        if hasFailed {
+                            Image(systemName: "photo").foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(width: Self.side)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: Self.side)
+        .accessibilityElement()
+        .accessibilityAddTraits(.isImage)
+        .accessibilityLabel(hasFailed ? "Album artwork, unreadable" : "Album artwork")
+        .help(hasFailed ? "The artwork could not be read" : "")
+        .task {
+            let artwork = await TagReader.artwork(
+                of: file, container: container, maxPixels: Int(Self.side * 2 * displayScale)
+            )
+            guard !Task.isCancelled else { return }
+            image = artwork
+            hasFailed = artwork == nil
         }
     }
 }
@@ -1667,7 +1743,7 @@ final class ValidationViewModel: ObservableObject {
         if filter.isActive {
             visible.removeAll {
                 !filter.includes(
-                    fileName: $0.fileURL.lastPathComponent, folder: $0.folderText,
+                    fileName: $0.fileURL.lastPathComponent, folder: $0.folderText, tags: $0.tagText,
                     outcome: $0.outcome, integrity: $0.integrity
                 )
             }
@@ -2069,7 +2145,7 @@ final class ValidationViewModel: ObservableObject {
             )
             let work = Task.detached(priority: .userInitiated) {
                 defer { continuation.finish() }
-                return Self.scan(urls, supportedExtensions: supportedExtensions) { continuation.yield($0) }
+                return await Self.scan(urls, supportedExtensions: supportedExtensions) { continuation.yield($0) }
             }
             let scan = await withTaskCancellationHandler {
                 for await step in progress {
@@ -2096,17 +2172,20 @@ final class ValidationViewModel: ObservableObject {
         if !added.isEmpty {
             queuedFiles = Set(queuedFiles).union(added.map(\.fileURL)).sorted { $0.path < $1.path }
             results = (results + added.map {
-                defaultResult(for: $0.fileURL, metadata: $0.metadata, folder: $0.folder)
+                defaultResult(for: $0.fileURL, metadata: $0.metadata, folder: $0.folder, tags: $0.tags)
             })
             .sorted { $0.fileURL.path < $1.fileURL.path }
         }
         statusMessage = scan.message(addedCount: added.count)
     }
 
-    private func defaultResult(for file: URL, metadata: FileMetadata, folder: String? = nil) -> ValidationResult {
+    private func defaultResult(
+        for file: URL, metadata: FileMetadata, folder: String? = nil, tags: MusicTags = MusicTags()
+    ) -> ValidationResult {
         ValidationResult(
             fileURL: file,
             folder: folder,
+            tags: tags,
             actualBitrate: "—",
             frequency: "—",
             confidence: "—",
@@ -2126,7 +2205,7 @@ final class ValidationViewModel: ObservableObject {
         _ urls: [URL],
         supportedExtensions: Set<String>,
         report: (ImportProgress) -> Void
-    ) -> ImportScan {
+    ) async -> ImportScan {
         var folderByFile: [URL: String?] = [:]
         var skipped = Set<URL>()
 
@@ -2163,8 +2242,10 @@ final class ValidationViewModel: ObservableObject {
             if candidates.count.isMultiple(of: 20) {
                 report(ImportProgress(read: candidates.count, total: folderByFile.count))
             }
+            let metadata = NativeTrueBitrateAnalyzer.inspect(file: file)
             candidates.append(QueuedFileCandidate(
-                fileURL: file, metadata: NativeTrueBitrateAnalyzer.inspect(file: file), folder: folder
+                fileURL: file, metadata: metadata, folder: folder,
+                tags: await TagReader.read(file, container: metadata.stream.containerTypeID)
             ))
         }
         return ImportScan(candidates: candidates, skippedCount: skipped.count)
@@ -5307,6 +5388,401 @@ nonisolated struct FileMetadata: Sendable {
     }
 }
 
+// MARK: - Music tags
+
+/// The descriptive tags a file carries, as text ready to show. A tag the file
+/// lacks is nil.
+nonisolated struct MusicTags: Equatable, Sendable {
+    var title: String?
+    var artist: String?
+    var album: String?
+    var albumArtist: String?
+    var track: String?
+    var disc: String?
+    var year: String?
+    var hasArtwork = false
+
+    /// One tag as stored: a namespaced key such as "id3/TIT2", and its text.
+    typealias Item = (key: String, text: String)
+
+    /// Keys for each tag, best first, across Vorbis comments, ID3, iTunes and
+    /// the text chunks of WAV and AIFF, then the system's own idea of it.
+    private static let titleKeys = ["vorb/title", "id3/tit2", "id3/tt2", "itsk/\u{A9}nam", "caaf/info-title", "common/title"]
+    private static let artistKeys = [
+        "vorb/artist", "id3/tpe1", "id3/tp1", "itsk/\u{A9}art", "caaf/info-artist", "common/artist",
+    ]
+    private static let albumKeys = [
+        "vorb/album", "id3/talb", "id3/tal", "itsk/\u{A9}alb", "caaf/info-album", "common/albumname",
+    ]
+    private static let albumArtistKeys = [
+        "vorb/albumartist", "vorb/album artist", "vorb/album_artist", "id3/tpe2", "id3/tp2", "itsk/aart",
+    ]
+    private static let trackKeys = ["vorb/tracknumber", "id3/trck", "id3/trk", "itsk/trkn", "caaf/info-track number"]
+    private static let trackTotalKeys = ["vorb/tracktotal", "vorb/totaltracks"]
+    private static let discKeys = ["vorb/discnumber", "id3/tpos", "id3/tpa", "itsk/disk"]
+    private static let discTotalKeys = ["vorb/disctotal", "vorb/totaldiscs"]
+    private static let yearKeys = [
+        "vorb/date", "vorb/year", "id3/tdrc", "id3/tyer", "id3/tye", "itsk/\u{A9}day", "caaf/info-year",
+        "caaf/info-recorded date",
+    ]
+
+    init() {}
+
+    init(items: [Item], hasArtwork: Bool = false) {
+        var textsByKey: [String: [String]] = [:]
+        for item in items {
+            guard let text = Self.cleaned(item.text) else { continue }
+            textsByKey[item.key.lowercased(), default: []].append(text)
+        }
+        func texts(_ keys: [String]) -> [String] { keys.lazy.compactMap { textsByKey[$0.lowercased()] }.first ?? [] }
+        func first(_ keys: [String]) -> String? { texts(keys).first }
+        // Vorbis comments repeat a key for each artist.
+        func all(_ keys: [String]) -> String? {
+            var seen = Set<String>()
+            let names = texts(keys).filter { seen.insert($0).inserted }
+            return Self.cleaned(names.joined(separator: ", "))
+        }
+        title = first(Self.titleKeys)
+        artist = all(Self.artistKeys)
+        album = first(Self.albumKeys)
+        albumArtist = all(Self.albumArtistKeys)
+        track = Self.position(first(Self.trackKeys), total: first(Self.trackTotalKeys))
+        disc = Self.position(first(Self.discKeys), total: first(Self.discTotalKeys))
+        year = first(Self.yearKeys).map(Self.year)
+        self.hasArtwork = hasArtwork
+    }
+
+    var isEmpty: Bool { self == MusicTags() }
+
+    /// Everything a search looks through, one tag to a line.
+    var searchText: String { [title, artist, albumArtist, album].compactMap { $0 }.joined(separator: "\n") }
+
+    /// On one line, without padding, and short enough to lay out. Tags are not
+    /// trusted; a broken one can hold anything.
+    static func cleaned(_ text: String) -> String? {
+        // Counted in scalars, as one character can hold any number of accents.
+        var scalars = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars.prefix(1_000) {
+            let isBreak = scalar.properties.generalCategory == .control || CharacterSet.newlines.contains(scalar)
+            scalars.append(isBreak ? " " : scalar)
+        }
+        let line = String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
+        return line.isEmpty ? nil : line
+    }
+
+    /// "3/12" or "03" as "3 of 12" or "3". Anything else, such as the "A1" of
+    /// a record side, stays as written.
+    static func position(_ text: String?, total: String? = nil) -> String? {
+        guard let text else { return nil }
+        let parts = text.split(separator: "/", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        guard parts.count <= 2, let number = Int(parts[0]) else { return text }
+        guard number > 0 else { return nil }
+        let count = (parts.count == 2 ? Int(parts[1]) : nil) ?? total.flatMap { Int($0) } ?? 0
+        return count > 0 ? "\(number) of \(count)" : "\(number)"
+    }
+
+    /// The year of a full date, written "1999-06-12" or "19990612", or the text as written.
+    static func year(_ text: String) -> String {
+        let digits = text.prefix { $0.isASCII && $0.isNumber }
+        let isCompactDate = digits.count == 8 && (1...12).contains(Int(digits.dropFirst(4).prefix(2)) ?? 0)
+            && (1...31).contains(Int(digits.suffix(2)) ?? 0)
+        return digits.count == 4 || isCompactDate ? String(digits.prefix(4)) : text
+    }
+}
+
+/// Reads tags and artwork without changing the file.
+nonisolated enum TagReader {
+    private static let pictureType = AVMetadataExtraAttributeKey(rawValue: "pictureType")
+
+    private struct Contents: Sendable {
+        var items: [MusicTags.Item] = []
+        var hasArtwork = false
+    }
+
+    /// Reads every tag but the artwork, of which it says only whether there is any.
+    static func read(_ file: URL, container: AudioFileTypeID? = nil) async -> MusicTags {
+        let flac = container == kAudioFileFLACType ? flacContents(of: file, wantsPicture: false) : nil
+        if let flac, !flac.hasID3 { return MusicTags(items: flac.items, hasArtwork: flac.hasPicture) }
+
+        // The system takes minutes over a file with a great many tags, and
+        // cannot be interrupted.
+        var contents = await limited(to: .seconds(5)) { await systemContents(of: file, container: container) }
+            ?? Contents()
+        if let flac {
+            contents.items += flac.items
+            contents.hasArtwork = contents.hasArtwork || flac.hasPicture
+        }
+        if [kAudioFileWAVEType, kAudioFileRF64Type, kAudioFileBW64Type].contains(container) {
+            // The system drops some of these and misreads accents in others.
+            let info = waveInfo(of: file)
+            let known = Set(info.map(\.key))
+            contents.items = info + contents.items.filter { !known.contains($0.key) }
+        }
+        return MusicTags(items: contents.items, hasArtwork: contents.hasArtwork)
+    }
+
+    /// The result of `operation`, or nil once the time is up or the caller is
+    /// cancelled. The operation may still be running then; nothing waits for it.
+    static func limited<Value: Sendable>(
+        to duration: Duration, _ operation: @escaping @Sendable () async -> Value
+    ) async -> Value? {
+        let (results, continuation) = AsyncStream.makeStream(of: Value.self)
+        let work = Task.detached {
+            continuation.yield(await operation())
+            continuation.finish()
+        }
+        let timer = Task.detached {
+            try? await Task.sleep(for: duration)
+            continuation.finish()
+        }
+        defer {
+            work.cancel()
+            timer.cancel()
+        }
+        return await results.first { _ in true }
+    }
+
+    private static func systemContents(of file: URL, container: AudioFileTypeID?) async -> Contents {
+        var contents = Contents()
+        for item in await metadata(of: file, container: container) {
+            guard !Task.isCancelled else { break }
+            if item.commonKey == .commonKeyArtwork {
+                contents.hasArtwork = true
+                continue
+            }
+            // The copyright sign that begins iTunes keys is escaped as Latin-1.
+            guard let key = item.identifier?.rawValue
+                .replacingOccurrences(of: "%A9", with: "\u{A9}").removingPercentEncoding,
+                  let text = await text(of: item, key: key)
+            else { continue }
+            contents.items.append((key, text))
+            if let common = item.commonKey, !key.hasPrefix("caaf/") {
+                contents.items.append(("common/\(common.rawValue)", text))
+            }
+        }
+        return contents
+    }
+
+    /// The front cover, or the first picture, no larger than it will be shown.
+    /// Always runs off the main actor: a large cover takes a while to decode.
+    @concurrent
+    static func artwork(of file: URL, container: AudioFileTypeID? = nil, maxPixels: Int) async -> CGImage? {
+        var data = container == kAudioFileFLACType ? flacContents(of: file, wantsPicture: true)?.picture : nil
+        if data == nil {
+            for item in await metadata(of: file, container: container) where item.commonKey == .commonKeyArtwork {
+                let isFront = (try? await item.load(.extraAttributes))?[pictureType] as? String == "Cover (front)"
+                guard data == nil || isFront, let picture = try? await item.load(.dataValue) else { continue }
+                data = picture
+                if isFront { break }
+            }
+        }
+        guard !Task.isCancelled, let data, let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+        ] as CFDictionary)
+    }
+
+    /// The system goes by the file extension and refuses one that is wrong or
+    /// unusual, so the second attempt names the type found inside the file.
+    private static func metadata(of file: URL, container: AudioFileTypeID?) async -> [AVMetadataItem] {
+        if let items = try? await AVURLAsset(url: file).load(.metadata) { return items }
+        let mimeType: String
+        switch container {
+        case kAudioFileM4AType, kAudioFileMPEG4Type, kAudioFileM4BType: mimeType = "audio/mp4"
+        case kAudioFileMP3Type: mimeType = "audio/mpeg"
+        case kAudioFileFLACType: mimeType = "audio/flac"
+        case kAudioFileWAVEType: mimeType = "audio/wav"
+        case kAudioFileAIFFType, kAudioFileAIFCType: mimeType = "audio/aiff"
+        default: return []
+        }
+        let asset = AVURLAsset(url: file, options: [AVURLAssetOverrideMIMETypeKey: mimeType])
+        return (try? await asset.load(.metadata)) ?? []
+    }
+
+    private static func text(of item: AVMetadataItem, key: String) async -> String? {
+        if key == "itsk/trkn" || key == "itsk/disk" {
+            return (try? await item.load(.dataValue)).flatMap(numberPair)
+        }
+        guard let text = try? await item.load(.stringValue) else { return nil }
+        return key.hasPrefix("caaf/") ? repaired(text) : text
+    }
+
+    /// iTunes stores a position and its total as big-endian 16-bit numbers
+    /// after two unused bytes.
+    static func numberPair(_ data: Data) -> String? {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 6 else { return nil }
+        return "\(Int(bytes[2]) << 8 | Int(bytes[3]))/\(Int(bytes[4]) << 8 | Int(bytes[5]))"
+    }
+
+    /// Undoes UTF-8 that was read as Latin-1, as the system does with the text
+    /// chunks of AIFF files.
+    static func repaired(_ text: String) -> String {
+        text.data(using: .isoLatin1).flatMap { String(data: $0, encoding: .utf8) } ?? text
+    }
+
+    // MARK: Formats the system reads only in part
+
+    /// The INFO chunks of a WAV file, under the keys the system uses for them.
+    static func waveInfo(of file: URL) -> [MusicTags.Item] {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return [] }
+        defer { try? handle.close() }
+        guard let header = read(12, from: handle), header.count == 12 else { return [] }
+        let form = String(decoding: header.prefix(4), as: UTF8.self)
+        guard ["RIFF", "RF64", "BW64"].contains(form), header.suffix(4) == Data("WAVE".utf8) else { return [] }
+        var items: [MusicTags.Item] = []
+        var longDataSize: UInt64?
+        // Far more chunks than a real file has, in case one is broken.
+        for _ in 0..<1_000 {
+            guard let chunk = read(8, from: handle), chunk.count == 8, let start = try? handle.offset() else { break }
+            let id = String(decoding: chunk.prefix(4), as: UTF8.self)
+            var size = littleEndian(chunk.suffix(4))
+            if id == "LIST", size <= 1 << 20, let body = read(Int(size), from: handle) {
+                if body.prefix(4) == Data("INFO".utf8) { items += waveInfo(in: body.dropFirst(4)) }
+            } else if id == "ds64", let body = read(16, from: handle), body.count == 16 {
+                longDataSize = littleEndian(body.suffix(8))
+            } else if id == "data", size == UInt64(UInt32.max), let longDataSize {
+                // 64-bit files keep the size of their audio in the chunk above.
+                size = longDataSize
+            }
+            guard size < 1 << 62, (try? handle.seek(toOffset: start + size + size % 2)) != nil else { break }
+        }
+        var known = Set<String>()
+        return items.filter { known.insert($0.key).inserted }
+    }
+
+    static func waveInfo(in list: Data) -> [MusicTags.Item] {
+        let keys = [
+            "INAM": "title", "IART": "artist", "IPRD": "album", "ICRD": "recorded date",
+            "IPRT": "track number", "ITRK": "track number",
+        ]
+        var items: [MusicTags.Item] = []
+        var rest = list
+        while rest.count >= 8 {
+            let id = String(decoding: rest.prefix(4), as: UTF8.self)
+            let size = Int(littleEndian(rest.dropFirst(4).prefix(4)))
+            // Text ends at the first zero; anything after it is left over.
+            let value = rest.dropFirst(8).prefix(size).prefix { $0 != 0 }
+            if !value.isEmpty, let key = keys[id],
+               let text = String(data: value, encoding: .utf8) ?? String(data: value, encoding: .windowsCP1252) {
+                items.append(("caaf/info-\(key)", text))
+            }
+            rest = rest.dropFirst(8 + size)
+            // Some writers leave out the zero that should follow an odd size.
+            if size % 2 == 1, rest.first == 0 { rest = rest.dropFirst() }
+        }
+        return items
+    }
+
+    struct FLACContents {
+        /// Whether an ID3 tag, which does not belong there, precedes the audio.
+        var hasID3 = false
+        var items: [MusicTags.Item] = []
+        var hasPicture = false
+        /// The front cover, or the first picture.
+        var picture: Data?
+    }
+
+    /// The comments and picture of a FLAC file, or nil if it is not one. The
+    /// system does not report the pictures, nor the comments behind an ID3 tag.
+    static func flacContents(of file: URL, wantsPicture: Bool) -> FLACContents? {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        guard var start = read(10, from: handle), start.count == 10 else { return nil }
+        var contents = FLACContents()
+        if start.prefix(3) == Data("ID3".utf8) {
+            contents.hasID3 = true
+            let size = start.suffix(4).reduce(0) { $0 << 7 | UInt64($1 & 0x7F) }
+            guard (try? handle.seek(toOffset: 10 + size)) != nil, let next = read(4, from: handle) else { return nil }
+            start = next
+        } else {
+            try? handle.seek(toOffset: 4)
+        }
+        guard start.prefix(4) == Data("fLaC".utf8) else { return nil }
+
+        for _ in 0..<1_000 {
+            guard let header = read(4, from: handle), header.count == 4, let start = try? handle.offset() else { break }
+            let size = Int(bigEndian(header) & 0xFF_FFFF)
+            switch header[header.startIndex] & 0x7F {
+            case 4 where contents.items.isEmpty:
+                contents.items = read(size, from: handle).map(vorbisComments) ?? []
+                // A few files keep the cover here, where the system does find it.
+                if contents.items.contains(where: { $0.key.lowercased() == "vorb/metadata_block_picture" }) {
+                    contents.hasPicture = true
+                }
+            case 6:
+                contents.hasPicture = true
+                if wantsPicture, let picture = read(size, from: handle).flatMap(picture) {
+                    if picture.isFrontCover {
+                        contents.picture = picture.data
+                        return contents
+                    }
+                    contents.picture = contents.picture ?? picture.data
+                }
+            default: break
+            }
+            guard header[header.startIndex] & 0x80 == 0, (try? handle.seek(toOffset: start + UInt64(size))) != nil
+            else { break }
+        }
+        return contents
+    }
+
+    /// The writer's name, a count, then "KEY=value" texts, each after its size.
+    static func vorbisComments(in block: Data) -> [MusicTags.Item] {
+        var rest = block
+        func number() -> Int? {
+            guard rest.count >= 4 else { return nil }
+            defer { rest = rest.dropFirst(4) }
+            return Int(littleEndian(rest.prefix(4)))
+        }
+        guard let vendor = number(), rest.count >= vendor else { return [] }
+        rest = rest.dropFirst(vendor)
+        guard let count = number() else { return [] }
+        var items: [MusicTags.Item] = []
+        // Far more than a real file has.
+        for _ in 0..<min(count, 1_000) {
+            guard let size = number(), rest.count >= size else { break }
+            let comment = rest.prefix(size)
+            rest = rest.dropFirst(size)
+            guard let equals = comment.firstIndex(of: UInt8(ascii: "=")) else { continue }
+            items.append((
+                "vorb/" + String(decoding: comment[..<equals], as: UTF8.self),
+                String(decoding: comment[(equals + 1)...], as: UTF8.self)
+            ))
+        }
+        return items
+    }
+
+    /// Type, MIME type, description, four numbers about the image, then the image.
+    static func picture(in block: Data) -> (isFrontCover: Bool, data: Data)? {
+        var rest = block
+        func number() -> Int? {
+            guard rest.count >= 4 else { return nil }
+            defer { rest = rest.dropFirst(4) }
+            return Int(bigEndian(rest.prefix(4)))
+        }
+        func field() -> Data? {
+            guard let size = number(), rest.count >= size else { return nil }
+            defer { rest = rest.dropFirst(size) }
+            return rest.prefix(size)
+        }
+        guard let kind = number(), field() != nil, field() != nil, rest.count >= 16 else { return nil }
+        rest = rest.dropFirst(16)
+        guard let image = field(), !image.isEmpty else { return nil }
+        return (kind == 3, Data(image))
+    }
+
+    private static func read(_ count: Int, from handle: FileHandle) -> Data? {
+        count == 0 ? Data() : try? handle.read(upToCount: count)
+    }
+
+    private static func bigEndian(_ bytes: Data) -> UInt32 { bytes.reduce(0) { $0 << 8 | UInt32($1) } }
+    private static func littleEndian(_ bytes: Data) -> UInt64 { bytes.reversed().reduce(0) { $0 << 8 | UInt64($1) } }
+}
+
 // MARK: - Explicit stream properties
 
 /// The stream's encoding as Core Audio declares it, from the richest format
@@ -5739,6 +6215,7 @@ nonisolated private struct QueuedFileCandidate: Sendable {
     let metadata: FileMetadata
     /// The path from the folder that was added; nil for a file added alone.
     let folder: String?
+    let tags: MusicTags
 }
 
 nonisolated private struct ImportProgress: Sendable {
@@ -7027,11 +7504,11 @@ nonisolated struct ResultFilter: Equatable, Sendable {
     /// Integrity is worked out only when a filter asks for it, since grading
     /// findings costs more than the other checks.
     func includes(
-        fileName: String, folder: String = "", outcome: ResultOutcome,
+        fileName: String, folder: String = "", tags: String = "", outcome: ResultOutcome,
         integrity summary: @autoclosure () -> IntegritySummary
     ) -> Bool {
         verdict.includes(outcome)
-            && (query.isEmpty || fileName.localizedStandardContains(query) || folder.localizedStandardContains(query))
+            && (query.isEmpty || [fileName, folder, tags].contains { $0.localizedStandardContains(query) })
             && (integrity == .all || integrity.includes(summary()))
             && (!needsReview || outcome.needsReview || IntegrityFilter.issues.includes(summary()))
     }
@@ -7201,6 +7678,7 @@ nonisolated struct ResultInspection {
     let stream: [Row]
     let bandwidth: [Row]
     let evidence: [Row]
+    let tags: [Row]
 
     @MainActor
     init(result: ValidationResult) {
@@ -7210,12 +7688,14 @@ nonisolated struct ResultInspection {
             // A failed analysis may not have read the stream; the import did.
             stream: result.analysis?.stream ?? result.stream,
             analysis: result.analysis,
-            location: result.fileURL.deletingLastPathComponent().path
+            location: result.fileURL.deletingLastPathComponent().path,
+            tags: result.tags
         )
     }
 
     init(
-        state: ValidationState, status: String, stream: StreamProperties?, analysis: RunResult?, location: String? = nil
+        state: ValidationState, status: String, stream: StreamProperties?, analysis: RunResult?,
+        location: String? = nil, tags: MusicTags = MusicTags()
     ) {
         let outcome = ResultOutcome(state: state, analysis: analysis)
         headline = outcome.label
@@ -7242,6 +7722,7 @@ nonisolated struct ResultInspection {
         self.stream = Self.streamRows(stream) + (location.map { [Row(label: "Location", value: $0)] } ?? [])
         bandwidth = Self.bandwidthRows(analysis?.bandwidth)
         evidence = Self.evidenceRows(analysis?.features)
+        self.tags = Self.tagRows(tags)
     }
 
     /// The general explanation, plus what is specific to this file when the
@@ -7277,6 +7758,16 @@ nonisolated struct ResultInspection {
         case .lossless: return "None found"
         case .lossy(let source): return source.label
         }
+    }
+
+    private static func tagRows(_ tags: MusicTags) -> [Row] {
+        [
+            ("Title", tags.title), ("Artist", tags.artist), ("Album", tags.album),
+            // Says nothing new when it only repeats the artist.
+            ("Album artist", tags.albumArtist == tags.artist ? nil : tags.albumArtist),
+            ("Track", tags.track), ("Disc", tags.disc), ("Year", tags.year),
+        ]
+        .compactMap { label, value in value.map { Row(label: label, value: $0) } }
     }
 
     private static func sourceRows(_ analysis: RunResult?) -> [Row] {
@@ -7645,7 +8136,13 @@ nonisolated struct ValidationResult: Identifiable, Sendable {
     /// was added, or the name of the enclosing folder.
     let folderText: String
     let sortFolder: String
+    let sortArtist: String
+    let sortAlbum: String
+    /// The tags a search looks through.
+    let tagText: String
 
+    /// Read when the file was queued.
+    let tags: MusicTags
     let fileURL: URL
     var actualBitrate: String
     var frequency: String
@@ -7664,6 +8161,7 @@ nonisolated struct ValidationResult: Identifiable, Sendable {
     init(
         fileURL: URL,
         folder: String? = nil,
+        tags: MusicTags = MusicTags(),
         actualBitrate: String,
         frequency: String,
         confidence: String,
@@ -7680,6 +8178,10 @@ nonisolated struct ValidationResult: Identifiable, Sendable {
         sortFileName = fileURL.lastPathComponent.lowercased()
         folderText = folder ?? fileURL.deletingLastPathComponent().lastPathComponent
         sortFolder = folderText.lowercased()
+        sortArtist = tags.artist?.lowercased() ?? ""
+        sortAlbum = tags.album?.lowercased() ?? ""
+        tagText = tags.searchText
+        self.tags = tags
         self.fileURL = fileURL
         self.actualBitrate = actualBitrate
         self.frequency = frequency
