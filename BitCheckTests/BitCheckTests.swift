@@ -1019,6 +1019,132 @@ struct BitCheckTests {
         }
     }
 
+    @Test func flacInOggIsReadInFull() throws {
+        let directory = try makeTemporaryDirectory("bit-check-ogg-flac")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "source.wav")
+        let flac = directory.appending(path: "source.flac")
+        try writeBroadbandSource(to: source, durationSeconds: 8)
+        try convert(source, to: flac, fileFormat: "flac", dataFormat: "flac")
+        let frames = 8 * 48_000
+
+        func file(_ name: String, _ pages: [Data]) throws -> URL {
+            let url = directory.appending(path: name)
+            try Data(pages.joined()).write(to: url)
+            return url
+        }
+        func samples(_ url: URL) throws -> [Float] {
+            let file = try NativeTrueBitrateAnalyzer.openAudioFile(url)
+            let buffer = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(frames)))
+            var result: [Float] = []
+            while result.count < frames {
+                try file.read(into: buffer)
+                guard buffer.frameLength > 0, let channel = buffer.floatChannelData?[0] else { break }
+                result += UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength))
+            }
+            return result
+        }
+
+        // With and without a stated length, and joining a broadcast midway.
+        let original = try samples(flac)
+        #expect(original.count == frames)
+        for (name, pages) in [
+            ("stated.ogg", try oggFLACPages(flac)),
+            ("unstated.ogg", try oggFLACPages(flac, statesLength: false)),
+            ("joined.ogg", try oggFLACPages(flac, statesLength: false, firstPosition: 5_000_000)),
+        ] {
+            let ogg = try file(name, pages)
+            #expect(try samples(ogg) == original, "\(name)")
+            let result = NativeTrueBitrateAnalyzer.analyze(file: ogg, includeTechnicalEvidence: true)
+            let evidence = try #require(result.technicalEvidence)
+            #expect(result.success, "\(name): \(result.analysisStatus)")
+            #expect(evidence.declaredFrames == AVAudioFramePosition(frames))
+            #expect(evidence.decodedFrames == AVAudioFramePosition(frames))
+            #expect(evidence.isLossless)
+            #expect(evidence.defects.isEmpty, "\(name): \(evidence.findingKeys)")
+            #expect(result.stream?.durationSeconds == 8)
+            #expect(try SpectrogramRenderer.render(fileURL: ogg).durationSeconds == 8)
+        }
+
+        // Cut short against a stated length, and with pages lost midway.
+        let stated = try oggFLACPages(flac)
+        let unstated = try oggFLACPages(flac, statesLength: false)
+        for (name, pages) in [
+            ("cut.ogg", Array(stated.prefix(stated.count * 6 / 10))),
+            ("lost.ogg", unstated.prefix(unstated.count * 3 / 10) + unstated.suffix(unstated.count * 3 / 10)),
+        ] {
+            let evidence = NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: try file(name, pages))
+            #expect(evidence.declaredFrames == AVAudioFramePosition(frames), "\(name)")
+            #expect(evidence.defects.map(\.kind) == [.durationShortfall], "\(name): \(evidence.findingKeys)")
+        }
+
+        // A damaged position midway changes nothing.
+        var damaged = unstated
+        damaged[damaged.count / 2][9] ^= 1
+        #expect(NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: try file("damaged.ogg", damaged)).defects.isEmpty)
+        // A first page that ends inside its own opening is not a FLAC stream.
+        for length: UInt8 in 0...12 {
+            var opening = stated[0]
+            opening[27] = length
+            #expect(try opening.withUnsafeBytes(NativeTrueBitrateAnalyzer.oggFLACStream) == nil)
+        }
+
+        // Several streams are refused rather than read in part.
+        let several = NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: try file("several.ogg", stated + stated))
+        #expect(several.findings.map(\.kind) == [.unreadable])
+    }
+
+    /// Ogg pages holding the blocks of a FLAC file, a few to each page. The
+    /// checksums are left at zero.
+    private func oggFLACPages(_ flac: URL, statesLength: Bool = true, firstPosition: Int64 = 0) throws -> [Data] {
+        var bytes = [UInt8](try Data(contentsOf: flac))
+        try #require(bytes.starts(with: Array("fLaC".utf8)))
+        let total = bytes[18..<26].reduce(Int64(0)) { $0 << 8 | Int64($1) } & (1 << 36 - 1)
+        let blockFrames = Int64(bytes[8]) << 8 | Int64(bytes[9])
+        if !statesLength {
+            bytes[21] &= 0xF0
+            for index in 22..<26 { bytes[index] = 0 }
+        }
+        // The header blocks, then audio blocks found by their sync code and
+        // running number, which is one byte up to 127.
+        var headers: [[UInt8]] = []
+        var offset = 4
+        var isLast = false
+        while !isLast {
+            isLast = bytes[offset] & 0x80 != 0
+            let size = 4 + (Int(bytes[offset + 1]) << 16 | Int(bytes[offset + 2]) << 8 | Int(bytes[offset + 3]))
+            headers.append(Array(bytes[offset..<(offset + size)]))
+            offset += size
+        }
+        func startsBlock(_ index: Int, number: Int) -> Bool {
+            bytes[index] == 0xFF && bytes[index + 1] == 0xF8 && number < 128 && bytes[index + 4] == UInt8(number)
+        }
+        var starts = [offset]
+        for index in (offset + 1)..<(bytes.count - 12) where startsBlock(index, number: starts.count) {
+            starts.append(index)
+        }
+        try #require(Int64(starts.count) == (total + blockFrames - 1) / blockFrames)
+
+        func page(_ packets: [[UInt8]], position: Int64, flags: UInt8, number: Int) -> Data {
+            let lacing = packets.flatMap { Array(repeating: UInt8(255), count: $0.count / 255) + [UInt8($0.count % 255)] }
+            precondition(lacing.count <= 255)
+            var data = Data("OggS".utf8) + [0, flags]
+            data += (0..<8).map { UInt8(truncatingIfNeeded: position >> (8 * $0)) }
+            data += [7, 0, 0, 0] + (0..<4).map { UInt8(truncatingIfNeeded: number >> (8 * $0)) } + [0, 0, 0, 0]
+            return data + [UInt8(lacing.count)] + lacing + packets.joined()
+        }
+        var pages = [page([[0x7F] + Array("FLAC".utf8) + [1, 0, 0, 0] + Array("fLaC".utf8) + headers[0]], position: 0, flags: 2, number: 0)]
+        for header in headers.dropFirst() {
+            pages.append(page([header], position: 0, flags: 0, number: pages.count))
+        }
+        for (index, start) in starts.enumerated() {
+            let end = index + 1 < starts.count ? starts[index + 1] : bytes.count
+            let position = firstPosition + min(total, Int64(index + 1) * blockFrames)
+            pages.append(page([Array(bytes[start..<end])], position: position, flags: 0, number: pages.count))
+        }
+        return pages
+    }
+
     @Test func waveHeaderStatesItsDataSize() {
         func little(_ value: UInt64, _ count: Int) -> [UInt8] {
             (0..<count).map { UInt8(truncatingIfNeeded: value >> (8 * UInt64($0))) }
