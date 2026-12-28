@@ -676,6 +676,19 @@ length = last page position − start
 
 Pages lost from the middle still count towards this length, so the duration rule above finds them. An incomplete page at the end is left out. A file with several FLAC streams, one after another or side by side, is reported as `unreadable`.
 
+### FLAC without a stated length
+
+A program that writes FLAC to a stream leaves the length in its header at zero, and the system decoder then gives the file no length. Such a file is also read through a temporary copy, without any tags after the audio and with the length worked out from the audio blocks. Every block starts with a header that carries its number and size and ends in a CRC-8:
+
+```
+first, last = first block after the metadata; last block header in the file with a valid CRC-8
+              and the first one's sample rate and numbering
+unit        = 1 if blocks are numbered in samples, else the block size in the stream header
+length      = (last.number − first.number) × unit + last.size
+```
+
+Audio missing from the middle therefore counts towards the length and is found by the duration rule. A file cut off at the end is not found: nothing in it states how long it was.
+
 ### MPEG audio frame check
 
 The system decoder conceals MPEG frame damage and reports a shortened stream as complete, so MPEG audio files (Layer I–III format IDs, or an `mp3`, `mp2`, `mp1` or `mpga` extension) are also walked as bytes, memory-mapped, without decoding.
@@ -713,7 +726,7 @@ A frame whose header is valid counts even when damage follows it, so inserted by
 Limits of what the system decoder exposes:
 
 - A header that understates the length is invisible, because decoding stops at the declared length.
-- ADTS files, and MP3 files without a Xing, Info or VBRI frame count, state no length, so a truncated one looks intact. A cut-off Ogg file looks intact too, unless it holds FLAC whose header states a length; a missing end-of-stream mark is not checked.
+- ADTS files, MP3 files without a Xing, Info or VBRI frame count, and FLAC files whose header leaves the length out state no length, so a truncated one looks intact. A cut-off Ogg file looks intact too, unless it holds FLAC whose header states a length; a missing end-of-stream mark is not checked.
 - A truncated WAV file is found only when its header states a size and it holds linear PCM.
 - An MP4 that has lost its sample tables cannot be opened and reports `unreadable`.
 

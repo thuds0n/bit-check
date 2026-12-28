@@ -2882,14 +2882,15 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         return nil
     }
 
-    // MARK: - FLAC in Ogg
+    // MARK: - FLAC without a usable length
 
-    /// Opens a file for decoding. The system gives FLAC in an Ogg container no
-    /// length and stops after its first page, so that stream is first copied
-    /// out to a plain FLAC file, which is gone again by the time this returns.
+    /// Opens a file for decoding. The system gives no length to FLAC in an Ogg
+    /// container, and stops after its first page, nor to a FLAC file whose
+    /// header leaves the length out. Both are first copied to a plain FLAC file
+    /// with its length filled in, which is gone again by the time this returns.
     static func openAudioFile(_ file: URL) throws -> AVAudioFile {
         guard let data = try? Data(contentsOf: file, options: .alwaysMapped),
-              let stream = try data.withUnsafeBytes(oggFLACStream) else {
+              let stream = try data.withUnsafeBytes({ try oggFLACStream(bytes: $0) ?? flacStreamWithoutLength(bytes: $0) }) else {
             return try AVAudioFile(forReading: file)
         }
         let copy = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).flac")
@@ -2898,13 +2899,13 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         do {
             try write(stream, of: data, to: copy)
         } catch {
-            throw AnalyzerError.cannotCopyOggStream
+            throw AnalyzerError.cannotCopyStream
         }
         return try AVAudioFile(forReading: copy)
     }
 
-    /// Writes a FLAC stream found in the Ogg file `data` as a plain FLAC file.
-    private static func write(_ stream: OggFLACStream, of data: Data, to copy: URL) throws {
+    /// Writes a FLAC stream found in the file `data` as a plain FLAC file.
+    private static func write(_ stream: FLACStream, of data: Data, to copy: URL) throws {
         try Data().write(to: copy, options: .withoutOverwriting)
         let handle = try FileHandle(forUpdating: copy)
         defer { try? handle.close() }
@@ -2931,24 +2932,24 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         }
     }
 
-    struct OggFLACStream: Equatable {
+    struct FLACStream: Equatable {
         /// The parts of the file that, joined, are a plain FLAC stream.
         var ranges: [Range<Int>] = []
-        /// The length by the pages' own positions, or zero if they give none.
-        /// Pages missing from the middle still count.
+        /// The length by the positions the audio itself carries, or zero if it
+        /// gives none. Audio missing from the middle still counts.
         var frames: Int64 = 0
     }
 
     /// Finds the FLAC stream in an Ogg file: nil if it holds none, an error if
     /// it holds several. A page cut off at the end is left out, and damage
     /// between pages is skipped.
-    static func oggFLACStream(bytes: UnsafeRawBufferPointer) throws -> OggFLACStream? {
+    static func oggFLACStream(bytes: UnsafeRawBufferPointer) throws -> FLACStream? {
         func isPage(_ offset: Int) -> Bool {
             bytes[offset] == 0x4F && bytes[offset + 1] == 0x67 && bytes[offset + 2] == 0x67 && bytes[offset + 3] == 0x53
         }
         guard bytes.count >= 27, isPage(0) else { return nil }
 
-        var stream = OggFLACStream()
+        var stream = FLACStream()
         var serial: Int?
         var firstPosition: Int64?
         // Frames of audio in the packets before the first known position.
@@ -2994,7 +2995,7 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             if firstPosition == nil {
                 var packet = body
                 for segment in segments..<body {
-                    if startsPacket { packetFrames = flacBlockFrames(in: bytes, at: packet, end: end) }
+                    if startsPacket { packetFrames = flacBlock(in: bytes, at: packet, end: end)?.frames ?? 0 }
                     packet += Int(bytes[segment])
                     startsPacket = bytes[segment] < 255
                     if startsPacket { leadingFrames += packetFrames }
@@ -3012,21 +3013,94 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         return serial == nil ? nil : stream
     }
 
-    /// Frames in the FLAC block that starts at `offset`, or zero if none does.
-    private static func flacBlockFrames(in bytes: UnsafeRawBufferPointer, at offset: Int, end: Int) -> Int64 {
-        guard offset + 5 <= end, bytes[offset] == 0xFF, bytes[offset + 1] & 0xFE == 0xF8 else { return 0 }
-        let code = bytes[offset + 2] >> 4
-        // The block's number, in one to seven bytes, precedes a size written out.
-        let number = max(1, (~bytes[offset + 4]).leadingZeroBitCount)
-        let size = offset + 4 + number
-        switch code {
-        case 1: return 192
-        case 2...5: return 576 << Int64(code - 2)
-        case 6: return size < end ? Int64(bytes[size]) + 1 : 0
-        case 7: return size + 1 < end ? Int64(bytes[size]) << 8 + Int64(bytes[size + 1]) + 1 : 0
-        case 8...15: return 256 << Int64(code - 8)
-        default: return 0
+    /// A plain FLAC file whose header leaves the length out, as one written to
+    /// a stream does, or nil for any other file. The first and last blocks of
+    /// audio say where they belong, which gives the length.
+    static func flacStreamWithoutLength(bytes: UnsafeRawBufferPointer) -> FLACStream? {
+        var start = 0
+        while let length = id3v2Length(in: bytes, at: start, end: bytes.count) { start += length }
+        guard matches(bytes, at: start, "fLaC"), start + 42 <= bytes.count, bytes[start + 4] & 0x7F == 0,
+              bytes[start + 21] & 0x0F == 0, bytes[(start + 22)..<(start + 26)].allSatisfy({ $0 == 0 })
+        else { return nil }
+
+        // The decoder drops the last block when a tag follows it.
+        let end = mpegAudioEnd(in: bytes)
+        var audio = start + 4
+        while let header = bigEndianUInt32(bytes, at: audio) {
+            audio += 4 + header & 0xFF_FFFF
+            if header & 0x8000_0000 != 0 { break }
         }
+        guard let first = flacBlock(in: bytes, at: audio, end: end) else { return nil }
+        // Blocks of one stream agree on the sample rate and the numbering.
+        guard let last = (audio..<end).reversed().lazy.compactMap({ offset -> FLACBlock? in
+            guard bytes[offset] == 0xFF, offset + 2 < end, bytes[offset + 1] == bytes[audio + 1],
+                  bytes[offset + 2] & 0x0F == bytes[audio + 2] & 0x0F else { return nil }
+            return flacBlock(in: bytes, at: offset, end: end)
+        }).first else { return nil }
+
+        // Blocks are numbered in samples, or by count when all but the last
+        // have the size the header gives.
+        let blockSize = Int64(bytes[start + 10]) << 8 | Int64(bytes[start + 11])
+        let unit = first.isNumberedInFrames ? 1 : blockSize
+        let frames = (last.number - first.number) * unit + last.frames
+        guard frames > 0 else { return nil }
+        let ranges = stride(from: start, to: end, by: 1 << 20).map { $0..<min($0 + 1 << 20, end) }
+        return FLACStream(ranges: ranges, frames: frames)
+    }
+
+    private struct FLACBlock {
+        var frames: Int64
+        /// The position of the first frame, or the count of blocks before it.
+        var number: Int64
+        var isNumberedInFrames: Bool
+    }
+
+    /// The header of the FLAC block that starts at `offset`, or nil if none does.
+    private static func flacBlock(in bytes: UnsafeRawBufferPointer, at offset: Int, end: Int) -> FLACBlock? {
+        guard offset + 6 <= end, bytes[offset] == 0xFF, bytes[offset + 1] & 0xFE == 0xF8,
+              bytes[offset + 2] & 0x0F != 0x0F, bytes[offset + 3] & 1 == 0 else { return nil }
+        // The number is coded like a UTF-8 character of up to seven bytes.
+        let lead = bytes[offset + 4]
+        let ones = (~lead).leadingZeroBitCount
+        guard ones != 1, ones < 8 else { return nil }
+        var next = offset + 4 + max(1, ones)
+        guard next < end else { return nil }
+        var number = ones == 0 ? Int64(lead) : Int64(lead & (0x7F >> ones))
+        for index in (offset + 5)..<max(offset + 5, next) {
+            guard bytes[index] & 0xC0 == 0x80 else { return nil }
+            number = number << 6 | Int64(bytes[index] & 0x3F)
+        }
+
+        /// Reads a value written out after the number.
+        func value(bytes count: Int) -> Int64? {
+            guard next + count < end else { return nil }
+            defer { next += count }
+            return (next..<(next + count)).reduce(0) { $0 << 8 | Int64(bytes[$1]) }
+        }
+        let frames: Int64
+        switch bytes[offset + 2] >> 4 {
+        case 1: frames = 192
+        case let code where (2...5).contains(code): frames = 576 << Int64(code - 2)
+        case 6:
+            guard let size = value(bytes: 1) else { return nil }
+            frames = size + 1
+        case 7:
+            guard let size = value(bytes: 2) else { return nil }
+            frames = size + 1
+        case let code where code >= 8: frames = 256 << Int64(code - 8)
+        default: return nil
+        }
+        switch bytes[offset + 2] & 0x0F {
+        case 12: guard value(bytes: 1) != nil else { return nil }
+        case 13, 14: guard value(bytes: 2) != nil else { return nil }
+        default: break
+        }
+        // CRC-8, polynomial x⁸ + x² + x + 1, closes the header.
+        let checksum = (offset..<next).reduce(UInt8(0)) { sum, index in
+            (0..<8).reduce(sum ^ bytes[index]) { value, _ in value & 0x80 != 0 ? value << 1 ^ 0x07 : value << 1 }
+        }
+        guard checksum == bytes[next] else { return nil }
+        return FLACBlock(frames: frames, number: number, isNumberedInFrames: bytes[offset + 1] & 1 == 1)
     }
 
     // MARK: - WAV declared length
@@ -7757,14 +7831,14 @@ private enum AnalyzerError: LocalizedError {
     case insufficientSamples
     case fftSetupFailed
     case multipleOggStreams
-    case cannotCopyOggStream
+    case cannotCopyStream
 
     var errorDescription: String? {
         switch self {
         case .multipleOggStreams:
             return "The Ogg file holds more than one FLAC stream"
-        case .cannotCopyOggStream:
-            return "The audio could not be copied out of its Ogg container; the disk may be full"
+        case .cannotCopyStream:
+            return "The audio could not be copied to a temporary file; the disk may be full"
         case .invalidSampleRate:
             return "Unsupported sample rate."
         case .bufferCreationFailed:

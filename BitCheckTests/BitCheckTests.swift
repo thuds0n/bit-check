@@ -1094,6 +1094,52 @@ struct BitCheckTests {
         #expect(several.findings.map(\.kind) == [.unreadable])
     }
 
+    @Test func flacWithoutAStatedLengthIsReadInFull() throws {
+        let directory = try makeTemporaryDirectory("bit-check-flac-length")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "source.wav")
+        let flac = directory.appending(path: "source.flac")
+        try writeBroadbandSource(to: source, durationSeconds: 8)
+        try convert(source, to: flac, fileFormat: "flac", dataFormat: "flac")
+        let frames = AVAudioFramePosition(8 * 48_000)
+
+        let stated = try Data(contentsOf: flac)
+        #expect(stated.withUnsafeBytes(NativeTrueBitrateAnalyzer.flacStreamWithoutLength) == nil)
+        var bytes = stated
+        bytes[21] &= 0xF0
+        for index in 22..<26 { bytes[index] = 0 }
+        let tag = Data("ID3".utf8) + [4, 0, 0, 0, 0, 0, 20] + Data(count: 20)
+        for (name, contents) in [
+            ("unstated.flac", bytes),
+            ("tagged.flac", tag + bytes),
+            ("tagged-twice.flac", tag + tag + bytes),
+            ("trailing.flac", bytes + Data("TAG".utf8) + Data(count: 125)),
+        ] {
+            let file = directory.appending(path: name)
+            try contents.write(to: file)
+            #expect(contents.withUnsafeBytes(NativeTrueBitrateAnalyzer.flacStreamWithoutLength)?.frames == frames, "\(name)")
+            let result = NativeTrueBitrateAnalyzer.analyze(file: file, includeTechnicalEvidence: true)
+            let evidence = try #require(result.technicalEvidence)
+            #expect(result.success, "\(name): \(result.analysisStatus)")
+            #expect(evidence.declaredFrames == frames, "\(name)")
+            #expect(evidence.decodedFrames == frames, "\(name)")
+            #expect(evidence.defects.isEmpty, "\(name): \(evidence.findingKeys)")
+            #expect(result.stream?.durationSeconds == 8)
+            #expect(try Data(contentsOf: file) == contents)
+        }
+
+        // Audio missing from the middle still counts towards the length.
+        let gap = directory.appending(path: "gap.flac")
+        try (bytes.prefix(bytes.count * 3 / 10) + bytes.suffix(bytes.count * 3 / 10)).write(to: gap)
+        #expect(NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: gap).declaredFrames == frames)
+        #expect(NativeTrueBitrateAnalyzer.inspectStreamIntegrity(file: gap).isTechnicallyDefective)
+
+        // Any cut or empty file is read without a crash.
+        for length in Array(0...60) + [bytes.count / 2] {
+            _ = bytes.prefix(length).withUnsafeBytes(NativeTrueBitrateAnalyzer.flacStreamWithoutLength)
+        }
+    }
+
     /// Ogg pages holding the blocks of a FLAC file, a few to each page. The
     /// checksums are left at zero.
     private func oggFLACPages(_ flac: URL, statesLength: Bool = true, firstPosition: Int64 = 0) throws -> [Data] {
