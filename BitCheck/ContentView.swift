@@ -5422,8 +5422,8 @@ nonisolated struct MusicTags: Equatable, Sendable {
     private static let discKeys = ["vorb/discnumber", "id3/tpos", "id3/tpa", "itsk/disk"]
     private static let discTotalKeys = ["vorb/disctotal", "vorb/totaldiscs"]
     private static let yearKeys = [
-        "vorb/date", "vorb/year", "id3/tdrc", "id3/tyer", "id3/tye", "itsk/\u{A9}day", "caaf/info-year",
-        "caaf/info-recorded date",
+        "vorb/date", "vorb/year", "id3/tdrc", "id3/tyer", "id3/tye", "id3/tdrl", "itsk/\u{A9}day",
+        "caaf/info-year", "caaf/info-recorded date",
     ]
 
     init() {}

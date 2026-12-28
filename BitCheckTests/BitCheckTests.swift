@@ -732,6 +732,10 @@ struct BitCheckTests {
         #expect(MusicTags(items: [("common/title", "Other"), ("id3/TIT2", "First")]).title == "First")
         #expect(MusicTags(items: [("id3/TIT2", " \0 "), ("id3/TRCK", "0/0")]).isEmpty)
 
+        // A release date stands in only when there is no recording date.
+        #expect(MusicTags(items: [("id3/TDRL", "2014")]).year == "2014")
+        #expect(MusicTags(items: [("id3/TDRL", "2014"), ("id3/TDRC", "2013")]).year == "2013")
+
         #expect(MusicTags.position("A1") == "A1" && MusicTags.position("0") == nil && MusicTags.position("7/") == "7")
         #expect(MusicTags.cleaned("Two\nlines\tand\0more") == "Two lines and more")
         #expect(MusicTags.cleaned(String(repeating: "a", count: 5_000))?.count == 1_000)
