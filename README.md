@@ -24,7 +24,7 @@ Once running:
 - Full-stream technical checks are enabled by default and can be disabled in the same menu for a quicker spectral-only pass.
 - Select a result to see its details in the inspector: what the verdict means, the estimated source, integrity findings, music tags and artwork, file properties, and the measurements behind them. Show or hide it with the info button in the toolbar or with ⌥⌘I.
 - Double-click a result, or select it and press Space or click **Spectrogram** in the toolbar, to open its spectrogram. **Show in Finder** reveals every selected file.
-- Search file names, folders, titles, artists and albums with ⌘F, or use the **Filter** menu. **Needs Review** shows every file with a likely transcode or re-encode, a bitrate its audio does not support, a defect, a warning, or no clear answer. The status bar totals always cover the whole list.
+- Search file names, folders, titles, artists and albums with ⌘F, or use the **Filter** menu. **Needs Review** shows every file with a likely transcode or re-encode, a bandwidth that looks lossy, a bitrate its audio does not support, a defect, a warning, or no clear answer. The status bar totals always cover the whole list.
 - Press Delete to remove the selected files from the list. Removing files and **Clear List** can be undone until the next analysis starts, and never touch the files themselves.
 - Copy the selected results with ⌘C and paste them into a spreadsheet, one line per file: path, format, estimated source, verdict, and integrity.
 - Save the list as a CSV file with **Export Results…** in the **File** menu. See [Exporting Results](#exporting-results).
@@ -49,7 +49,8 @@ Supported formats: MP3, FLAC, WAV, AAC (M4A), AIFF, ALAC, OGG, Opus
 **Verdict** is one of:
 
 - **No lossy trace**: nothing points to an earlier lossy encode. High-bitrate lossy encodes can look identical, so this is not proof of a lossless origin.
-- **Likely transcoded**: a lossless file whose audio carries the signature of an earlier lossy encode. Some genuine band-limited recordings can look the same, so compare another copy before replacing the file.
+- **Likely transcoded**: a lossless file whose audio carries a trace that only a lossy codec leaves.
+- **Bandwidth looks lossy**: a lossless file whose audio stops abruptly, as it does after a lossy encode, but where no trace of a codec was found. Some genuine recordings end the same way, so compare another copy before replacing the file.
 - **Likely re-encoded**: a lossy file that carries the block pattern of an earlier lossy encode, so it was compressed at least twice.
 - **Below stated bitrate**: a lossy file whose audio stops well below where its stated bitrate normally does. It may have been re-encoded from a lower bitrate, but an encoder or master with a low cutoff looks the same.
 - **Lossy format**: a lossy file with neither sign. Some re-encodes leave none, so this does not rule one out.
@@ -64,7 +65,7 @@ A file that is not finished shows its progress here instead, and one that could 
 
 The confidence score, out of 100, is shown only when the verdict supports an estimate. For a bitrate estimate it follows how often such estimates were right on test encodes; files from other encoders can do worse. For **None found** it is only a measure of strength.
 
-The detected cutoff is kept separate from the estimated source bitrate. A premature, stable cutoff in a lossless container is evidence of an earlier lossy source; a spectrum extending towards Nyquist without a clear shelf supports a lossless interpretation.
+The detected cutoff is kept separate from the estimated source bitrate. A premature, stable cutoff in a lossless container suggests an earlier lossy source but does not prove one; a spectrum extending towards Nyquist without a clear shelf supports a lossless interpretation.
 
 Colour only repeats what the symbol and text already say: green for nothing found, orange for something to review, and red for a likely transcode or a defect.
 
@@ -107,7 +108,7 @@ Short version:
 4. Find the steep drops an encoder's low-pass leaves, in the loudest level each frequency reaches.
 5. Retain per-window cutoff percentiles, bandwidth spread, shelf persistence, temporal/channel stability, high-band energy, spectral flatness, method agreement, and sample support.
 6. Search for the block grid of an earlier MP3 or AAC encode.
-7. Read the bitrate from low-pass positions measured for each codec, or give no estimate, and compare it with the bitrate the file states.
+7. Read the bitrate from low-pass positions measured for each codec or, in a lossless file, from the rounded numbers an earlier MP3 or AAC encode left. Give no estimate without either, and compare any estimate with the bitrate the file states.
 8. When enabled, decode the complete stream in bounded chunks to detect read failures and measure duration shortfall, sample clipping, peak amplitude, and long silence.
 
 See `METHODOLOGY.md` for the current formulas, cutoff tables, confidence model, and limitations.

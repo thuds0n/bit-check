@@ -18,7 +18,7 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
-VERDICTS = ["likely_authentic", "likely_transcoded", "lossy_as_expected", "inconclusive", "technically_defective", "failed"]
+VERDICTS = ["likely_authentic", "likely_transcoded", "band_limited", "lossy_as_expected", "inconclusive", "technically_defective", "failed"]
 LOSSLESS_TRUTHS = ["genuine_lossless", "upsampled_lossless", "transcoded_lossless"]
 
 
@@ -82,24 +82,61 @@ def is_near_transparent(row: dict) -> bool:
     return row["variant"].split("__")[0] in NEAR_TRANSPARENT_PARENTS
 
 
+# Suffixes of the copies build_corpus.py makes with --processed.
+PROCESSED = re.compile(r"__(trimmed|dithered|gain|limited|resampled)_flac$")
+
+
+def processing(row: dict) -> str | None:
+    match = PROCESSED.search(row["variant"])
+    return match.group(1) if match else None
+
+
+def share(rows: list[dict], *verdicts: str) -> str:
+    return pct(sum(row["predicted_verdict"] in verdicts for row in rows), len(rows))
+
+
+def by_processing(rows: list[dict]) -> str:
+    """Verdicts on lossless files by what was done to them, untouched copies first.
+
+    Only the variants that have processed copies are compared.
+    """
+    origin = lambda row: row["variant"].split("__")[0].removesuffix("_flac").removesuffix("_alac")
+    origins = {origin(row) for row in rows if processing(row)}
+    groups: dict[tuple, list[dict]] = defaultdict(list)
+    for row in rows:
+        if origin(row) in origins and row["truth_class"] in ("genuine_lossless", "transcoded_lossless"):
+            groups[(row["truth_class"] != "genuine_lossless", origin(row), processing(row) or "")].append(row)
+    return table(
+        ["origin", "processing", "n", "codec trace", "bandwidth only", "inconclusive", "authentic"],
+        [[name, step or "none", str(len(members)), share(members, "likely_transcoded"), share(members, "band_limited"),
+          share(members, "inconclusive"), share(members, "likely_authentic")]
+         for (_, name, step), members in sorted(groups.items())])
+
+
 def lossless_container_metrics(rows: list[dict]) -> str:
     genuine = [row for row in rows if row["truth_class"] in ("genuine_lossless", "upsampled_lossless")]
     transcoded = [row for row in rows if row["truth_class"] == "transcoded_lossless"]
-    false_positive = sum(row["predicted_verdict"] == "likely_transcoded" for row in genuine)
     authentic = sum(row["predicted_verdict"] == "likely_authentic" for row in genuine)
-    detected = sum(row["predicted_verdict"] == "likely_transcoded" for row in transcoded)
     missed = sum(row["predicted_verdict"] == "likely_authentic" for row in transcoded)
-    flagged = false_positive + detected
+    flagged = [row for row in rows if row["predicted_verdict"] == "likely_transcoded"]
+    limited = [row for row in rows if row["predicted_verdict"] == "band_limited"]
+
+    def precision(members: list[dict]) -> str:
+        return pct(sum(row["truth_class"] == "transcoded_lossless" for row in members), len(members))
+
     lines = [
-        f"- Genuine files flagged as transcodes (false-positive rate): **{pct(false_positive, len(genuine))}**",
+        f"- Genuine files flagged by a codec trace (false-positive rate): **{share(genuine, 'likely_transcoded')}**",
+        f"- Genuine files flagged by bandwidth alone: **{share(genuine, 'band_limited')}**",
         f"- Genuine files confirmed authentic: {pct(authentic, len(genuine))}",
-        f"- Transcodes detected (recall): **{pct(detected, len(transcoded))}**",
+        f"- Transcodes with a codec trace (recall): **{share(transcoded, 'likely_transcoded')}**",
+        f"- Transcodes flagged by bandwidth alone: {share(transcoded, 'band_limited')}",
         f"- Transcodes passed as authentic (missed): {pct(missed, len(transcoded))}",
         f"  - from near-transparent sources (consistent with the 'lossless or high-bitrate lossy' label): "
         f"{pct(sum(row['predicted_verdict'] == 'likely_authentic' for row in transcoded if is_near_transparent(row)), sum(is_near_transparent(row) for row in transcoded))}",
         f"  - from all other sources (errors): **"
         f"{pct(sum(row['predicted_verdict'] == 'likely_authentic' for row in transcoded if not is_near_transparent(row)), sum(not is_near_transparent(row) for row in transcoded))}**",
-        f"- Precision of a 'transcoded' verdict: {pct(detected, flagged)}",
+        f"- Precision of a codec-trace verdict: {precision(flagged)}",
+        f"- Precision of a bandwidth-only verdict: {precision(limited)}",
     ]
     return "\n".join(lines)
 
@@ -117,14 +154,14 @@ def per_source_set(rows: list[dict]) -> str:
         body.append([
             name, str(len({row["source_id"] for row in members})), str(len(members)),
             pct(sum(row["predicted_verdict"] == row["expected_verdict"] for row in members), len(members)),
-            pct(sum(row["predicted_verdict"] == "likely_transcoded" for row in genuine), len(genuine)),
+            share(genuine, "likely_transcoded"), share(genuine, "band_limited"),
             pct(sum(row["predicted_verdict"] == "likely_authentic" for row in genuine), len(genuine)),
-            pct(sum(row["predicted_verdict"] == "likely_transcoded" for row in transcoded), len(transcoded)),
+            share(transcoded, "likely_transcoded"), share(transcoded, "band_limited"),
             pct(sum(row["predicted_verdict"] == "likely_authentic" for row in transcoded), len(transcoded)),
             pct(sum(row["predicted_verdict"] == "lossy_as_expected" for row in lossy), len(lossy)),
         ])
-    return table(["source set", "sources", "files", "expected verdict", "genuine FP", "genuine authentic",
-                  "transcode recall", "transcode missed", "lossy as expected"], body)
+    return table(["source set", "sources", "files", "expected verdict", "genuine: codec trace", "genuine: bandwidth only",
+                  "genuine authentic", "transcode: codec trace", "transcode: bandwidth only", "transcode missed", "lossy as expected"], body)
 
 
 def per_group(rows: list[dict], key, title: str) -> str:
@@ -169,6 +206,9 @@ def bitrate_accuracy(rows: list[dict]) -> str:
 
 
 def report(rows: list[dict], description: str) -> str:
+    # Processed copies are scored on their own, so the headline figures keep
+    # describing the same files whether or not a corpus holds them.
+    everything, rows = rows, [row for row in rows if not processing(row)]
     sections = [
         f"# Controlled corpus evaluation — {description}",
         f"{len(rows)} files from {len({row['source_id'] for row in rows})} sources.",
@@ -181,6 +221,12 @@ def report(rows: list[dict], description: str) -> str:
             [row for row in rows if row["truth_class"] == "genuine_lossless"], lambda row: row["category"], "category"),
         "## Source bitrate estimation\n\n" + bitrate_accuracy(rows),
     ]
+    processed = [row for row in everything if processing(row)]
+    if processed:
+        sections += [
+            f"## Processed copies\n\n{len(processed)} files, not counted above.\n\n" + by_processing(everything),
+            "### Source bitrate estimation\n\n" + bitrate_accuracy(processed),
+        ]
     return "\n\n".join(sections) + "\n"
 
 

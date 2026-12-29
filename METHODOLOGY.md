@@ -52,7 +52,7 @@ for each region:
     record the appended range as a region boundary
 ```
 
-Regions are reached by decoding forward with a locally tracked read position rather than by seeking. `AVAudioFile` raises an uncatchable Objective-C exception when its decoder cannot seek or report its position, which happens with FLAC streams that use very small fixed block sizes (for example direct FFmpeg MP3-to-FLAC transcodes). Forward decoding turns such files into ordinary read failures instead of terminating the application.
+Regions are reached by decoding forward with a locally tracked read position rather than by seeking. `AVAudioFile` raises an uncatchable Objective-C exception when its decoder cannot seek or report its position, which happens with some streams it cannot decode. Forward decoding turns such files into ordinary read failures instead of terminating the application.
 
 Region boundaries are retained so an FFT window can never bridge two non-contiguous parts of the source. Analysing channels separately in the power domain preserves content that appears in only one channel and avoids phase cancellation from a premature mono mix.
 
@@ -308,14 +308,16 @@ Evaluated in order:
 | Condition | Assessment |
 |-----------|------------|
 | `reachesL` | authentic |
-| abrupt shelf: `shelf < 19.5 kHz`, `drop ≥ 25 dB`, `contrast ≥ 25 dB` | transcoded |
+| abrupt shelf: `shelf < 19.5 kHz`, `drop ≥ 25 dB`, `contrast ≥ 25 dB` | band-limited |
 | `headroom < 20 dB` | undecidable: too little content above the floor |
 | `edge ≥ 21 kHz` and `broadband` | authentic |
-| `edge < 20.3 kHz` and `shelfDrop ≥ 10 dB` | transcoded |
+| `edge < 20.3 kHz` and `shelfDrop ≥ 10 dB` | band-limited |
 | `edge ≥ 20.3 kHz` | undecidable: bandwidth near lossy-encoder limits |
 | otherwise | undecidable: natural roll-off, no codec shelf |
 
-The shelf-based transcode test runs before the authentic test because passing a transcode as authentic is the costliest error. On the long-term spectrum alone, material whose content ends between 20.3 and 21 kHz is ambiguous: steep mastering filters there can match 20 kHz-class codec low-passes, including HE-AAC's SBR band limit. Bass-heavy or very quiet material with no shelf is inconclusive, not a transcode.
+**Band-limited** means that the audio ends the way a lossy encode does. That alone does not show that a codec made the edge: some genuine recordings carry the same shelf, so it earns a caution and not the transcode verdict. Only a codec's own trace sets the assessment to `transcoded`: [spectral band replication](#spectral-band-replication-he-aac), the [Opus stereo layout](#opus-intensity-stereo-celt), or an [earlier MP3 or AAC encode](#earlier-encode-traces).
+
+The shelf test runs before the authentic test because passing a transcode as authentic is the costliest error. On the long-term spectrum alone, material whose content ends between 20.3 and 21 kHz is ambiguous: steep mastering filters there can match 20 kHz-class codec low-passes, including HE-AAC's SBR band limit. Bass-heavy or very quiet material with no shelf is inconclusive, not a transcode.
 
 When the long-term decision is undecidable because of the band edge (the two final rows; the headroom row is never revisited), the transient-bandwidth test below may confirm the file:
 
@@ -324,7 +326,7 @@ When the long-term decision is undecidable because of the band edge (the two fin
 | `edgeWall ≤ 15 dB` and transient bandwidth shows programme content | authentic |
 | otherwise | the long-term undecidable reason stands |
 
-It can never override a transcoded or authentic long-term decision, and SBR detection still overrides it.
+It can never override a band-limited or authentic long-term decision, and a codec trace still overrides it.
 
 ### Transient bandwidth (`transientBandwidthEvidence`, `edgeWallDrop`)
 
@@ -395,6 +397,8 @@ if none, or |wall − nearest| > 250 Hz: unknown (or the codec alone, when a gri
 else: lossy(nearest.kbps … nearest.upperKbps, codec, codecBasis, tier = cutoff(ladder), evidence = wall)
 ```
 
+For a mono MP3 or AAC file the tier is halved, because encoders choose their low-pass by the bitrate per channel; the open-ended 320 kbps tier becomes 128–160 kbps. In a lossless file [coded values](#coded-values) can then supply, replace or withdraw the tier.
+
 MP3, lossless and unrecognised containers use the MP3 ladder and AAC streams the AAC ladder, unless an earlier encode of the other codec was found. The codec is the stream's own for MP3 and AAC, the one whose grid was found, or unknown. An unknown result is deliberate: a file with no low-pass carries no bandwidth evidence of its bitrate.
 
 ---
@@ -420,11 +424,48 @@ score(offset)      = (depth − median) / (1.4826 × MAD)
 
 The strongest offset is kept with the strongest two that lie more than two samples from it and each other. Files below 32 kHz or above 48 kHz are not measured.
 
+### Coded values
+
+A zero is only the simplest value a block can hold. MP3 and AAC store every coefficient as a whole number `q`, from which the decoder makes
+
+```
+|x| = q^(4/3) × step,   step = 2^(k/4)
+```
+
+with one step for each scale-factor band. On the exact block grid of the latest encode, the coefficients of the decoded audio still sit on those levels, blurred only by rounding to 16 or 24 bits. `codedValues` looks for a step in each band that puts them there, and so reads the numbers back.
+
+- It is tried at the strongest offset of each grid, on the left and right channels and on their sum and difference, which encoders store instead when it saves bits.
+- AAC is searched with both window shapes the format allows, sine and Kaiser–Bessel-derived (α = 4). FFmpeg's encoder uses the second, which the zero search above misses.
+- A block counts when the bands that fit cover at least 80% of its coefficients. Up to 128 blocks are read, a quarter of them first; audio with no fit stops there.
+- The numbers' entropy, one sign bit for each that is not zero and 3 bits for each band, over the block length, gives a rate in kbps. It runs a little below the file's own, because encoders also spend bits on side information and padding.
+
+The evidence is conclusive from 5% of blocks and 30 kbps. In the training and development samples, genuine lossless, upsampled, Opus and HE-AAC audio stayed below 7 kbps, most of it with no fit at all.
+
+It is used for lossless files only. In a lossy file the numbers belong to that file's own encode, so they repeat its bitrate and say nothing about an earlier one.
+
+| Read rate, AAC | Tier | | Read rate, MP3 | Tier |
+|---|---|---|---|---|
+| 70–103 | 96 | | 65–90 | 96–112 |
+| 103–139 | 128 | | 90–111 | 128 |
+| 139–168 | 160 | | 111–148 | 160–192 |
+| 168–210 | 192 | | 148–168 | 160–256 |
+| 210–275 | 256 | | 168–185 | 192–256 |
+| ≥ 275 | 320 | | ≥ 185 | 224–320 |
+
+```
+no tier from a wall:                                   use the tier above
+wall tier > 1.35 × its upper end:                      use the tier above
+wall < 15.5 kHz and read rate > 1.1 × the wall's tier: codec only, no bitrate
+otherwise:                                             keep the wall's tier
+```
+
+A wall below the read rate normally stays because it can come from an encode before the latest one. The third line covers quiet recordings, which often end that low by themselves.
+
 ### Decision (`earlierCodec`)
 
 | File | Earlier AAC | Earlier MP3 |
 |---|---|---|
-| Lossless | AAC score ≥ 10 | MP3 score ≥ 10 |
+| Lossless | AAC score ≥ 10, or conclusive AAC values | MP3 score ≥ 10, or conclusive MP3 values |
 | MP3 | AAC score ≥ 10 | second MP3 offset ≥ 3 above the third |
 | AAC-LC | not judged | MP3 score ≥ 15 |
 
@@ -476,7 +517,30 @@ Part of the gain comes from ranges, and part of the fall in ±25% from declining
 | MP3 320, other grid | 2.8% (4/143) |
 | Single encodes (all lossy variants) | 0.8% (34/4282) |
 
-A second encode at the same high bitrate is essentially invisible. These figures were used for tuning. No unseen recordings have been scored since the method changed.
+A second encode at the same high bitrate is essentially invisible. These figures were used for tuning, and predate coded values, Opus ranges and the mono rule.
+
+### Results with coded values
+
+"Before" is the detector of the tables above. All figures include the synthetic test signals, which is why they differ slightly from those tables. The same files are scored in both columns.
+
+| Set | Recordings | Measure | Before | After |
+|---|---|---|---|---|
+| Training | 148 | Lossless copies, right bitrate | 62.8% (1017/1620) | 91.2% (1477/1620) |
+| | | … wrong / no estimate | 41 / 562 | 46 / 97 |
+| | | … detected / passed as authentic | 1393 / 38 | 1569 / 20 |
+| | | Lossy files, right / wrong / no estimate | 4350 / 152 / 958 | 4350 / 146 / 964 |
+| Development | 68 | Lossless copies, right bitrate | 45.2% (369/816) | 78.7% (642/816) |
+| | | … wrong / no estimate | 31 / 416 | 20 / 154 |
+| | | … detected / passed as authentic | 664 / 68 | 730 / 16 |
+| | | Lossy files, right / wrong / no estimate | 949 / 364 / 999 | 1155 / 107 / 1050 |
+| Held out | 72 | Lossless copies, right bitrate | 66.1% (473/716) | 87.6% (627/716) |
+| | | … wrong / no estimate | 23 / 220 | 29 / 60 |
+| | | … detected / passed as authentic | 672 / 23 | 683 / 16 |
+| | | Lossy files, right / wrong / no estimate | 2041 / 85 / 530 | 2041 / 83 / 532 |
+
+No genuine file changed its verdict in any set: 9 of 444 are flagged in training, 3 of 144 held out, and none of 68 in development.
+
+Of the training gain, 143 right answers are direct MP3-to-FLAC files that could not be decoded before. The development set is classical, jazz, electronic and disc-transfer recordings encoded with a wider range of settings; it was used to tune these rules. The held-out set was not used for tuning, but it had been scored with earlier detectors, so it is a check and not a first look. Its few extra wrong answers are recordings with little content, whose coded values read low. A separate set of recordings has not been scored at all.
 
 ---
 
@@ -612,7 +676,7 @@ confidence = 0.60 + 0.35 × (0.5·clamp(max((intensityFraction − 0.50)/0.35, (
                             + 0.5·(1 − flatDepth/0.60))
 ```
 
-`lowFraction` exists because low-rate encodes leave many frames without a usable shared top band. An intensity region starting at or below 6.8 kHz is reached only below ~72 kbps, so even a minority of such frames is direct evidence. The detector runs for lossless containers and declared Opus streams, and not when SBR has been detected. In a lossless container a detection makes the file `likely_transcoded`, overriding the bandwidth-edge assessment, and the label names the codec (`96 kbps Opus`).
+`lowFraction` exists because low-rate encodes leave many frames without a usable shared top band. An intensity region starting at or below 6.8 kHz is reached only below ~72 kbps, so even a minority of such frames is direct evidence. The detector runs for lossless containers and declared Opus streams, and not when SBR has been detected. It is also skipped when a lossless file holds conclusive [coded values](#coded-values), because MP3 joint stereo can look the same. In a lossless container a detection makes the file `likely_transcoded`, overriding the bandwidth-edge assessment, and the label names the codec (`96 kbps Opus`).
 
 ### Layout → bitrate tiers (libopus VBR)
 
@@ -620,11 +684,11 @@ Variable-bitrate encodes spend fewer bits on easy frames, so the intensity band 
 
 | Median intensity band | 12 | 13 | 14–16 | 17 | 18–19 | 20 | mostly none (not detected) |
 |---|---|---|---|---|---|---|---|
-| Tier | 48 | 56 | 64 | 80 | 96 | 128 | 160 kbps |
+| Tier | 48 | 56 | 64 | 80 | 80–96 (18), 96–112 (19) | 112–128 | 160–256 kbps |
 
-The last column applies to declared Opus streams only: measurable stereo frames that mostly lack an intensity region ran above 134 kbps, so 160 kbps is the lowest common tier consistent with them. For lossless containers, an undetected layout leaves the cutoff path unchanged. The 48, 56 and 80 kbps rows follow from the encoder thresholds and have not been measured on the corpus. Tier score is `0.45 + 0.50 × (share of intensity frames within one band of the median)`, or `0.45 + 0.50 × (1 − intensityFraction)` for the no-intensity tier. Streams with too few stereo frames (mono or near-mono material) get no estimate.
+The last column applies to declared Opus streams only: measurable stereo frames that mostly lack an intensity region ran above 134 kbps, so the tier starts at 160 kbps and ends at 256 kbps, the highest setting tested. A native file gets no estimate when the lower end of its tier is more than 1.35 times its average bitrate: at about 48 kbps the layout is often too sparse to see, which looks like none. For lossless containers, an undetected layout leaves the cutoff path unchanged. The 48 and 56 kbps columns follow from the encoder thresholds and have not been confirmed on test files. Tier score is `0.45 + 0.50 × (share of intensity frames within one band of the median)`, or `0.45 + 0.50 × (1 − intensityFraction)` for the no-intensity tier. Streams with too few stereo frames (mono or near-mono material) get no estimate.
 
-Measured on the training split:
+Measured on the training split when each band still named a single tier:
 
 | Variant | Intensity detected | Modal median start | Exact tier | Within ±25% | Other estimates |
 |---|---|---|---|---|---|
@@ -751,6 +815,10 @@ length = last page position − start
 
 Pages lost from the middle still count towards this length, so the duration rule above finds them. An incomplete page at the end is left out. A file with several FLAC streams, one after another or side by side, is reported as `unreadable`.
 
+### FLAC in very small blocks
+
+The system decoder refuses streams whose header states blocks under 192 samples, although it can decode the blocks. FFmpeg writes such files when it converts MP3 to FLAC directly. They are read through a temporary copy in which both block sizes in the stream header say 192. The audio is unchanged, and every decoded sample was checked against the source for block sizes of 16, 47 and 191.
+
 ### FLAC without a stated length
 
 A program that writes FLAC to a stream leaves the length in its header at zero, and the system decoder then gives the file no length. Such a file is also read through a temporary copy, without any tags after the audio and with the length worked out from the audio blocks. Every block starts with a header that carries its number and size and ends in a CRC-8:
@@ -805,7 +873,7 @@ Limits of what the system decoder exposes:
 - A truncated WAV file is found only when its header states a size and it holds linear PCM.
 - An MP4 that has lost its sample tables cannot be opened and reports `unreadable`.
 
-When spectral analysis fails, the full-stream pass still runs and the result keeps no verdict. A truncation or decode failure found there gives the row the defect label. An `unreadable` stream reads "Could not decode" instead, because a valid stream can use features the system decoder does not support, such as the very small fixed FLAC block sizes some encoders write.
+When spectral analysis fails, the full-stream pass still runs and the result keeps no verdict. A truncation or decode failure found there gives the row the defect label. An `unreadable` stream reads "Could not decode" instead, because a valid stream can use features the system decoder does not support, such as FLAC blocks that change size.
 
 Results expose the findings, most severe first, as `RunResult.integrityFindings`. Each finding carries a kind, a severity, a title, a compact summary, and a sentence of detail. The results table shows defects, else warnings, else `No issues · TP x dBTP`. CSV exports add `clipped_runs`, `true_peak_dbtp`, `true_peak_overs`, `integrity_findings` (a list of `severity:kind` pairs separated by semicolons), `clipped_time_fraction`, `longest_clipped_run_ms`, `peaks_lower_bound`, `mpeg_resyncs`, and `mpeg_missing_frames`.
 
@@ -871,7 +939,8 @@ else:
 // Lossless containers with bandwidth evidence replace the result:
 authentic:   confidence = 0.60 + 0.25 × normalized(edge − 21 kHz, 0, 800 Hz)
                                + 0.15 × normalized(headroom, 20, 50 dB)
-transcoded:  confidence = 0.50 + 0.30 × normalized(max(shelfDrop, abruptDrop), 10, 40 dB)
+band-limited, transcoded:
+             confidence = 0.50 + 0.30 × normalized(max(shelfDrop, abruptDrop), 10, 40 dB)
                                + 0.20 × normalized(20.3 kHz − codecCutoff, 0, 3000 Hz)
 undecidable: confidence = min(confidence, 0.45)
 
@@ -882,6 +951,7 @@ confidence = min(0.95, byDistance, byDepth)
 
 SBR detected:                  confidence = 0.90 + 0.08 × replication confidence
 codec grid without a tier:     confidence = 0.85
+tier from coded values:        confidence = 0.93
 ```
 
 The wall terms are fitted to how often a tier was right on the training split. Across all lossy estimates the mean confidence is 0.91 against 96.6% right, with an expected calibration error of 0.055 (previously 0.115). The score stays below measured accuracy because the corpus holds few encoders, and real files come from many.
@@ -904,7 +974,7 @@ Lossless confidence uses positive authenticity evidence. Penalising low shelf sh
 |-----------|-----|
 | Label = "unknown" | 55% |
 | Label = "lossless" AND bandwidth ratio < 0.95 (edge ÷ analysed limit when bandwidth evidence exists, else `cutoffRatio`) | 70% |
-| Fake lossless (lossless container, lossy content) | 85% |
+| Lossless container with a lossy estimate | 85% |
 
 ---
 
@@ -915,12 +985,46 @@ The estimate is converted into an explicit `AnalysisVerdict` rather than relying
 | Verdict | Current trigger |
 |---------|-----------------|
 | `likelyAuthentic` | Lossless profile and bandwidth assessment `authentic`, from the long-term edge or from transient bandwidth. Labelled "Lossless or high-bitrate lossy", because bandwidth evidence cannot exclude near-transparent lossy sources |
-| `likelyTranscoded` | Lossless profile and assessment `transcoded` (bandwidth, SBR, Opus layout, or an earlier encode grid), labelled with the source-bitrate estimate |
+| `likelyTranscoded` | Lossless profile and assessment `transcoded`: a codec's own trace was found (SBR, Opus layout, an earlier encode grid or coded values). Labelled with the source-bitrate estimate |
+| `bandLimited` | Lossless profile and assessment `band-limited`: the bandwidth looks lossy, but no codec trace was found. Shown as **Bandwidth looks lossy**, as a caution. The closest bitrate appears only as a closest match, without a confidence score |
 | `lossyAsExpected` | Known lossy profile; the source-bitrate estimate is omitted when model confidence is below 0.30 |
 | `inconclusive` | Lossless profile with an undecidable bandwidth assessment, carrying its reason |
 | `technicallyDefective` | A defect finding from the full-stream pass (unreadable, decode failure, empty stream, duration shortfall, or more than one second of MPEG frames missing), carrying the finding's summary as its reason. It overrides every spectral verdict; warnings never do |
 
 A `lossyAsExpected` file is shown as **Likely re-encoded** when an earlier encode grid was found, or else as **Below stated bitrate** when the comparison says so. The verdict itself is unchanged.
+
+### Codec trace and bandwidth alone
+
+Both used to give the transcode verdict. Splitting the flags of the last full runs by their evidence, synthetic test signals included:
+
+| Set | Genuine files flagged by a codec trace | … by bandwidth alone | Lossless copies flagged by a codec trace | … by bandwidth alone |
+|---|---|---|---|---|
+| Training | 0 of 444 | 9 of 444 | 1537 of 1620 | 32 of 1620 |
+| Development | 0 of 68 | 0 of 68 | 695 of 816 | 35 of 816 |
+| Held out | 0 of 144 | 3 of 144 | 669 of 716 | 14 of 716 |
+
+Every false flag came from bandwidth alone, which found only 81 of 2,982 flagged copies, most of them Opus. The split was chosen after seeing all three sets, so these figures describe it and do not test it.
+
+### Processed copies
+
+A lossless copy is often processed before it is saved. `Tools/Corpus/build_corpus.py --processed` makes such copies, each ending in 16 bits, and the report scores them apart from the other files. The processing is a 1,237-sample trim, TPDF dither, −1.3 dB with dither, +4 dB into a limiter with dither, and resampling between 44.1 and 48 kHz with dither.
+
+Each cell counts the copies flagged by a codec trace, then by bandwidth alone, out of 17 recordings (11 from MUSDB18-HQ and 6 from the development set, all available for tuning):
+
+| Source of the copy | Trimmed | Dithered | Gain | Limited | Resampled |
+|---|---|---|---|---|---|
+| LAME 128 kbps | 17 + 0 | 17 + 0 | 17 + 0 | 17 + 0 | 0 + 15 |
+| LAME 320 kbps | 15 + 2 | 15 + 1 | 11 + 4 | 14 + 2 | 0 + 11 |
+| LAME V0 | 16 + 0 | 16 + 0 | 15 + 0 | 14 + 0 | 0 + 1 |
+| Apple AAC 256 kbps | 14 + 0 | 15 + 0 | 12 + 0 | 11 + 0 | 0 + 1 |
+| Apple HE-AAC v1 64 kbps | 15 + 1 | 15 + 0 | 15 + 0 | 15 + 0 | 0 + 0 |
+| Opus 96 kbps | 13 + 3 | 12 + 3 | 11 + 4 | 13 + 3 | 12 + 2 |
+| All, of 102 | 90 + 6 | 90 + 4 | 81 + 8 | 84 + 5 | 12 + 30 |
+| Passed as authentic, of 102 | 1 | 0 | 4 | 6 | 27 |
+
+Resampling removes every trace but the Opus one, because the block grids and the band replication are searched for at the file's own sample rate. A low-bitrate source then still shows its bandwidth, but resampled V0 and AAC 256 kbps copies mostly pass as authentic (26 of 34). The other steps leave the grid but can remove the coded values: after a level change no V0 or AAC 256 kbps copy keeps its bitrate estimate.
+
+No genuine file was flagged by a codec trace, whether untouched (17) or processed (68). One limited copy was flagged by bandwidth alone. This is a small sample, made with one resampler, one limiter and one level change.
 
 The enum owns the current user-facing labels, while the underlying class and associated source estimate remain independently testable.
 
@@ -966,7 +1070,7 @@ Frequencies measured from the decoded audio: the cutoff (the codec wall a tier w
 | `codec_only` | An MP3 or AAC grid was found, but nothing shows the bitrate |
 | `lossy` | A bitrate tier with a codec hypothesis |
 
-A lossy estimate records the tier in kbps (with an upper end when the evidence covers a range), the codec (unknown, MP3, AAC, Opus, HE-AAC, HE-AAC v1, HE-AAC v2), how the codec is known (`stream`: the stream declares it, so a profile chosen from the file extension alone gives an unknown codec; `signal`: a codec signature was found in the decoded audio; `none`: bandwidth only), what the tier was read from (a cutoff ladder, the SBR crossover, or the Opus intensity layout), and that measurement's frequency.
+A lossy estimate records the tier in kbps (with an upper end when the evidence covers a range), the codec (unknown, MP3, AAC, Opus, HE-AAC, HE-AAC v1, HE-AAC v2), how the codec is known (`stream`: the stream declares it, so a profile chosen from the file extension alone gives an unknown codec; `signal`: a codec signature was found in the decoded audio; `none`: bandwidth only), what the tier was read from (a cutoff ladder, the SBR crossover, the Opus intensity layout, or coded values, which have no frequency), and that measurement's frequency.
 
 The label is `"<kbps> kbps"` plus a codec suffix that is added only when the stream does not already say the codec:
 
@@ -981,7 +1085,7 @@ The high-bitrate confidence penalty applies to unsuffixed tiers of 192, 224, 256
 
 ### CSV columns
 
-All exports append, after the existing columns: `container_format`, `stream_codec`, `sample_rate_hz`, `channels`, `bit_depth` (an `f` suffix marks float), `duration_seconds`, `claimed_kbps`, `claimed_kbps_source`, `average_kbps`, `pcm_kbps`, `rate_control`, `source_kind`, `source_kbps`, `source_codec`, `source_codec_basis`, `source_tier_basis`, `source_evidence_khz`, `source_upper_kbps`, `encoder`, `encoder_lowpass_khz`, the grid offsets and scores (`aac_grid_*`, `mp3_grid_*`), `earlier_codec`, `bitrate_comparison`, `codec_wall_khz`, and `codec_wall_drop_db`. Stream columns are filled for files the system decoder cannot read when Audio File Services can still open them.
+All exports append, after the existing columns: `container_format`, `stream_codec`, `sample_rate_hz`, `channels`, `bit_depth` (an `f` suffix marks float), `duration_seconds`, `claimed_kbps`, `claimed_kbps_source`, `average_kbps`, `pcm_kbps`, `rate_control`, `source_kind`, `source_kbps`, `source_codec`, `source_codec_basis`, `source_tier_basis`, `source_evidence_khz`, `source_upper_kbps`, `encoder`, `encoder_lowpass_khz`, the grid offsets and scores (`aac_grid_*`, `mp3_grid_*`), `earlier_codec`, `bitrate_comparison`, `codec_wall_khz`, `codec_wall_drop_db`, `coded_codec`, `coded_block_fraction` and `coded_value_kbps`. Stream columns are filled for files the system decoder cannot read when Audio File Services can still open them.
 
 ---
 
@@ -1010,14 +1114,14 @@ Recordings shorter than about 47.6 s at 44.1 kHz (4,096 frames) keep one column 
 
 ## Spectrogram Visual Guide
 
-On the spectrogram, a fake lossless file shows a horizontal "wall" — a sharp, flat line where all energy suddenly cuts off below Nyquist. Genuine lossless content extends with diminishing energy all the way to the top of the display (Nyquist frequency).
+On the spectrogram, a lossless file made from a lossy one often shows a horizontal "wall": a sharp, flat line below Nyquist where all energy stops. Genuine content usually fades towards the top of the display instead. Neither is proof. Some genuine recordings have a wall, and high-bitrate encodes may have none.
 
 | What you see | Interpretation |
 |---|---|
-| Sharp horizontal cutoff below Nyquist | Upconverted from lossy (fake) |
-| Energy gradually fading to Nyquist | Genuine lossless or very high bitrate |
-| Cutoff at ~16 kHz | Upconverted from ~128 kbps MP3 |
-| Cutoff at ~20 kHz | Upconverted from ~320 kbps MP3 |
+| Sharp horizontal cutoff below Nyquist | Possibly from a lossy source; a codec trace is needed to say more |
+| Energy gradually fading to Nyquist | Lossless, or a very high bitrate |
+| Cutoff at ~16 kHz | Matches ~128 kbps MP3 |
+| Cutoff at ~20 kHz | Matches ~320 kbps MP3 |
 | Three detection methods agree closely | High confidence shelf present |
 | Methods disagree by >2 kHz | Ambiguous — likely no clear shelf or borderline |
 
@@ -1026,15 +1130,16 @@ On the spectrogram, a fake lossless file shows a horizontal "wall" — a sharp, 
 ## Known Limitations
 
 - **HE-AAC / SBR**: Spectral Band Replication synthesises the high band from the low band, so the decoded cutoff reflects the SBR stop frequency rather than the bitrate. SBR detection (see *Spectral Band Replication*) now locates the crossover and classifies that instead. Crossover tiers are calibrated on Apple's encoder at 44.1 kHz only; Parametric Stereo is not detected from the signal, so transcodes cannot be attributed to v1 or v2; and quiet material re-quantised to 16 bits can bury the replicated detail.
-- **Opus fullband encodes**: Opus remains fullband (about 20 kHz) from moderate bitrates upward, so its cutoff carries no tier. Stereo tiers now come from the CELT intensity-stereo layout (see *Opus Intensity Stereo*). Mono and near-mono material has no measurable layout and gets no estimate. Above 134 kbps the layout only bounds the bitrate from below, so 160, 192 and 256 kbps Opus all read as 160 kbps, and 160 kbps-to-lossless transcodes are rarely detected. The tier table is calibrated on libopus VBR at 64–160 kbps; CBR, other encoders, and the 48, 56 and 80 kbps rows are unvalidated. Joint-stereo regions of other codecs that happen to start within a few hundred hertz of a CELT edge can be mistaken for intensity stereo; those files are transcodes in any case, but receive an Opus label.
-- **Genuine lossless on acoustic material**: The earlier cutoff-ratio decision confirmed no genuine training file as authentic and flagged 12.4% as transcodes. Bandwidth-edge evidence confirmed 34.9% (45/129) of SQAM genuine and upsampled training files and flagged 2.3% (3/129). All three flags come from one recording (EBU SQAM 32 and its upsampled copy), which carries a genuine 15.5 kHz shelf that is indistinguishable from a codec low-pass. With transient bandwidth, 76.6% (333/435) of genuine and upsampled training files across all sets are confirmed (SQAM 47.3%, MUSDB18-HQ 88.7%, Freischütz 100%). The remaining genuine files are mostly solo instruments, voice and short excerpts whose loud frames never reach 21 kHz, or whose band edge is a steep converter or resampler filter.
-- **Near-transparent lossy sources**: AAC 256 kbps (Apple and FFmpeg) and LAME V0 do not low-pass in the 20–21.5 kHz region at 44.1 kHz, so their decodes carry the same long-term and transient bandwidth as genuine material. On the training split, 73.4% (213/290) of Apple AAC 256 kbps-to-ALAC and LAME V0-to-FLAC transcodes reach the authentic assessment; their band edge, transient upper edge, exceeding fraction, and wall depth distributions match genuine files. The authentic verdict is therefore labelled "Lossless or high-bitrate lossy" rather than claiming the file is lossless. Those figures predate earlier encode traces, which now catch most of them: 8.0% (23/286) of the training transcodes still reach it.  Within-frame sparsity and time–frequency holes separate part of the V0 and FFmpeg AAC 256 decodes, but not reliably enough to gate on.
+- **Opus fullband encodes**: Opus remains fullband (about 20 kHz) from moderate bitrates upward, so its cutoff carries no tier. Stereo tiers now come from the CELT intensity-stereo layout (see *Opus Intensity Stereo*). Mono and near-mono material has no measurable layout and gets no estimate. Above 134 kbps the layout only bounds the bitrate from below, so 160, 192 and 256 kbps Opus all read as 160–256 kbps, and 160 kbps-to-lossless transcodes are rarely detected. The tier table is calibrated on libopus VBR at 64–160 kbps; other encoders and the 48 and 56 kbps rows are unvalidated. Joint-stereo regions of other codecs that happen to start within a few hundred hertz of a CELT edge can be mistaken for intensity stereo; those files are transcodes in any case, but receive an Opus label.
+- **Genuine lossless on acoustic material**: The earlier cutoff-ratio decision confirmed no genuine training file as authentic and flagged 12.4% as transcodes. Bandwidth-edge evidence confirmed 34.9% (45/129) of SQAM genuine and upsampled training files and flagged 2.3% (3/129). All three flags come from one recording (EBU SQAM 32 and its upsampled copy), which carries a genuine 15.5 kHz shelf that is indistinguishable from a codec low-pass, so it now reads as **Bandwidth looks lossy**. With transient bandwidth, 76.6% (333/435) of genuine and upsampled training files across all sets are confirmed (SQAM 47.3%, MUSDB18-HQ 88.7%, Freischütz 100%). The remaining genuine files are mostly solo instruments, voice and short excerpts whose loud frames never reach 21 kHz, or whose band edge is a steep converter or resampler filter.
+- **Near-transparent lossy sources**: AAC 256 kbps (Apple and FFmpeg) and LAME V0 do not low-pass in the 20–21.5 kHz region at 44.1 kHz, so their decodes carry the same long-term and transient bandwidth as genuine material. On the training split, 73.4% (213/290) of Apple AAC 256 kbps-to-ALAC and LAME V0-to-FLAC transcodes reach the authentic assessment; their band edge, transient upper edge, exceeding fraction, and wall depth distributions match genuine files. The authentic verdict is therefore labelled "Lossless or high-bitrate lossy" rather than claiming the file is lossless. Those figures predate earlier encode traces, which now catch most of them: 8.0% (23/286) of the training transcodes still reached it, and 3.0% (9/296, test signals included) do with [coded values](#coded-values). Within-frame sparsity and time–frequency holes separate part of the V0 and FFmpeg AAC 256 decodes, but not reliably enough to gate on.
 - **20–20.5 kHz band limits**: HE-AAC v1 64 kbps, Opus 96 kbps, and some MP3 320 kbps transcodes end at the same 20.2–20.5 kHz as steep genuine mastering filters. Long-term spectral shape alone cannot separate them, so these are left inconclusive rather than flagged: HE-AAC v1 transcode detection fell from 30/43 to 1/43 and Opus 96 kbps from 30/43 to 24/43, while overall recall rose. SBR detection now recovers the HE-AAC cases (see *Spectral Band Replication*); Opus and MP3 320 kbps remain inconclusive. Genuine material in this region is now confirmed when its loud frames exceed 21 kHz and its edge has no wall; MP3 320 kbps shows a 22–63 dB wall and no frame past 20.7 kHz, and Opus a 32–52 dB wall.
 - **Undithered requantisation**: Genuine SQAM files sit on a TPDF-dither floor about 4–5 dB above the undithered requantisation floor of the corpus transcodes. The method deliberately does not use absolute floor level, because a transcoder that dithers would defeat it.
-- **Undecodable streams**: Apple's FLAC decoder cannot read streams with very small fixed block sizes. These files fail analysis with a read error rather than receiving a verdict.
+- **Undecodable streams**: Apple's FLAC decoder cannot read streams whose block size changes from block to block. These files fail analysis with a read error rather than receiving a verdict.
 - **Very short files**: Files under ~8 seconds yield fewer than 6 Welch segments, reducing stability and suppression evidence. Confidence is appropriately reduced via `sampleSupport`.
 - **High-sample-rate files**: Absolute source-bandwidth mapping avoids the previous proportional-scaling error, but encoder behaviour and genuinely ultrasonic content at uncommon sample rates have not yet been empirically validated.
-- **VBR MP3**: The tier reflects the low-pass of the mode, so V2 reads as 192 kbps whatever the file averages, and V0 gets no estimate.
+- **VBR MP3**: The tier reflects the low-pass of the mode, so V2 reads as 192 kbps whatever the file averages. A V0 file gets no estimate, although its lossless copies usually do.
 - **Encoder-dependent bitrate tiers**: The ladders cover LAME, Apple AAC and FFmpeg AAC at 44.1 kHz. Other encoders place their low-passes elsewhere, which gives no estimate or, near another tier, a wrong one.
-- **Earlier encode traces**: MP3-to-AAC detection was checked on 16 files only, AAC-to-AAC re-encodes are not judged, and Opus or HE-AAC sources leave no grid this method searches for.
+- **Coded values**: They survive lossless conversion only. Resampling, a level change, dither beyond the last bit, or an edit that shifts the two channels apart removes them. They describe the latest encode, so an earlier one at a lower bitrate shows only through its low-pass, and sparse recordings can read low.
+- **Earlier encode traces**: MP3-to-AAC detection was checked on 16 files only, AAC-to-AAC re-encodes are not judged, and Opus or HE-AAC sources leave no grid this method searches for. Resampling removes the grid, so a resampled copy is judged by its bandwidth alone and a high-bitrate one usually passes as authentic (see [Processed copies](#processed-copies)).
 - **Corpus coverage**: The deterministic native runtime corpus covers AAC, ALAC, FLAC, and AAC-to-ALAC transcoding. Test-only external encoders add LAME MP3 and Opus CBR/VBR coverage when available; these tools are not linked, bundled, or required by the application. The controlled ground-truth corpus (`Tools/Corpus/`) adds LAME CBR/VBR, FFmpeg and Apple AAC-LC, Apple HE-AAC v1 (32/48/64 kbps) and v2 (24/32 kbps), libopus VBR (64/96/128/160 kbps), upsampled controls, and disguised transcodes generated from the EBU SQAM recordings. Those sources are 44.1 kHz/16-bit and dominated by solo acoustic material, so dense modern masters and native high-sample-rate sources remain under-represented.

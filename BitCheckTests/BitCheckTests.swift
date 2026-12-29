@@ -138,6 +138,67 @@ struct BitCheckTests {
         #expect(earlier(.opus, aac: grid(80)) == nil && earlier(nil, aac: grid(80)) == nil)
     }
 
+    @Test func codedValuesFillInAndLimitTheTier() {
+        func coded(_ codec: SourceCodec, _ kbps: Double, channels: Int = 2, share: Double = 0.7) -> CodedValueEvidence {
+            CodedValueEvidence(codec: codec, blockFraction: share, valueKbps: kbps, channels: channels)
+        }
+        func label(
+            _ evidence: CodedValueEvidence?, tier: Int? = nil, codec: StreamCodec = .flac, stated: Int? = nil,
+            channels: Int = 2, wallHz: Double = 16_700
+        ) -> String {
+            let source = tier.map {
+                SourceEstimate.lossy(LossySource(
+                    kbps: $0, codec: evidence?.codec ?? .mp3, codecBasis: .stream,
+                    tierBasis: .cutoff(ladder: .mp3Reference), evidenceHz: wallHz
+                ))
+            }
+            return SourceClassification(source: source ?? .unknown, score: 0.5).limited(
+                by: evidence,
+                stream: StreamProperties(
+                    codec: codec, sampleRateHz: 44_100, channelCount: channels, claimedBitrateBps: stated.map { $0 * 1_000 }
+                )
+            ).label
+        }
+        // Without a readable low-pass, the values give the bitrate.
+        #expect(label(coded(.aac, 235)) == "256 kbps AAC" && label(coded(.mp3, 210)) == "224–320 kbps MP3")
+        #expect(label(coded(.aac, 235, share: 0.02)) == "unknown" && label(coded(.mp3, 4)) == "unknown")
+        // They overrule a low-pass tier well above them, but not one below:
+        // that can be an encode before the latest.
+        #expect(label(coded(.mp3, 100), tier: 320) == "128 kbps MP3" && label(coded(.mp3, 220), tier: 128) == "128 kbps")
+        #expect(label(coded(.mp3, 150), tier: 224) == "224 kbps")
+        // A low edge that the values contradict can be a quiet recording's own.
+        #expect(!label(coded(.mp3, 130), tier: 80, wallHz: 13_750).contains("kbps"))
+        #expect(label(coded(.mp3, 80), tier: 80, wallHz: 13_750) == "80 kbps")
+        // In a lossy file they only repeat its own bitrate.
+        #expect(label(coded(.aac, 235), codec: .aacLC, stated: 256) == "unknown")
+        // A mono file reaches a stereo low-pass at half the bitrate.
+        #expect(label(nil, tier: 320, codec: .mp3, stated: 128, channels: 1) == "128–160 kbps")
+        #expect(label(nil, tier: 128, codec: .mp3, stated: 64, channels: 1) == "64 kbps")
+    }
+
+    /// High bitrates leave no low-pass to read, only the encoder's numbers.
+    @Test func codedValuesAreReadFromHighBitrateTranscodes() throws {
+        let directory = try makeTemporaryDirectory("bit-check-coded-values")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "source.wav")
+        try writeBroadbandSource(to: source, durationSeconds: 20)
+
+        var rates: [Double] = []
+        for kbps in [128, 256] {
+            let aac = directory.appending(path: "\(kbps).m4a")
+            let alac = directory.appending(path: "\(kbps)-alac.m4a")
+            try convert(source, to: aac, fileFormat: "m4af", dataFormat: "aac", bitrate: kbps * 1_000)
+            try convert(aac, to: alac, fileFormat: "m4af", dataFormat: "alac")
+            let result = NativeTrueBitrateAnalyzer.analyze(file: alac)
+            let coded = try #require(result.encodeTrace?.coded, "\(kbps): \(describe(result))")
+            #expect(coded.codec == .aac && coded.isConclusive, "\(kbps): \(coded)")
+            #expect(result.verdict == .likelyTranscoded(estimatedSource: result.actualBitrate), "\(describe(result))")
+            rates.append(coded.valueKbps)
+        }
+        #expect(rates[1] > 1.4 * rates[0], "\(rates)")
+        #expect(NativeTrueBitrateAnalyzer.analyze(file: source).encodeTrace?.coded == nil)
+    }
+
     @Test func outcomesSeparateReencodedAndOverstatedFiles() {
         func outcome(trace: EncodeGridTrace, wallHz: Double) -> ResultOutcome {
             ResultOutcome(state: .done, analysis: RunResult(
@@ -310,11 +371,11 @@ struct BitCheckTests {
         let ninetySix = evidence([19: 600, 18: 200, 21: 200])
         #expect(ninetySix.isDetected)
         #expect(ninetySix.medianIntensityStartHz == 12_000)
-        #expect(CodecProfile.opus.classifyContinuous(cutoffHz: 20_000, sampleRate: 48_000, opusIntensityStereo: ninetySix).label == "96 kbps")
+        #expect(CodecProfile.opus.classifyContinuous(cutoffHz: 20_000, sampleRate: 48_000, opusIntensityStereo: ninetySix).label == "96–112 kbps")
         // Inside a lossless container the label names the codec ancestry.
-        #expect(CodecProfile.lossless.classifyContinuous(cutoffHz: 20_000, sampleRate: 44_100, opusIntensityStereo: ninetySix).label == "96 kbps Opus")
+        #expect(CodecProfile.lossless.classifyContinuous(cutoffHz: 20_000, sampleRate: 44_100, opusIntensityStereo: ninetySix).label == "96–112 kbps Opus")
         #expect(CodecProfile.opus.classifyContinuous(cutoffHz: 20_000, sampleRate: 48_000, opusIntensityStereo: evidence([15: 700, 16: 300])).label == "64 kbps")
-        #expect(CodecProfile.opus.classifyContinuous(cutoffHz: 20_000, sampleRate: 48_000, opusIntensityStereo: evidence([20: 800, 21: 200])).label == "128 kbps")
+        #expect(CodecProfile.opus.classifyContinuous(cutoffHz: 20_000, sampleRate: 48_000, opusIntensityStereo: evidence([20: 800, 21: 200])).label == "112–128 kbps")
         // Low-rate encodes leave many frames without a shared top band, but
         // an intensity region starting at or below 6.8 kHz is itself proof.
         let lowRate = evidence([15: 250, 21: 750])
@@ -329,7 +390,11 @@ struct BitCheckTests {
         // runs above the top intensity threshold.
         let noIntensity = evidence([21: 1_000])
         #expect(!noIntensity.isDetected && noIntensity.isMeasurable)
-        #expect(CodecProfile.opus.classifyContinuous(cutoffHz: 20_000, sampleRate: 48_000, opusIntensityStereo: noIntensity).label == "160 kbps")
+        #expect(CodecProfile.opus.classifyContinuous(cutoffHz: 20_000, sampleRate: 48_000, opusIntensityStereo: noIntensity).label == "160–256 kbps")
+        // A small file cannot have run that high.
+        #expect(CodecProfile.opus.classifyContinuous(
+            cutoffHz: 20_000, sampleRate: 48_000, opusIntensityStereo: noIntensity, averageKbps: 48
+        ).source == .unknown)
         // Elsewhere, absent intensity stereo leaves cutoff classification alone.
         #expect(CodecProfile.lossless.classifyContinuous(cutoffHz: 16_700, sampleRate: 44_100, opusIntensityStereo: noIntensity).label == "128 kbps")
     }
@@ -413,7 +478,7 @@ struct BitCheckTests {
         let (evidence, assessment) = bandwidthAssessment(sampleRate: 44_100) { $0 <= 16_000 ? -20 : -90 }
         #expect(abs(evidence.edgeHz - 16_000) < 150)
         #expect((evidence.shelfDropDb ?? 0) > 40)
-        #expect(assessment == .transcoded)
+        #expect(assessment == .bandLimited)
     }
 
     @Test func naturalRollOffToNyquistIsAuthentic() {
@@ -429,7 +494,7 @@ struct BitCheckTests {
         }
         #expect(evidence.hasAbruptCodecShelf)
         #expect(abs(evidence.codecCutoffHz - 18_500) < 300)
-        #expect(assessment == .transcoded)
+        #expect(assessment == .bandLimited)
     }
 
     @Test func gradualEarlyRollOffIsUndecidableNotATranscode() {
@@ -468,7 +533,7 @@ struct BitCheckTests {
     @Test func upsampledTranscodeStillShowsItsCodecShelf() {
         let (evidence, assessment) = bandwidthAssessment(sampleRate: 96_000) { $0 <= 16_000 ? -20 : -140 }
         #expect(abs(evidence.edgeHz - 16_000) < 150)
-        #expect(assessment == .transcoded)
+        #expect(assessment == .bandLimited)
     }
 
     @Test func edgeWallSeparatesCodecLowPassFromProgrammeRollOff() {
@@ -542,7 +607,7 @@ struct BitCheckTests {
 
         // A codec shelf is never overridden.
         let shelf = edge(edgeHz: 16_000, wallDb: 5, shelfDropDb: 40)
-        #expect(NativeTrueBitrateAnalyzer.assessLosslessBandwidth(shelf, transient: transients) == .transcoded)
+        #expect(NativeTrueBitrateAnalyzer.assessLosslessBandwidth(shelf, transient: transients) == .bandLimited)
     }
 
     @Test func bandwidthAssessmentDecidesTheLosslessContainerVerdict() {
@@ -556,6 +621,13 @@ struct BitCheckTests {
         // Bandwidth evidence cannot exclude near-transparent lossy sources,
         // so the label must not claim more than lossless-or-transparent.
         #expect(authentic.verdict.label == "Lossless or high-bitrate lossy")
+
+        // Only a codec's own trace supports the firm verdict.
+        var limited = estimate(inferredBitrate: "128 kbps", cutoffHz: 16_000, confidence: 0.8, isLossless: true)
+        limited.losslessAssessment = .bandLimited
+        #expect(limited.verdict == .bandLimited(estimatedSource: "128 kbps"))
+        limited.losslessAssessment = .transcoded
+        #expect(limited.verdict == .likelyTranscoded(estimatedSource: "128 kbps"))
 
         var lossy = estimate(inferredBitrate: "128 kbps", cutoffHz: 16_000, confidence: 0.8, isLossless: false)
         lossy.losslessAssessment = .transcoded
@@ -1259,6 +1331,89 @@ struct BitCheckTests {
         for length in Array(0...60) + [bytes.count / 2] {
             _ = bytes.prefix(length).withUnsafeBytes(NativeTrueBitrateAnalyzer.flacStreamWithoutLength)
         }
+    }
+
+    /// The system decoder refuses blocks below 192 samples, which FFmpeg writes
+    /// when it converts some MP3 files straight to FLAC.
+    @Test func flacInVerySmallBlocksIsReadInFull() throws {
+        let directory = try makeTemporaryDirectory("bit-check-flac-blocks")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let frames = 6 * 44_100
+        var state: UInt32 = 1
+        let samples = (0..<frames).map { _ -> Int16 in
+            state = state &* 1_664_525 &+ 1_013_904_223
+            return Int16(truncatingIfNeeded: Int32(bitPattern: state) >> 18)
+        }
+        let tag = Data("ID3".utf8) + [4, 0, 0, 0, 0, 0, 20] + Data(count: 20)
+
+        for (name, blockSize, prefix, suffix) in [
+            ("16.flac", 16, Data(), Data()), ("47.flac", 47, Data(), Data()), ("191.flac", 191, Data(), Data()),
+            ("tagged.flac", 47, tag, Data("TAG".utf8) + Data(count: 125)),
+        ] {
+            let file = directory.appending(path: name)
+            let contents = prefix + uncompressedFLAC(samples, blockSize: blockSize) + suffix
+            try contents.write(to: file)
+            #expect(contents.withUnsafeBytes(NativeTrueBitrateAnalyzer.flacStreamWithSmallBlocks) != nil, "\(name)")
+            #expect(throws: (any Error).self, "\(name): the system reads this now, so the copy is not needed") {
+                let plain = try AVAudioFile(forReading: file)
+                let buffer = try #require(AVAudioPCMBuffer(pcmFormat: plain.processingFormat, frameCapacity: 4096))
+                try plain.read(into: buffer)
+            }
+
+            let opened = try NativeTrueBitrateAnalyzer.openAudioFile(file)
+            let buffer = try #require(AVAudioPCMBuffer(pcmFormat: opened.processingFormat, frameCapacity: 32_768))
+            var decoded: [Float] = []
+            while decoded.count < frames {
+                try opened.read(into: buffer)
+                guard buffer.frameLength > 0, let channel = buffer.floatChannelData?[0] else { break }
+                decoded += UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength))
+            }
+            #expect(decoded == samples.map { Float($0) / 32_768 }, "\(name)")
+
+            let result = NativeTrueBitrateAnalyzer.analyze(file: file, includeTechnicalEvidence: true)
+            let evidence = try #require(result.technicalEvidence)
+            #expect(result.success, "\(name): \(result.analysisStatus)")
+            #expect(evidence.decodedFrames == AVAudioFramePosition(frames), "\(name)")
+            #expect(evidence.defects.isEmpty, "\(name): \(evidence.findingKeys)")
+            #expect(try Data(contentsOf: file) == contents)
+        }
+
+        let usual = uncompressedFLAC(samples, blockSize: 192)
+        #expect(usual.withUnsafeBytes(NativeTrueBitrateAnalyzer.flacStreamWithSmallBlocks) == nil)
+        let small = uncompressedFLAC(samples, blockSize: 47)
+        for length in 0...60 {
+            _ = small.prefix(length).withUnsafeBytes(NativeTrueBitrateAnalyzer.flacStreamWithSmallBlocks)
+        }
+    }
+
+    /// A mono 16-bit 44.1 kHz FLAC file that stores its samples as they are.
+    private func uncompressedFLAC(_ samples: [Int16], blockSize: Int) -> Data {
+        func bigEndian(_ value: Int, bytes: Int) -> [UInt8] {
+            (0..<bytes).map { UInt8(truncatingIfNeeded: value >> (8 * (bytes - 1 - $0))) }
+        }
+        var file = Data("fLaC".utf8) + [0x80, 0, 0, 34]
+        file += bigEndian(blockSize, bytes: 2) + bigEndian(blockSize, bytes: 2) + [0, 0, 0, 0, 0, 0]
+        file += bigEndian(44_100 << 44 | 15 << 36 | samples.count, bytes: 8) + [UInt8](repeating: 0, count: 16)
+        for (number, start) in stride(from: 0, to: samples.count, by: blockSize).enumerated() {
+            let block = samples[start..<min(start + blockSize, samples.count)]
+            var frame: [UInt8] = [0xFF, 0xF8, 0x79, 0x08]
+            switch number {
+            case ..<0x80: frame += [UInt8(number)]
+            case ..<0x800: frame += [UInt8(0xC0 | number >> 6), UInt8(0x80 | number & 0x3F)]
+            default: frame += [UInt8(0xE0 | number >> 12), UInt8(0x80 | number >> 6 & 0x3F), UInt8(0x80 | number & 0x3F)]
+            }
+            frame += bigEndian(block.count - 1, bytes: 2)
+            frame.append(frame.reduce(UInt8(0)) { sum, byte in
+                (0..<8).reduce(sum ^ byte) { value, _ in value & 0x80 != 0 ? value << 1 ^ 0x07 : value << 1 }
+            })
+            frame.append(0x02)
+            for sample in block { frame += bigEndian(Int(sample), bytes: 2) }
+            let checksum = frame.reduce(UInt16(0)) { sum, byte in
+                (0..<8).reduce(sum ^ UInt16(byte) << 8) { value, _ in value & 0x8000 != 0 ? value << 1 ^ 0x8005 : value << 1 }
+            }
+            file += frame + bigEndian(Int(checksum), bytes: 2)
+        }
+        return file
     }
 
     /// Ogg pages holding the blocks of a FLAC file, a few to each page. The
@@ -2229,12 +2384,9 @@ struct BitCheckTests {
         }
     }
 
-    /// FFmpeg encodes a direct MP3-to-FLAC transcode with a tiny fixed block
-    /// size that Apple's decoder cannot seek in or decode. Touching
-    /// `AVAudioFile.framePosition` on such a file raises an Objective-C
-    /// exception that terminates the process, so analysis must report a
-    /// failure instead.
-    @Test func undecodableFLACBlockSizeFailsWithoutTerminating() throws {
+    /// FFmpeg gives a direct MP3-to-FLAC transcode a tiny fixed block size,
+    /// which the system decoder refuses unless the header is corrected.
+    @Test func directMP3ToFLACTranscodeIsAnalysed() throws {
         guard let ffmpegURL = externalFFmpegURL() else { return }
 
         let directory = FileManager.default.temporaryDirectory
@@ -2252,9 +2404,9 @@ struct BitCheckTests {
                               codecArguments: ["-c:a", "flac"])
 
         let result = NativeTrueBitrateAnalyzer.analyze(file: flac, includeTechnicalEvidence: true)
-        if !result.success {
-            #expect(result.verdict == nil)
-        }
+        #expect(result.success, "\(result.analysisStatus)")
+        #expect(result.verdict == .likelyTranscoded(estimatedSource: result.actualBitrate), "\(describe(result))")
+        #expect(result.encodeTrace?.coded?.codec == .mp3)
     }
 
     @Test func externalEncoderCorpusCoversMP3AndOpusModesWhenAvailable() throws {
@@ -2300,7 +2452,7 @@ struct BitCheckTests {
         )
         #expect(
             estimate(inferredBitrate: "128 kbps", cutoffHz: 16_000, confidence: 0.8, isLossless: true).verdict
-                == .likelyTranscoded(estimatedSource: "128 kbps")
+                == .bandLimited(estimatedSource: "128 kbps")
         )
         #expect(
             estimate(inferredBitrate: "128 kbps", cutoffHz: 16_000, confidence: 0.8, isLossless: false).verdict
@@ -2440,6 +2592,7 @@ struct BitCheckTests {
         }
         #expect(outcome(.likelyAuthentic) == .noLossyTrace)
         #expect(outcome(.likelyTranscoded(estimatedSource: "128 kbps")) == .transcoded)
+        #expect(outcome(.bandLimited(estimatedSource: "128 kbps")) == .bandLimited)
         #expect(outcome(.lossyAsExpected(estimatedSource: "320 kbps")) == .lossyAsExpected)
         #expect(outcome(.technicallyDefective(reason: "truncated")) == .defective)
         #expect(outcome(.inconclusive(reason: "Any reason")) == .inconclusive)
@@ -2470,6 +2623,8 @@ struct BitCheckTests {
         #expect(ResultOutcome.allCases.allSatisfy { !$0.symbolName.isEmpty })
         // A genuine lossless file must never look like a problem.
         #expect(ResultOutcome.noLossyTrace.tone == .positive)
+        // Nor may bandwidth alone read as firmly as a codec trace.
+        #expect(ResultOutcome.transcoded.tone == .negative && ResultOutcome.bandLimited.tone == .caution)
         #expect(ResultOutcome.lossyAsExpected.tone == .neutral)
     }
 
@@ -2479,6 +2634,8 @@ struct BitCheckTests {
             AnalysisVerdict.likelyTranscoded(estimatedSource: "128 kbps").label
                 == "Fake lossless — upconverted from ~128 kbps"
         )
+        #expect(AnalysisVerdict.bandLimited(estimatedSource: "128 kbps").label == "Bandwidth looks lossy (~128 kbps)")
+        #expect(AnalysisVerdict.bandLimited(estimatedSource: "unknown").label == "Bandwidth looks lossy")
         #expect(AnalysisVerdict.lossyAsExpected(estimatedSource: "320 kbps").label == "Likely lossy (320 kbps)")
         #expect(SourceEstimate.lossless.label == "lossless")
     }
@@ -2577,6 +2734,7 @@ struct BitCheckTests {
         // A lossy verdict withholds its tier when the evidence is weak.
         let unsupported: [AnalysisVerdict] = [
             .inconclusive(reason: nil), .technicallyDefective(reason: "truncated"), .lossyAsExpected(estimatedSource: nil),
+            .bandLimited(estimatedSource: "320 kbps"),
         ]
         for verdict in unsupported {
             let unsure = row(verdict, tier)
@@ -3113,7 +3271,7 @@ struct BitCheckTests {
         func shows(_ outcome: ResultOutcome, _ integrity: IntegritySummary) -> Bool {
             filter.includes(fileName: "a.flac", outcome: outcome, integrity: integrity)
         }
-        for outcome in [ResultOutcome.defective, .transcoded, .inconclusive, .undecodable, .notEstimated] {
+        for outcome in [ResultOutcome.defective, .transcoded, .bandLimited, .inconclusive, .undecodable, .notEstimated] {
             #expect(shows(outcome, .clear))
         }
         #expect(!shows(.noLossyTrace, .clear) && !shows(.lossyAsExpected, finding(.info)))
@@ -3988,6 +4146,7 @@ nonisolated private enum ControlledCorpusEvaluator {
         switch verdict {
         case .likelyAuthentic: return "likely_authentic"
         case .likelyTranscoded: return "likely_transcoded"
+        case .bandLimited: return "band_limited"
         case .lossyAsExpected: return "lossy_as_expected"
         case .technicallyDefective: return "technically_defective"
         case .inconclusive: return "inconclusive"

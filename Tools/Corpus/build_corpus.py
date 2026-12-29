@@ -39,6 +39,7 @@ from pathlib import Path
 CORPUS_SCHEMA_VERSION = 2
 SOURCE_EXTENSIONS = {".flac", ".wav", ".aif", ".aiff", ".m4a"}
 HELD_OUT_EVERY = 3  # One in three sources per category is held out.
+ENCODER_RATE_LIMIT = 48_000  # Sources above this are resampled to 44.1 kHz.
 EXCERPT_OFFSET_FRACTION = 0.4  # Excerpts start 40% into the recording.
 
 # Per-set metadata. Sets without an entry use the directory name as title
@@ -128,6 +129,9 @@ class Variant:
     # frames no longer start where the first encoder's did. Without it, a
     # gapless decode followed by the same encoder reuses the frame grid.
     parent_offset_samples: int = 0
+    # What happened to the audio between the decode and the lossless file, for
+    # processed copies; one of PROCESSING.
+    processing: str | None = None
 
 
 def lossy_variants() -> list[Variant]:
@@ -178,7 +182,54 @@ def lossy_variants() -> list[Variant]:
             args=("-c:a", "libopus", "-b:a", f"{kbps}k", "-vbr", "on"),
             codec="opus", container_class="lossy", nominal_kbps=kbps, mode="vbr", encoder="libopus",
         ))
-    return variants
+    return variants + other_setting_variants()
+
+
+def other_setting_variants() -> list[Variant]:
+    """Settings that move the low-pass, the rate control or the sample rate away from the usual ones."""
+    def lame(name: str, kbps: int, mode: str, *args: str) -> Variant:
+        return Variant(id=f"mp3_lame_{name}", extension="mp3", tool="lame", args=("--silent", "--noreplaygain", *args),
+                       codec="mp3", container_class="lossy", nominal_kbps=kbps, mode=mode, encoder="lame")
+
+    def apple(name: str, kbps: int, mode: str, *args: str, rate: str = "") -> Variant:
+        return Variant(id=f"aac_apple_{name}", extension="m4a", tool="afconvert",
+                       args=("-f", "m4af", "-d", f"aac{rate}", *args),
+                       codec="aac_lc", container_class="lossy", nominal_kbps=kbps, mode=mode, encoder="apple-aac")
+
+    def ffmpeg_aac(name: str, kbps: int, *args: str) -> Variant:
+        return Variant(id=f"aac_ffmpeg_{name}", extension="m4a", tool="ffmpeg", args=("-c:a", "aac", *args, "-b:a", f"{kbps}k"),
+                       codec="aac_lc", container_class="lossy", nominal_kbps=kbps, mode="cbr", encoder="ffmpeg-aac")
+
+    def opus(mode: str, kbps: int) -> Variant:
+        return Variant(id=f"opus_{mode}{kbps}", extension="opus", tool="ffmpeg",
+                       args=("-c:a", "libopus", "-b:a", f"{kbps}k", "-vbr", "on" if mode == "vbr" else "off"),
+                       codec="opus", container_class="lossy", nominal_kbps=kbps, mode=mode, encoder="libopus")
+
+    return [
+        lame("abr128", 128, "abr", "--abr", "128"),
+        lame("abr192", 192, "abr", "--abr", "192"),
+        lame("v1", 225, "vbr", "-V", "1"),
+        lame("v3", 175, "vbr", "-V", "3"),
+        lame("cbr128_lowpass18", 128, "cbr", "-b", "128", "--cbr", "--lowpass", "18"),
+        lame("cbr256_lowpass16", 256, "cbr", "-b", "256", "--cbr", "--lowpass", "16"),
+        lame("mono64", 64, "cbr", "-b", "64", "--cbr", "-m", "m"),
+        lame("mono128", 128, "cbr", "-b", "128", "--cbr", "-m", "m"),
+        lame("48k_cbr320", 320, "cbr", "-b", "320", "--cbr", "--resample", "48"),
+        apple("cvbr256", 256, "vbr", "-b", "256000", "-s", "2"),
+        apple("tvbr64", 128, "vbr", "-s", "3", "-u", "vbrq", "64"),
+        apple("48k_cbr256", 256, "cbr", "-b", "256000", "-s", "0", rate="@48000"),
+        ffmpeg_aac("cbr192_cutoff16", 192, "-cutoff", "16000"),
+        ffmpeg_aac("48k_cbr192", 192, "-ar", "48000"),
+        ffmpeg_aac("mono64", 64, "-ac", "1"),
+        ffmpeg_aac("mono128", 128, "-ac", "1"),
+        opus("vbr", 48),
+        opus("vbr", 80),
+        opus("vbr", 112),
+        opus("vbr", 192),
+        opus("vbr", 256),
+        opus("cbr", 96),
+        opus("cbr", 128),
+    ]
 
 
 def derived_variants() -> list[Variant]:
@@ -245,6 +296,10 @@ def derived_variants() -> list[Variant]:
             id="opus_vbr96__flac", extension="flac", tool="ffmpeg", args=flac_args,
             codec="flac", container_class="lossless", parent="opus_vbr96", truth_class="transcoded_lossless",
         ),
+        *(Variant(
+            id=f"{parent}__flac", extension="flac", tool="ffmpeg", args=flac_args,
+            codec="flac", container_class="lossless", parent=parent, truth_class="transcoded_lossless",
+        ) for parent in ("mp3_lame_cbr192", "aac_ffmpeg_cbr256", "opus_vbr160")),
         # FFmpeg's FLAC encoder adopts the first decoded MP3 frame size (after
         # gapless trimming) as a tiny fixed block size. Apple's decoder cannot
         # read such streams, so this is a decoder-robustness case.
@@ -275,10 +330,60 @@ def derived_variants() -> list[Variant]:
             ("aac_apple_cbr128", 0),
             ("aac_ffmpeg_cbr128", 0),
         )),
+        # AAC re-encoded at a higher AAC bitrate, from AAC and from MP3.
+        *(Variant(
+            id=f"{parent}__aac_apple_cbr256", extension="m4a", tool="afconvert",
+            args=("-f", "m4af", "-d", "aac", "-b", "256000", "-s", "0"),
+            codec="aac_lc", container_class="lossy", nominal_kbps=256, mode="cbr", encoder="apple-aac",
+            parent=parent, truth_class="reencoded_lossy", parent_offset_samples=offset,
+        ) for parent, offset in (("aac_apple_cbr128", 331), ("mp3_lame_cbr128", 0))),
     ]
 
 
-ALL_VARIANTS = lossy_variants() + derived_variants()
+# What people do to audio before saving it losslessly. Each step but trimming
+# works on floating point at the source's rate, which Opus does not decode to by
+# itself, and ends in 16 bits with TPDF dither. "{other_rate}" is 48 kHz for a
+# 44.1 kHz source, else 44.1 kHz.
+FLOAT = "aresample={rate}:osf=fltp"
+DITHER = "osf=s16:dither_method=triangular"
+PROCESSING = {
+    "trimmed": (),  # Only drops samples from the start; see processed_variants.
+    "dithered": ("-af", f"{FLOAT},aresample={DITHER}"),
+    "gain": ("-af", f"{FLOAT},volume=-1.3dB,aresample={DITHER}"),
+    "limited": ("-af", f"{FLOAT},volume=4dB,alimiter=limit=0.89:level=false:latency=true,aresample={DITHER}"),
+    "resampled": ("-af", f"{FLOAT},aresample={{other_rate}}:filter_size=64:cutoff=0.97:{DITHER}", "-ar", "{other_rate}"),
+}
+PROCESSED_PARENTS = (
+    None,  # The genuine source: the same steps must not make it look lossy.
+    "mp3_lame_cbr128", "mp3_lame_cbr320", "mp3_lame_v0", "aac_apple_cbr256", "heaac1_apple_64", "opus_vbr96",
+)
+
+
+def processed_variants() -> list[Variant]:
+    """Lossless copies made after ordinary processing, which can weaken or remove a codec's traces."""
+    return [
+        Variant(
+            id=f"{parent or 'lossless'}__{name}_flac", extension="flac", tool="ffmpeg",
+            # Reading the decoder's own output keeps its precision until the
+            # dither. FFmpeg would otherwise take its first short frame as the
+            # FLAC block size.
+            args=(*filters, "-c:a", "flac", "-sample_fmt", "s16", "-frame_size", "4096"),
+            codec="flac", container_class="lossless", parent=parent,
+            truth_class="transcoded_lossless" if parent else "genuine_lossless",
+            direct_from_parent=bool(parent) and name != "trimmed",
+            parent_offset_samples=TRIMMED_SAMPLES if parent and name == "trimmed" else 0,
+            processing=name,
+        )
+        for parent in PROCESSED_PARENTS
+        for name, filters in PROCESSING.items()
+        if parent or name != "trimmed"  # Trimming a genuine file changes nothing to test.
+    ]
+
+
+# Not a multiple of either codec's block length.
+TRIMMED_SAMPLES = 1_237
+
+ALL_VARIANTS = lossy_variants() + derived_variants() + processed_variants()
 VARIANTS_BY_ID = {variant.id: variant for variant in ALL_VARIANTS}
 
 
@@ -305,6 +410,8 @@ class Source:
     excerpt_start: float | None = None
     excerpt_length: float | None = None
     split_origin: str = "assigned"
+    # The encoders take at most 48 kHz, so higher rates become 44.1 kHz first.
+    is_resampled: bool = False
 
     @property
     def pcm_codec(self) -> str:
@@ -427,7 +534,8 @@ def discover_sources(tools: Toolchain, directory: Path, excerpt_length: float | 
             sha256=sha256_of(path),
             title=title,
             category=set_category(source_set, title),
-            sample_rate=info["sample_rate"],
+            sample_rate=info["sample_rate"] if info["sample_rate"] <= ENCODER_RATE_LIMIT else 44_100,
+            is_resampled=info["sample_rate"] > ENCODER_RATE_LIMIT,
             channels=info["channels"],
             bits_per_sample=info["bits_per_sample"],
             duration_seconds=info["duration_seconds"],
@@ -475,6 +583,18 @@ def assign_splits(sources: list[Source]) -> None:
             source.split = "held_out" if index % HELD_OUT_EVERY == HELD_OUT_EVERY - 1 else "train"
 
 
+def fix_splits(sources: list[Source], assignments: dict[str, str]) -> None:
+    """Put whole source sets in one split, for sets chosen for one purpose."""
+    for source in sources:
+        split = assignments.get(source.source_set)
+        if split is None:
+            continue
+        if source.split_origin == "pinned" and source.split != split:
+            sys.exit(f"{source.id}: already recorded as {source.split}; refusing to move it to {split}")
+        source.split = split
+        source.split_origin = "fixed_by_set"
+
+
 # ---------------------------------------------------------------------------
 # Generation
 
@@ -490,7 +610,8 @@ def run(command: list[str]) -> None:
 
 
 def build_command(tools: Toolchain, variant: Variant, input_path: Path, output_path: Path, sample_rate: int) -> list[str]:
-    args = tuple(arg.replace("{rate}", str(sample_rate)) for arg in variant.args)
+    other_rate = 48_000 if sample_rate == 44_100 else 44_100
+    args = tuple(arg.replace("{rate}", str(sample_rate)).replace("{other_rate}", str(other_rate)) for arg in variant.args)
     variant = Variant(**{**variant.__dict__, "args": args})
     if variant.tool == "lame":
         return [tools.lame, *variant.args, str(input_path), str(output_path)]
@@ -549,7 +670,24 @@ def ground_truth(variant: Variant) -> dict:
     }
 
 
-def generate_for_source(tools: Toolchain, source: Source, output: Path, force: bool) -> list[dict]:
+def select_variants(pattern: str | None, processed: bool) -> list[Variant]:
+    """Variants whose whole ID matches, plus every parent they are made from.
+
+    Processed copies are left out unless asked for: they double the corpus.
+    """
+    if processed:
+        pattern = "|".join([re.escape(variant.id) for variant in ALL_VARIANTS if variant.processing] + ["lossless_flac"]
+                           + [f"(?:{pattern})"] * bool(pattern))
+    if not pattern:
+        return [variant for variant in ALL_VARIANTS if not variant.processing]
+    wanted = {step.id for variant in ALL_VARIANTS if re.fullmatch(pattern, variant.id) for step in ancestry(variant)}
+    if not wanted:
+        sys.exit(f"No variant matches {pattern!r}")
+    return [variant for variant in ALL_VARIANTS if variant.id in wanted]
+
+
+def generate_for_source(tools: Toolchain, source: Source, output: Path, force: bool,
+                        variants: list[Variant]) -> list[dict]:
     source_dir = output / "files" / source.id
     work_dir = output / "work" / source.id
     source_dir.mkdir(parents=True, exist_ok=True)
@@ -560,8 +698,9 @@ def generate_for_source(tools: Toolchain, source: Source, output: Path, force: b
     pcm = work_dir / "source.wav"
     trim = (["-ss", f"{source.excerpt_start:g}", "-t", f"{source.excerpt_length:g}"]
             if source.excerpt_start is not None else [])
+    resample = ["-ar", str(source.sample_rate)] if source.is_resampled else []
     pcm_command = [tools.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                   "-i", str(source.path), *trim, "-map_metadata", "-1", "-c:a", source.pcm_codec, str(pcm)]
+                   "-i", str(source.path), *trim, *resample, "-map_metadata", "-1", "-c:a", source.pcm_codec, str(pcm)]
     # Intermediates are created lazily, only when a missing output needs them,
     # so a rerun after --clean-work does not decode anything it can skip.
     produced: set[Path] = set()
@@ -576,7 +715,7 @@ def generate_for_source(tools: Toolchain, source: Source, output: Path, force: b
     entries: list[dict] = []
     outputs: dict[str, Path] = {}
 
-    for variant in ALL_VARIANTS:
+    for variant in variants:
         if variant.codec == "he_aac_v2" and source.dual_mono:
             # Parametric stereo has no meaningful stereo image to code.
             continue
@@ -633,6 +772,7 @@ def generate_for_source(tools: Toolchain, source: Source, output: Path, force: b
             "nominal_kbps": variant.nominal_kbps,
             "measured": info,
             "notes": variant.notes,
+            "processing": variant.processing,
             **ground_truth(variant),
             "ancestry": [
                 {"variant": step.id, "codec": step.codec, "encoder": step.encoder,
@@ -663,7 +803,15 @@ def main() -> None:
     parser.add_argument("--force", action="store_true", help="Regenerate files that already exist")
     parser.add_argument("--split", choices=["train", "held_out", "all"], default="all",
                         help="Only generate files for sources in this split; every source is still recorded")
+    parser.add_argument("--assign-split", action="append", default=[], metavar="SET=SPLIT",
+                        help="Put every source in SET in SPLIT (train or held_out); repeatable")
+    parser.add_argument("--variants", metavar="REGEX",
+                        help="Only generate variants whose whole ID matches, with the parents they need")
+    parser.add_argument("--processed", action="store_true",
+                        help="Generate the processed lossless copies, their parents and lossless_flac")
     parser.add_argument("--limit", type=int, help="Only process the first N sources (for smoke tests)")
+    parser.add_argument("--every", type=int, default=1, metavar="N",
+                        help="Only process 1 in N sources of each set, after splits are assigned")
     arguments = parser.parse_args()
 
     source_dirs = [path.expanduser().resolve() for path in arguments.sources]
@@ -673,27 +821,38 @@ def main() -> None:
             sys.exit("Output must not be inside a source directory.")
     if len({path.name for path in source_dirs}) != len(source_dirs):
         sys.exit("Source directories must have distinct names; the name is the source-set ID.")
+    if arguments.every < 1:
+        sys.exit("--every must be at least 1")
+    variants = select_variants(arguments.variants, arguments.processed)
     excerpts: dict[str, float] = {}
     for spec in arguments.excerpt:
         name, _, seconds = spec.partition("=")
         if name not in {path.name for path in source_dirs} or not seconds:
             sys.exit(f"Invalid --excerpt {spec!r}; expected SET=SECONDS for a given source set")
         excerpts[name] = float(seconds)
+    assignments: dict[str, str] = {}
+    for spec in arguments.assign_split:
+        name, _, split = spec.partition("=")
+        if name not in {path.name for path in source_dirs} or split not in ("train", "held_out"):
+            sys.exit(f"Invalid --assign-split {spec!r}; expected SET=train or SET=held_out for a given source set")
+        assignments[name] = split
     output.mkdir(parents=True, exist_ok=True)
 
     tools = Toolchain.discover()
     sources: list[Source] = []
     for sources_dir in source_dirs:
         discovered = discover_sources(tools, sources_dir, excerpts.get(sources_dir.name))
+        discovered = discovered[:: arguments.every]
         sources.extend(discovered[: arguments.limit] if arguments.limit else discovered)
     pin_previous_splits(sources, output / "manifest.json")
+    fix_splits(sources, assignments)
     selected = [source for source in sources if arguments.split in ("all", source.split)]
-    print(f"{len(selected)} of {len(sources)} sources, {len(ALL_VARIANTS)} variants each, {arguments.jobs} jobs")
+    print(f"{len(selected)} of {len(sources)} sources, {len(variants)} variants each, {arguments.jobs} jobs")
 
     entries: list[dict] = []
     failures: list[str] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=arguments.jobs) as pool:
-        futures = {pool.submit(generate_for_source, tools, source, output, arguments.force): source for source in selected}
+        futures = {pool.submit(generate_for_source, tools, source, output, arguments.force, variants): source for source in selected}
         for completed, future in enumerate(concurrent.futures.as_completed(futures), start=1):
             source = futures[future]
             try:
@@ -730,7 +889,7 @@ def main() -> None:
                          if source.excerpt_start is not None else None)}
             for source in sorted(sources, key=lambda source: source.id)
         ],
-        "variants": [variant.id for variant in ALL_VARIANTS],
+        "variants": [variant.id for variant in variants],
         "files": entries,
         "failures": failures,
     }
