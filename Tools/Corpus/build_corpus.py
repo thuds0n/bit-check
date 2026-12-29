@@ -124,11 +124,15 @@ class Variant:
     # decode-then-encode workflow does. Direct variants feed the lossy parent
     # straight into the encoder, preserving encoder-specific stream quirks.
     direct_from_parent: bool = False
+    # Drops this many samples from the decoded parent, so the second encoder's
+    # frames no longer start where the first encoder's did. Without it, a
+    # gapless decode followed by the same encoder reuses the frame grid.
+    parent_offset_samples: int = 0
 
 
 def lossy_variants() -> list[Variant]:
     variants: list[Variant] = []
-    for kbps in (128, 192, 320):
+    for kbps in (64, 96, 128, 160, 192, 224, 256, 320):
         variants.append(Variant(
             id=f"mp3_lame_cbr{kbps}", extension="mp3", tool="lame",
             args=("--silent", "--noreplaygain", "-b", str(kbps), "--cbr"),
@@ -141,7 +145,7 @@ def lossy_variants() -> list[Variant]:
             codec="mp3", container_class="lossy", nominal_kbps=approx, mode="vbr", encoder="lame",
             quality=f"V{quality}",
         ))
-    for kbps in (128, 256):
+    for kbps in (96, 128, 160, 192, 256):
         variants.append(Variant(
             id=f"aac_ffmpeg_cbr{kbps}", extension="m4a", tool="ffmpeg",
             args=("-c:a", "aac", "-b:a", f"{kbps}k"),
@@ -256,6 +260,21 @@ def derived_variants() -> list[Variant]:
             codec="mp3", container_class="lossy", nominal_kbps=320, mode="cbr", encoder="lame",
             parent="mp3_lame_cbr128", truth_class="reencoded_lossy",
         ),
+        # The same inflation with the two frame grids out of step, and from
+        # AAC, whose transform never lines up with an MP3 frame.
+        *(Variant(
+            id=f"{parent}__{'offset_' if offset else ''}mp3_cbr320", extension="mp3", tool="lame",
+            args=("--silent", "--noreplaygain", "-b", "320", "--cbr"),
+            codec="mp3", container_class="lossy", nominal_kbps=320, mode="cbr", encoder="lame",
+            parent=parent, truth_class="reencoded_lossy", parent_offset_samples=offset,
+        ) for parent, offset in (
+            ("mp3_lame_cbr128", 331),
+            ("mp3_lame_cbr192", 0),
+            ("mp3_lame_cbr192", 331),
+            ("mp3_lame_cbr320", 331),
+            ("aac_apple_cbr128", 0),
+            ("aac_ffmpeg_cbr128", 0),
+        )),
     ]
 
 
@@ -552,8 +571,8 @@ def generate_for_source(tools: Toolchain, source: Source, output: Path, force: b
             run(command)
         produced.add(path)
 
-    decoded: dict[str, Path] = {}
-    decode_commands: dict[str, list[str]] = {}
+    decoded: dict[tuple[str, int], Path] = {}
+    decode_commands: dict[tuple[str, int], list[str]] = {}
     entries: list[dict] = []
     outputs: dict[str, Path] = {}
 
@@ -564,19 +583,22 @@ def generate_for_source(tools: Toolchain, source: Source, output: Path, force: b
         if variant.parent and variant.parent not in outputs:
             continue
 
+        parent_key = (variant.parent or "", variant.parent_offset_samples)
         destination = source_dir / f"{source.id}__{variant.id}.{variant.extension}"
         if variant.parent:
             parent_output = outputs[variant.parent]
             if not variant.direct_from_parent:
                 # Decode the parent once to 16-bit PCM and reuse it.
-                if variant.parent not in decoded:
-                    decoded_path = work_dir / f"{variant.parent}.wav"
+                if parent_key not in decoded:
+                    offset = variant.parent_offset_samples
+                    decoded_path = work_dir / f"{variant.parent}{f'_offset{offset}' if offset else ''}.wav"
+                    trim_head = ["-af", f"atrim=start_sample={offset}"] if offset else []
                     decode_command = [tools.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                                      "-i", str(parent_output), "-c:a", "pcm_s16le", "-ar", str(source.sample_rate),
+                                      "-i", str(parent_output), *trim_head, "-c:a", "pcm_s16le", "-ar", str(source.sample_rate),
                                       str(decoded_path)]
-                    decoded[variant.parent] = decoded_path
-                    decode_commands[variant.parent] = decode_command
-                input_path = decoded[variant.parent]
+                    decoded[parent_key] = decoded_path
+                    decode_commands[parent_key] = decode_command
+                input_path = decoded[parent_key]
             else:
                 input_path = parent_output
         else:
@@ -585,7 +607,7 @@ def generate_for_source(tools: Toolchain, source: Source, output: Path, force: b
         command = build_command(tools, variant, input_path, destination, source.sample_rate)
         if force or not destination.exists():
             if variant.parent and not variant.direct_from_parent:
-                ensure(input_path, decode_commands[variant.parent])
+                ensure(input_path, decode_commands[parent_key])
             elif not variant.parent:
                 ensure(pcm, pcm_command)
             temporary = destination.with_name(destination.stem + ".partial." + variant.extension)
@@ -621,7 +643,7 @@ def generate_for_source(tools: Toolchain, source: Source, output: Path, force: b
             "source_pcm_command": portable(pcm_command, output),
             "command": portable(command, output),
             "decode_command": (
-                portable(decode_commands[variant.parent], output)
+                portable(decode_commands[parent_key], output)
                 if variant.parent and not variant.direct_from_parent else None
             ),
         })
@@ -639,6 +661,8 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True, help="Writable corpus directory")
     parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) - 2))
     parser.add_argument("--force", action="store_true", help="Regenerate files that already exist")
+    parser.add_argument("--split", choices=["train", "held_out", "all"], default="all",
+                        help="Only generate files for sources in this split; every source is still recorded")
     parser.add_argument("--limit", type=int, help="Only process the first N sources (for smoke tests)")
     arguments = parser.parse_args()
 
@@ -663,22 +687,23 @@ def main() -> None:
         discovered = discover_sources(tools, sources_dir, excerpts.get(sources_dir.name))
         sources.extend(discovered[: arguments.limit] if arguments.limit else discovered)
     pin_previous_splits(sources, output / "manifest.json")
-    print(f"{len(sources)} sources, {len(ALL_VARIANTS)} variants each, {arguments.jobs} jobs")
+    selected = [source for source in sources if arguments.split in ("all", source.split)]
+    print(f"{len(selected)} of {len(sources)} sources, {len(ALL_VARIANTS)} variants each, {arguments.jobs} jobs")
 
     entries: list[dict] = []
     failures: list[str] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=arguments.jobs) as pool:
-        futures = {pool.submit(generate_for_source, tools, source, output, arguments.force): source for source in sources}
+        futures = {pool.submit(generate_for_source, tools, source, output, arguments.force): source for source in selected}
         for completed, future in enumerate(concurrent.futures.as_completed(futures), start=1):
             source = futures[future]
             try:
                 entries.extend(future.result())
                 if arguments.clean_work:
                     shutil.rmtree(output / "work" / source.id, ignore_errors=True)
-                print(f"[{completed}/{len(sources)}] {source.id} ({source.category}, {source.split})")
+                print(f"[{completed}/{len(selected)}] {source.id} ({source.category}, {source.split})")
             except GenerationError as error:
                 failures.append(f"{source.id}: {error}")
-                print(f"[{completed}/{len(sources)}] {source.id} FAILED", file=sys.stderr)
+                print(f"[{completed}/{len(selected)}] {source.id} FAILED", file=sys.stderr)
 
     entries.sort(key=lambda entry: entry["id"])
     manifest = {

@@ -21,8 +21,8 @@ struct BitCheckTests {
     }
 
     @Test func cutoffClassificationDoesNotScaleWithOutputSampleRate() {
-        let standardRate = CodecProfile.mp3.classifyContinuous(cutoffHz: 16_000, sampleRate: 44_100)
-        let highRate = CodecProfile.mp3.classifyContinuous(cutoffHz: 16_000, sampleRate: 96_000)
+        let standardRate = CodecProfile.mp3.classifyContinuous(cutoffHz: 16_700, sampleRate: 44_100)
+        let highRate = CodecProfile.mp3.classifyContinuous(cutoffHz: 16_700, sampleRate: 96_000)
 
         #expect(standardRate.label == "128 kbps")
         #expect(highRate.label == standardRate.label)
@@ -30,9 +30,130 @@ struct BitCheckTests {
     }
 
     @Test func codecFamiliesUseIndependentBandwidthRanges() {
-        #expect(CodecProfile.mp3.classifyContinuous(cutoffHz: 11_000, sampleRate: 44_100).label == "64 kbps")
-        #expect(CodecProfile.aac.classifyContinuous(cutoffHz: 13_000, sampleRate: 44_100).label == "64 kbps")
-        #expect(CodecProfile.opus.classifyContinuous(cutoffHz: 15_500, sampleRate: 48_000).label == "128 kbps")
+        func label(_ profile: CodecProfile, _ hz: Double) -> String {
+            profile.classifyContinuous(cutoffHz: hz, sampleRate: 44_100).label
+        }
+        #expect(label(.mp3, 11_000) == "64 kbps")
+        #expect(label(.aac, 15_640) == "96 kbps" && label(.aac, 18_300) == "128–160 kbps")
+        // LAME uses one low-pass for both rates, so neither can be claimed.
+        #expect(label(.mp3, 19_500) == "224–256 kbps" && label(.aac, 19_500) == "160–192 kbps")
+        #expect(label(.mp3, 20_160) == "320 kbps")
+        // No encoder in the ladder stops here, and Opus never does.
+        #expect(label(.mp3, 14_400) == "unknown" && label(.opus, 15_500) == "unknown")
+    }
+
+    /// White noise power, one value per bin, cut off by `dropDb` above `edgeHz`.
+    private func shelvedPower(_ shelves: [(edgeHz: Double, dropDb: Float)], binHz: Double = 44_100.0 / 8_192) -> [Float] {
+        (0..<4_096).map { bin in
+            let drop = shelves.filter { Double(bin) * binHz > $0.edgeHz }.map(\.dropDb).reduce(0, +)
+            return pow(10, -drop / 10)
+        }
+    }
+
+    @Test func codecWallsAreFoundHighestFirst() {
+        let binHz = 44_100.0 / 8_192
+        func walls(_ shelves: [(edgeHz: Double, dropDb: Float)]) -> [CodecWall] {
+            NativeTrueBitrateAnalyzer.codecWalls(peakPower: shelvedPower(shelves), frequencyResolution: binHz)
+        }
+        #expect(walls([]).isEmpty)
+        // A gentle step is not a low-pass.
+        #expect(walls([(17_000, 8)]).isEmpty)
+        let two = walls([(16_030, 20), (18_780, 40)])
+        #expect(two.map { Int(($0.hz / 100).rounded()) } == [188, 160])
+        #expect(NativeTrueBitrateAnalyzer.codecWalls(peakPower: [], frequencyResolution: binHz).isEmpty)
+    }
+
+    @Test func wallsWithoutAnEncoderMeaningGiveNoTier() {
+        func source(
+            _ profile: CodecProfile, _ hz: Double?, rate: Int = 44_100, traced: SourceCodec? = nil, stated: Double? = nil
+        ) -> String {
+            profile.classify(
+                walls: hz.map { [CodecWall(hz: $0, dropDb: 40)] } ?? [], sampleRate: rate,
+                tracedCodec: traced, statedLowpassHz: stated
+            ).label
+        }
+        #expect(source(.mp3, 18_780) == "192 kbps")
+        #expect(source(.mp3, nil) == "unknown")
+        // Any MP3 bitrate can stop at the last scale-factor band; AAC cannot.
+        #expect(source(.mp3, 16_030) == "unknown" && source(.aac, 16_270) == "112 kbps")
+        // An instrument can stop where only a low-rate stream would.
+        #expect(source(.mp3, 7_700) == "unknown" && source(.mp3, 7_700, rate: 22_050) == "48 kbps")
+        // Masters often stop near 20 kHz.
+        #expect(source(.lossless, 20_160) == "unknown" && source(.lossless, 20_160, traced: .mp3) == "320 kbps MP3")
+        #expect(source(.mp3, 20_160) == "320 kbps" && source(.mp3, 20_160, stated: 22_100) == "unknown")
+        // A traced codec picks the ladder, and is named even without a tier.
+        #expect(source(.mp3, 18_300, traced: .aac) == "128–160 kbps AAC" && source(.lossless, nil, traced: .aac) == "AAC")
+    }
+
+    @Test func tierConfidenceFallsWithDistanceAndDepth() throws {
+        func confidence(_ hz: Double, _ drop: Double) throws -> Double {
+            let source = try #require(CodecProfile.mp3.classifyContinuous(cutoffHz: hz, sampleRate: 44_100).source.lossySource)
+            return CodecProfile.tierConfidence(for: source, wallDropDb: drop)
+        }
+        #expect(try confidence(16_730, 40) == 0.95)
+        #expect(try confidence(16_730, 14) < 0.75)
+        #expect(try confidence(16_490, 40) < 0.80)
+    }
+
+    @Test func statedBitrateIsComparedWithTheWall() {
+        func compare(
+            _ codec: StreamCodec?, _ kbps: Int?, _ wallHz: Double?, lowpass: Double? = nil
+        ) -> BitrateComparison? {
+            BitrateComparison(
+                stream: StreamProperties(
+                    codec: codec, sampleRateHz: 44_100, claimedBitrateBps: kbps.map { $0 * 1_000 },
+                    encoder: lowpass.map { MPEGEncoderTag(name: "LAME", lowpassHz: $0) }
+                ),
+                wallHz: wallHz
+            )
+        }
+        #expect(compare(.mp3, 320, 16_700) == .belowStated)
+        // Low, but between tiers: still no 320 kbps encode.
+        #expect(compare(.mp3, 320, 15_800) == .belowStated)
+        #expect(compare(.mp3, 128, 16_700) == .consistent)
+        #expect(compare(.mp3, 256, 19_470) == .consistent)
+        // The encoder was told to use this low-pass.
+        #expect(compare(.mp3, 320, 16_700, lowpass: 17_000) == .consistent)
+        #expect(compare(.mp3, 190, 16_700, lowpass: 18_600) == .belowStated)
+        #expect(compare(.mp3, 320, 20_000, lowpass: 22_100) == .consistent)
+        #expect(compare(.mp3, 320, nil) == .cannotTell && compare(.mp3, 320, 16_030) == .cannotTell)
+        #expect(compare(.aacLC, 256, 16_640) == .belowStated && compare(.aacLC, 256, 19_480) == .consistent)
+        #expect(compare(.opus, 160, 16_700) == .cannotTell)
+        #expect(compare(.flac, 900, 16_700) == nil && compare(.mp3, nil, 16_700) == nil && compare(nil, 320, 16_700) == nil)
+    }
+
+    @Test func earlierEncodesAreReadAgainstTheFilesOwnCodec() {
+        func grid(_ score: Double, second: Double = 3) -> EncodeGridTrace {
+            EncodeGridTrace(offset: 0, score: score, secondOffset: 9, secondScore: second, backgroundScore: 3)
+        }
+        func earlier(_ codec: StreamCodec?, aac: EncodeGridTrace = .none, mp3: EncodeGridTrace = .none) -> SourceCodec? {
+            EncodeTraceEvidence(aac: aac, mp3: mp3).earlierCodec(in: codec)
+        }
+        // A file's own grid is not an earlier encode.
+        #expect(earlier(.mp3, mp3: grid(80)) == nil && earlier(.aacLC, aac: grid(80)) == nil)
+        #expect(earlier(.mp3, mp3: grid(40, second: 20)) == .mp3)
+        #expect(earlier(.mp3, aac: grid(20), mp3: grid(40)) == .aac)
+        #expect(earlier(.aacLC, aac: grid(80), mp3: grid(30)) == .mp3 && earlier(.aacLC, mp3: grid(12)) == nil)
+        #expect(earlier(.flac, mp3: grid(30)) == .mp3 && earlier(.flac, aac: grid(9), mp3: grid(9)) == nil)
+        #expect(earlier(.opus, aac: grid(80)) == nil && earlier(nil, aac: grid(80)) == nil)
+    }
+
+    @Test func outcomesSeparateReencodedAndOverstatedFiles() {
+        func outcome(trace: EncodeGridTrace, wallHz: Double) -> ResultOutcome {
+            ResultOutcome(state: .done, analysis: RunResult(
+                success: true, actualBitrate: "128 kbps", frequency: "", confidence: "90%", analysisStatus: "",
+                reportedBitrate: "320 kbps", bitrateMode: "", features: nil, cutoffHz: wallHz,
+                verdict: .lossyAsExpected(estimatedSource: "128 kbps"),
+                stream: StreamProperties(codec: .mp3, sampleRateHz: 44_100, claimedBitrateBps: 320_000),
+                encodeTrace: EncodeTraceEvidence(aac: trace, mp3: .none),
+                codecWall: CodecWall(hz: wallHz, dropDb: 40)
+            ))
+        }
+        let found = EncodeGridTrace(offset: 0, score: 40, secondOffset: 9, secondScore: 3, backgroundScore: 3)
+        #expect(outcome(trace: found, wallHz: 16_700) == .reencoded)
+        #expect(outcome(trace: .none, wallHz: 16_700) == .belowStatedBitrate)
+        #expect(outcome(trace: .none, wallHz: 20_160) == .lossyAsExpected)
+        #expect(ResultOutcome.reencoded.needsReview && ResultOutcome.belowStatedBitrate.needsReview)
     }
 
     @Test func validCutoffsUseTheNearestGranularTierAcrossReferenceGaps() {
@@ -123,7 +244,7 @@ struct BitCheckTests {
             cutoffHz: 20_300, sampleRate: 44_100, spectralBandReplication: .none, aacProfile: .highEfficiency
         ).label == "unknown")
         #expect(CodecProfile.aac.classifyContinuous(
-            cutoffHz: 16_000, sampleRate: 44_100, spectralBandReplication: .none, aacProfile: .lowComplexity
+            cutoffHz: 17_450, sampleRate: 44_100, spectralBandReplication: .none, aacProfile: .lowComplexity
         ).label == "128 kbps")
     }
 
@@ -210,7 +331,7 @@ struct BitCheckTests {
         #expect(!noIntensity.isDetected && noIntensity.isMeasurable)
         #expect(CodecProfile.opus.classifyContinuous(cutoffHz: 20_000, sampleRate: 48_000, opusIntensityStereo: noIntensity).label == "160 kbps")
         // Elsewhere, absent intensity stereo leaves cutoff classification alone.
-        #expect(CodecProfile.lossless.classifyContinuous(cutoffHz: 16_000, sampleRate: 44_100, opusIntensityStereo: noIntensity).label == "128 kbps")
+        #expect(CodecProfile.lossless.classifyContinuous(cutoffHz: 16_700, sampleRate: 44_100, opusIntensityStereo: noIntensity).label == "128 kbps")
     }
 
     @Test func onlyIndependentFilenameLabelsAreTrainable() {
@@ -1648,6 +1769,23 @@ struct BitCheckTests {
         )
     }
 
+    @Test func lowPassIsReadFromLAMETagsOnly() throws {
+        let directory = try makeTemporaryDirectory("bit-check-encoder-tag")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        func encoder(_ text: [UInt8]) throws -> MPEGEncoderTag? {
+            var bytes = syntheticMP3Frames(50, infoFrameCount: 50)
+            // Frame header, side information, tag, flags and the frame count.
+            bytes.replaceSubrange(48..<(48 + text.count), with: text)
+            let file = directory.appending(path: "\(UUID().uuidString).mp3")
+            try Data(bytes).write(to: file)
+            return NativeTrueBitrateAnalyzer.inspect(file: file).stream.encoder
+        }
+        #expect(try encoder(Array("LAME3.100".utf8) + [0, 205]) == MPEGEncoderTag(name: "LAME3.100", lowpassHz: 20_500))
+        #expect(try encoder(Array("LAME3.100".utf8) + [0, 0]) == MPEGEncoderTag(name: "LAME3.100", lowpassHz: nil))
+        #expect(try encoder(Array("Lavf55.19.104".utf8)) == MPEGEncoderTag(name: "Lavf55.19", lowpassHz: nil))
+        #expect(try encoder([]) == nil)
+    }
+
     @Test func mpegWalkerCountsCleanFramesAndIgnoresTags() throws {
         let clean = try #require(walk(syntheticMP3Frames(100, infoFrameCount: 100)))
         #expect(clean.sampleRate == 44_100)
@@ -1769,21 +1907,21 @@ struct BitCheckTests {
         #expect(lossy(32, .heAACv2, .stream, .sbrCrossover) == "32 kbps HE-AAC v2")
 
         // A lossless container's tier names no codec: only bandwidth backs it.
-        let transcoded = CodecProfile.lossless.classifyContinuous(cutoffHz: 16_000, sampleRate: 44_100)
+        let transcoded = CodecProfile.lossless.classifyContinuous(cutoffHz: 16_700, sampleRate: 44_100)
         let source = transcoded.source.lossySource
         #expect(source?.kbps == 128)
         #expect(source?.codec == .unknown)
         #expect(source?.codecBasis == SourceCodecBasis.none)
         #expect(source?.tierBasis == .cutoff(ladder: .mp3Reference))
-        #expect(source?.evidenceHz == 16_000)
-        let aac = CodecProfile.aac.classifyContinuous(cutoffHz: 16_000, sampleRate: 44_100).source.lossySource
+        #expect(source?.evidenceHz == 16_700)
+        let aac = CodecProfile.aac.classifyContinuous(cutoffHz: 16_700, sampleRate: 44_100).source.lossySource
         #expect(aac?.codec == .aac)
         #expect(aac?.codecBasis == .stream)
         #expect(aac?.tierBasis == .cutoff(ladder: .aac))
         #expect(CodecProfile.mp3.classifyContinuous(cutoffHz: .nan, sampleRate: 44_100).source == .unknown)
 
         // A profile taken from the file extension names no codec.
-        let fromExtension = CodecProfile.mp3.classifyContinuous(cutoffHz: 16_000, sampleRate: 44_100).source
+        let fromExtension = CodecProfile.mp3.classifyContinuous(cutoffHz: 16_700, sampleRate: 44_100).source
         var layerTwo = StreamProperties()
         layerTwo.codec = .other(formatID: kAudioFormatMPEGLayer2)
         let unattributed = NativeTrueBitrateAnalyzer.attributingStreamCodecOnlyWhenDeclared(fromExtension, stream: layerTwo)
@@ -1962,6 +2100,7 @@ struct BitCheckTests {
         #expect(constant.rateControl == .constant)
         #expect(constant.claimedBitrateBps == 192_000)
         #expect(constant.claimedBitrateSource == .mpegInfoTaggedStream)
+        #expect(constant.encoder?.name.hasPrefix("L") == true)
         let variable = NativeTrueBitrateAnalyzer.inspect(file: vbr).stream
         #expect(variable.rateControl == .variable)
         #expect(variable.claimedBitrateBps == nil)
@@ -2085,6 +2224,8 @@ struct BitCheckTests {
                 result.verdict == .likelyTranscoded(estimatedSource: result.actualBitrate),
                 "Unexpected transcode verdict for \(fileURL.lastPathComponent): \(describe(result))"
             )
+            // The AAC block grid survives the lossless copy.
+            #expect(result.encodeTrace?.earlierCodec(in: .appleLossless) == .aac)
         }
     }
 
@@ -2407,7 +2548,7 @@ struct BitCheckTests {
             row("none", nil), row("unknown", .unknown),
         ]
         #expect(rows.sorted(using: KeyPathComparator(\.sourceSortKey)).map(\.sourceText) == [
-            "—", "Unclear", "48 kbps HE-AAC v1", "320 kbps", "None found"
+            "—", "Unclear", "48 kbps HE-AAC v1", "320 kbps MP3", "None found"
         ])
     }
 
@@ -2872,7 +3013,8 @@ struct BitCheckTests {
         #expect(transcoded == [
             "File Name": "Song.flac", "Folder": "/Music/Album", "Format": "FLAC", "Codec": "FLAC",
             "Bitrate (kbps)": "900", "Sample Rate (Hz)": "44100", "Channels": "2", "Duration (seconds)": "8.0",
-            "Verdict": "Likely transcoded", "Estimated Source": "128 kbps", scoreColumn: "72",
+            "Verdict": "Likely transcoded", "Estimated Source": "128 kbps",
+            "Against Stated Bitrate": "", scoreColumn: "72",
             "Integrity": "Not checked", "Integrity Detail": "", "Detected Cutoff (kHz)": "16.0",
             "Explanation": ResultOutcome.transcoded.explanation ?? "",
         ])
@@ -3085,7 +3227,8 @@ struct BitCheckTests {
                 reportedBitrate: result.reportedBitrate
             )
             let prediction = TrainingLabelParser.normalize(result.actualBitrate)
-            let isMatch = expectation.isTrainable ? expectation.label == prediction : nil
+            let isMatch = expectation.isTrainable
+                ? TrainingLabelParser.matches(prediction, expected: expectation.label) : nil
             let features = result.features
             rows.append([
                 fileURL.lastPathComponent,
@@ -3132,7 +3275,7 @@ struct BitCheckTests {
                 integrity.peaksAreLowerBounds ? "true" : "false",
                 integrity.mpegFrames.map { String($0.resyncs.count) } ?? "",
                 integrity.mpegFrames.map { String($0.missingFrames) } ?? "",
-            ] + ExplicitResultCSV.fields(stream: result.stream, source: result.source))
+            ] + ExplicitResultCSV.fields(stream: result.stream, source: result.source, trace: result.encodeTrace, wall: result.codecWall))
             print("Evaluated external corpus file \(index + 1) of \(files.count)")
         }
 
@@ -3824,7 +3967,7 @@ nonisolated private enum ControlledCorpusEvaluator {
                 technical.map { $0.peaksAreLowerBounds ? "true" : "false" } ?? "",
                 technical?.mpegFrames.map { String($0.resyncs.count) } ?? "",
                 technical?.mpegFrames.map { String($0.missingFrames) } ?? "",
-            ] + ExplicitResultCSV.fields(stream: result.stream, source: result.source)
+            ] + ExplicitResultCSV.fields(stream: result.stream, source: result.source, trace: result.encodeTrace, wall: result.codecWall)
             lock.lock()
             rows[index] = row
             completed += 1

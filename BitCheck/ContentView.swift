@@ -2042,7 +2042,8 @@ final class ValidationViewModel: ObservableObject {
                 reportedBitrate: result.reportedBitrate
             )
             let predictedLabel = TrainingLabelParser.normalize(result.actualBitrate)
-            let isMatch = expectation.isTrainable ? expectation.label == predictedLabel : nil
+            let isMatch = expectation.isTrainable
+                ? TrainingLabelParser.matches(predictedLabel, expected: expectation.label) : nil
             trainingSamples.removeAll { $0.fileURL == output.file }
             trainingSamples.append(
                 TrainingSample(
@@ -2059,7 +2060,9 @@ final class ValidationViewModel: ObservableObject {
                     features: result.features,
                     technicalEvidence: result.technicalEvidence,
                     stream: result.stream,
-                    source: result.source
+                    source: result.source,
+                    encodeTrace: result.encodeTrace,
+                    codecWall: result.codecWall
                 )
             )
         }
@@ -2441,7 +2444,7 @@ final class ValidationViewModel: ObservableObject {
             row.append(technical.map { $0.peaksAreLowerBounds ? "true" : "false" } ?? "")
             row.append(technical?.mpegFrames.map { String($0.resyncs.count) } ?? "")
             row.append(technical?.mpegFrames.map { String($0.missingFrames) } ?? "")
-            row.append(contentsOf: ExplicitResultCSV.fields(stream: sample.stream, source: sample.source))
+            row.append(contentsOf: ExplicitResultCSV.fields(stream: sample.stream, source: sample.source, trace: sample.encodeTrace, wall: sample.codecWall))
             lines.append(row.map(ResultsCSV.quoted).joined(separator: ","))
         }
         return lines.joined(separator: "\n")
@@ -2742,6 +2745,7 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             }
         case .mp3?:
             if let declaration = mpegStreamDeclaration(file: fileURL) {
+                stream.encoder = declaration.encoder
                 switch declaration.headerTag {
                 case "Info"?:
                     stream.rateControl = .constant
@@ -2844,6 +2848,7 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         let headerTag: String?
         /// Bitrate of the first audio frame, after any header frame.
         let firstAudioFrameKbps: Int?
+        var encoder: MPEGEncoderTag? = nil
     }
 
     /// Reads the leading frames of an MPEG audio file, past any ID3v2 tag.
@@ -2874,7 +2879,8 @@ nonisolated enum NativeTrueBitrateAnalyzer {
                 let next = mpegFrameHeader(in: bytes, at: position + header.byteLength, end: bytes.count)
                 return MPEGStreamDeclaration(
                     headerTag: info.tag,
-                    firstAudioFrameKbps: next?.key == header.key ? next?.bitrateKbps : nil
+                    firstAudioFrameKbps: next?.key == header.key ? next?.bitrateKbps : nil,
+                    encoder: mpegEncoderTag(in: bytes, frameOffset: position, header: header)
                 )
             }
             position += 1
@@ -3306,6 +3312,50 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         return end
     }
 
+    /// Where a Xing or Info tag starts in a layer III header frame.
+    private static func xingTag(
+        in bytes: UnsafeRawBufferPointer,
+        frameOffset offset: Int,
+        header: MPEGFrameHeader
+    ) -> (tag: String, offset: Int)? {
+        let sideInfo = header.isMPEG1 ? (header.isMono ? 17 : 32) : (header.isMono ? 9 : 17)
+        // Encoders write the tag straight after the side information and do
+        // not count a CRC; the CRC-shifted position is accepted as well.
+        let candidates = [offset + 4 + sideInfo] + (header.hasCRC ? [offset + 6 + sideInfo] : [])
+        for tagOffset in candidates {
+            for tag in ["Xing", "Info"] where matches(bytes, at: tagOffset, tag) {
+                return (tag, tagOffset)
+            }
+        }
+        return nil
+    }
+
+    /// The encoder text and low-pass that follow the optional Xing fields.
+    /// The low-pass byte counts hundreds of hertz and zero means not stated,
+    /// which is what encoders that copy the tag without filling it in write.
+    /// It is read from LAME alone: old FFmpeg versions let a longer version
+    /// text run on over it.
+    private static func mpegEncoderTag(
+        in bytes: UnsafeRawBufferPointer,
+        frameOffset: Int,
+        header: MPEGFrameHeader
+    ) -> MPEGEncoderTag? {
+        guard header.key.layer == 3,
+              let (_, tagOffset) = xingTag(in: bytes, frameOffset: frameOffset, header: header),
+              let flags = bigEndianUInt32(bytes, at: tagOffset + 4) else { return nil }
+        // Frame count, byte count, seek table and quality, each when flagged.
+        let fields = [(0x1, 4), (0x2, 4), (0x4, 100), (0x8, 4)]
+        let start = tagOffset + 8 + fields.reduce(0) { $0 + (flags & $1.0 != 0 ? $1.1 : 0) }
+        guard start + 11 <= min(bytes.count, frameOffset + header.byteLength) else { return nil }
+        let text = (0..<9).map { bytes[start + $0] }
+        guard (0x41...0x5A).contains(text[0]), text.allSatisfy({ $0 == 0 || (0x20...0x7E).contains($0) }) else {
+            return nil
+        }
+        let name = String(decoding: text.prefix { $0 != 0 }, as: UTF8.self).trimmingCharacters(in: .whitespaces)
+        let lowpass = name.hasPrefix("LAME") ? Double(bytes[start + 10]) * 100 : 0
+        return MPEGEncoderTag(name: name, lowpassHz: lowpass > 0 ? lowpass : nil)
+    }
+
     /// The frame count a Xing, Info or VBRI header in the first frame declares.
     private static func mpegHeaderFrameCount(
         in bytes: UnsafeRawBufferPointer,
@@ -3313,15 +3363,9 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         header: MPEGFrameHeader
     ) -> (tag: String, frames: Int?)? {
         guard header.key.layer == 3 else { return nil }
-        let sideInfo = header.isMPEG1 ? (header.isMono ? 17 : 32) : (header.isMono ? 9 : 17)
-        // Encoders write the tag straight after the side information and do
-        // not count a CRC; the CRC-shifted position is accepted as well.
-        let candidates = [offset + 4 + sideInfo] + (header.hasCRC ? [offset + 6 + sideInfo] : [])
-        for tagOffset in candidates {
-            for tag in ["Xing", "Info"] where matches(bytes, at: tagOffset, tag) {
-                guard let flags = bigEndianUInt32(bytes, at: tagOffset + 4) else { return (tag, nil) }
-                return (tag, flags & 0x1 != 0 ? bigEndianUInt32(bytes, at: tagOffset + 8) : nil)
-            }
+        if let (tag, tagOffset) = xingTag(in: bytes, frameOffset: offset, header: header) {
+            guard let flags = bigEndianUInt32(bytes, at: tagOffset + 4) else { return (tag, nil) }
+            return (tag, flags & 0x1 != 0 ? bigEndianUInt32(bytes, at: tagOffset + 8) : nil)
         }
         if matches(bytes, at: offset + 36, "VBRI") {
             // The VBRI count includes the VBRI frame itself.
@@ -3643,7 +3687,9 @@ nonisolated enum NativeTrueBitrateAnalyzer {
                 technicalEvidence: technicalEvidence,
                 stream: samples.stream,
                 source: estimate.source,
-                bandwidth: estimate.detectedBandwidth
+                bandwidth: estimate.detectedBandwidth,
+                encodeTrace: estimate.encodeTrace,
+                codecWall: estimate.codecWall
             )
         } catch is CancellationError {
             return RunResult(
@@ -3711,7 +3757,8 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         }
         guard !declared else { return source }
         return .lossy(LossySource(
-            kbps: lossy.kbps, codec: .unknown, codecBasis: .none, tierBasis: lossy.tierBasis, evidenceHz: lossy.evidenceHz
+            kbps: lossy.kbps, codec: .unknown, codecBasis: .none, tierBasis: lossy.tierBasis,
+            evidenceHz: lossy.evidenceHz, upperKbps: lossy.upperKbps
         ))
     }
 
@@ -3735,6 +3782,7 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         let maxStart = max(0, file.length - baseRegionLength)
         var channels = Array(repeating: [Float](), count: Int(format.channelCount))
         var regionRanges: [Range<Int>] = []
+        var regionStartFrames: [Int] = []
         // Regions are reached by decoding forward, and the read position is
         // tracked locally. Reading or assigning `framePosition` makes
         // AVAudioFile raise an uncatchable Objective-C exception when the
@@ -3772,6 +3820,7 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
                 throw AnalyzerError.bufferCreationFailed
             }
+            let regionStart = position
             try file.read(into: buffer, frameCount: frameCount)
             position += AVAudioFramePosition(buffer.frameLength)
             guard buffer.frameLength > 0 else { continue }
@@ -3785,6 +3834,7 @@ nonisolated enum NativeTrueBitrateAnalyzer {
                 channels[channelIndex].append(contentsOf: extractedChannels[channelIndex])
             }
             regionRanges.append(destinationStart..<(destinationStart + extractedLength))
+            regionStartFrames.append(Int(regionStart))
         }
 
         guard !channels.isEmpty, !regionRanges.isEmpty else { throw AnalyzerError.noAudioData }
@@ -3793,6 +3843,7 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             sampleRate: sampleRate,
             channels: channels,
             regionRanges: regionRanges,
+            regionStartFrames: regionStartFrames,
             reportedBitrate: metadata.reportedBitrate,
             bitrateMode: metadata.bitrateMode,
             codecProfile: CodecProfile.detect(formatID: formatID, fileExtension: fileURL.pathExtension),
@@ -3979,6 +4030,7 @@ nonisolated enum NativeTrueBitrateAnalyzer {
 
         // Accumulate power spectrum (squared magnitudes) — Welch's method
         var averagedPower = [Float](repeating: 0, count: freqBins)
+        var peakPower = [Float](repeating: 0, count: freqBins)
         var real = [Float](repeating: 0, count: freqBins)
         var imag = [Float](repeating: 0, count: freqBins)
         var magnitudes = [Float](repeating: 0, count: freqBins)
@@ -4012,6 +4064,7 @@ nonisolated enum NativeTrueBitrateAnalyzer {
                 // Combining channels in the power domain avoids phase cancellation.
                 vDSP.multiply(magnitudes, magnitudes, result: &power)
                 vDSP.add(averagedPower, power, result: &averagedPower)
+                vDSP.maximum(peakPower, power, result: &peakPower)
                 transformCount += 1
 
                 // Per-channel, per-window estimates retain temporal and channel disagreement.
@@ -4042,6 +4095,7 @@ nonisolated enum NativeTrueBitrateAnalyzer {
         )
         let fusedCutoffHz = cutoffEvidence.fusedHz
         let cutoffAgreement = cutoffEvidence.agreement
+        let codecWalls = codecWalls(peakPower: peakPower, frequencyResolution: frequencyResolution)
         let cutoffRatio = fusedCutoffHz / nyquistHz
 
         // Shelf sharpness: dB drop across the cutoff region
@@ -4131,6 +4185,22 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             losslessAssessment = .transcoded
         }
 
+        // --- Earlier encode traces ---
+        let encodeTrace = try encodeTraceEvidence(
+            channels: audio.channels,
+            regionRanges: audio.regionRanges,
+            regionStartFrames: audio.regionStartFrames,
+            sampleRate: sampleRate
+        )
+
+        // The filterbank grid of an earlier encode is direct evidence of one,
+        // so like SBR it outranks the band edge.
+        let tracedCodec = usesSpectralBandReplication || opusIntensityStereo.isDetected
+            ? nil : encodeTrace.earlierCodec(in: audio.stream.codec)
+        if profile == .lossless, tracedCodec != nil {
+            losslessAssessment = .transcoded
+        }
+
         // --- Classification ---
         let classification: SourceClassification
         if usesSpectralBandReplication {
@@ -4146,26 +4216,15 @@ nonisolated enum NativeTrueBitrateAnalyzer {
                 sampleRate: sampleRate,
                 opusIntensityStereo: opusIntensityStereo
             )
-        } else if profile == .lossless {
-            switch losslessAssessment {
-            case .authentic:
-                classification = SourceClassification(source: .lossless, score: max(0.65, min(0.99, losslessScore)))
-            case .transcoded:
-                // The bucket tables describe the shelf knee, which the fused cutoff
-                // locates; the floor-relative edge sits at the shelf foot. Fall back to
-                // the edge only when fusion was pulled away by a low-energy method.
-                let edgeHz = losslessEvidence?.codecCutoffHz ?? fusedCutoffHz
-                let labelCutoffHz = abs(fusedCutoffHz - edgeHz) <= 1_000 ? fusedCutoffHz : edgeHz
-                classification = profile.classifyContinuous(cutoffHz: labelCutoffHz, sampleRate: sampleRate)
-            case .undecidable, nil:
-                if losslessScore > 0.65 {
-                    classification = SourceClassification(source: .lossless, score: min(0.99, losslessScore))
-                } else {
-                    classification = profile.classifyContinuous(cutoffHz: fusedCutoffHz, sampleRate: sampleRate)
-                }
-            }
+        } else if profile == .lossless, losslessAssessment != .transcoded,
+                  losslessAssessment == .authentic || losslessScore > 0.65 {
+            let floor = losslessAssessment == .authentic ? 0.65 : 0
+            classification = SourceClassification(source: .lossless, score: max(floor, min(0.99, losslessScore)))
         } else {
-            classification = profile.classifyContinuous(cutoffHz: fusedCutoffHz, sampleRate: sampleRate)
+            classification = profile.classify(
+                walls: codecWalls, sampleRate: sampleRate, tracedCodec: tracedCodec,
+                statedLowpassHz: audio.stream.encoder?.lowpassHz
+            )
         }
 
         // --- Confidence model ---
@@ -4247,11 +4306,13 @@ nonisolated enum NativeTrueBitrateAnalyzer {
                 confidence = min(confidence, 0.45)
             }
         }
+        var isUndecided = false
+        if case .undecidable = losslessAssessment { isUndecided = true }
         if spectralBandReplication.isDetected {
             // Shelf, suppression and cutoff-agreement terms describe a
             // lowpass that SBR streams do not have; the replication evidence
             // itself carries the confidence.
-            confidence = spectralBandReplication.confidence
+            confidence = 0.90 + 0.08 * spectralBandReplication.confidence
         } else if opusIntensityStereo.isDetected {
             // A shared cross-channel shape on the CELT band grid is direct
             // evidence of an Opus encode; the lowpass terms do not apply.
@@ -4260,11 +4321,24 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             // Stereo frames without intensity regions bound the bitrate from
             // below only, so the layout's own consistency is the confidence.
             confidence = min(0.75, classification.score)
+        } else if let lossy = classification.source.lossySource, !isUndecided {
+            // How often a wall this far from its tier named the right bitrate
+            // in the controlled corpus.
+            confidence = CodecProfile.tierConfidence(for: lossy, wallDropDb: codecWalls.first?.dropDb ?? 0)
+        } else if tracedCodec != nil {
+            confidence = 0.85
         }
         confidence = max(0, min(1, confidence))
 
+        // The wall a tier was read from is the file's cutoff; the fused value
+        // stands in where there is none.
+        var shownCutoffHz = fusedCutoffHz
+        if let lossy = classification.source.lossySource, case .cutoff = lossy.tierBasis, let wallHz = lossy.evidenceHz {
+            shownCutoffHz = wallHz
+        }
+
         return BitrateEstimate(
-            cutoffHz: fusedCutoffHz,
+            cutoffHz: shownCutoffHz,
             nyquistHz: nyquistHz,
             inferredBitrate: classification.label,
             dropScore: shelfSharpness,
@@ -4282,6 +4356,8 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             spectralBandReplication: spectralBandReplication,
             opusIntensityStereo: opusIntensityStereo,
             transientBandwidth: transientBandwidth,
+            encodeTrace: encodeTrace,
+            codecWall: codecWalls.first,
             source: Self.attributingStreamCodecOnlyWhenDeclared(classification.source, stream: audio.stream)
         )
     }
@@ -4350,6 +4426,53 @@ nonisolated enum NativeTrueBitrateAnalyzer {
             return candidates[Int(position.rounded())]
         }
     }
+
+    // MARK: - Codec Walls
+
+    /// Finds the steep drops an encoder's low-pass leaves, highest first.
+    ///
+    /// It reads the loudest level each frequency reached in any window, not
+    /// the average. Quiet passages often keep nothing above an encoder's
+    /// scale-factor bands (16 kHz for MP3) and would hide the low-pass, while
+    /// a real low-pass holds in every window, the loudest included.
+    static func codecWalls(peakPower: [Float], frequencyResolution: Double) -> [CodecWall] {
+        let limitHz = min(Double(peakPower.count) * frequencyResolution, 24_000)
+        guard frequencyResolution > 0, limitHz > lowestWallHz + 1_000 else { return [] }
+        let floored = vDSP.add(1.0e-24, peakPower)
+        let levels = vDSP.multiply(10, vForce.log10(floored))
+        var sums = [Double](repeating: 0, count: levels.count + 1)
+        for (index, level) in levels.enumerated() { sums[index + 1] = sums[index] + Double(level) }
+        func bin(_ hz: Double) -> Int { min(levels.count, Int(hz / frequencyResolution)) }
+        func mean(_ low: Double, _ high: Double) -> Double {
+            let (from, to) = (bin(low), max(bin(low) + 1, bin(high)))
+            return (sums[min(to, levels.count)] - sums[from]) / Double(to - from)
+        }
+        func above(_ hz: Double) -> Double { mean(hz - 500, hz - 100) }
+        func below(_ hz: Double) -> Double { mean(hz + 100, hz + 400) }
+
+        var candidates = stride(from: lowestWallHz, to: limitHz - 450, by: frequencyResolution)
+            .map { (hz: $0, drop: above($0) - below($0)) }
+        let smoothed = movingAverage(levels, window: 9)
+        var walls: [CodecWall] = []
+        while walls.count < 4, let steepest = candidates.max(by: { $0.drop < $1.drop }),
+              steepest.drop >= minimumWallDropDb {
+            // The wall is where the level passes halfway down it.
+            let halfway = Float((above(steepest.hz) + below(steepest.hz)) / 2)
+            let search = bin(steepest.hz - 400)..<bin(steepest.hz + 400)
+            let edge = search.last { smoothed[$0] > halfway } ?? search.lowerBound
+            // Nothing above a low-pass comes back up near the level below it.
+            let beyond = Array(levels[bin(steepest.hz + 200)..<bin(limitHz - 60)])
+            if above(steepest.hz) - Double(percentileDb(beyond, fraction: 0.95)) >= minimumWallContrastDb {
+                walls.append(CodecWall(hz: Double(edge) * frequencyResolution, dropDb: steepest.drop))
+            }
+            candidates.removeAll { abs($0.hz - steepest.hz) < 700 }
+        }
+        return walls.sorted { $0.hz > $1.hz }
+    }
+
+    private static let lowestWallHz = 4_000.0
+    private static let minimumWallDropDb = 12.0
+    private static let minimumWallContrastDb = 10.0
 
     // MARK: - Cutoff Detection Methods
 
@@ -5343,6 +5466,279 @@ nonisolated enum NativeTrueBitrateAnalyzer {
     static let opusFlatDifferenceDb: Float = 1.0
     static let opusStereoDifferenceDb: Float = 2.5
 
+    // MARK: - Earlier Encode Traces
+
+    /// Finds the frame grid of a lossy encode in decoded audio.
+    ///
+    /// A transform codec quantises each block's coefficients, and many become
+    /// exactly zero. Decoding and transforming the result again with the same
+    /// filterbank at the same block positions brings those near-zero values
+    /// back; at any other position they are smeared out. The transform is
+    /// therefore evaluated at every possible grid offset, and an encode shows
+    /// as one offset whose mean log coefficient energy is far below the rest
+    /// (the "inverse decoder" analysis described for AAC by Herre and
+    /// Schug, 2000). Audio that was never encoded has no such offset.
+    ///
+    /// The file's own codec leaves a trace too. An earlier encode with the same
+    /// codec is a second, separate offset, which a re-encode that reuses the
+    /// first grid does not produce, so finding none proves nothing.
+    static func encodeTraceEvidence(
+        channels: [[Float]],
+        regionRanges: [Range<Int>],
+        regionStartFrames: [Int],
+        sampleRate: Int
+    ) throws -> EncodeTraceEvidence {
+        guard sampleRate >= 32_000, sampleRate <= 48_000, let left = channels.first,
+              regionStartFrames.count == regionRanges.count else { return .none }
+        // The mid channel holds the zeros of a block coded as mid and side.
+        var signals = [left]
+        if channels.count == 2, channels[1].count == left.count {
+            signals.append(vDSP.multiply(0.5, vDSP.add(left, channels[1])))
+        }
+        var evidence = EncodeTraceEvidence.none
+        for signal in signals {
+            try Task.checkCancellation()
+            let aac = tracePositions(
+                in: signal, regionRanges: regionRanges, regionStartFrames: regionStartFrames,
+                grid: 1_024, length: 3_071
+            )
+            evidence.aac = evidence.aac.stronger(aacTrace(signal, positions: aac, sampleRate: sampleRate))
+            try Task.checkCancellation()
+            let mp3 = tracePositions(
+                in: signal, regionRanges: regionRanges, regionStartFrames: regionStartFrames,
+                grid: 576, length: mp3TraceSpan
+            )
+            evidence.mp3 = evidence.mp3.stronger(mp3Trace(signal, positions: mp3, sampleRate: sampleRate))
+        }
+        return evidence
+    }
+
+    static let traceFrameCount = 48
+    private static let traceFloor: Float = 1.0e-14
+
+    /// Block positions with strong high-frequency content, spread through the
+    /// audio, each a whole number of blocks from the start of the file so that
+    /// offsets from different regions line up.
+    private static func tracePositions(
+        in signal: [Float],
+        regionRanges: [Range<Int>],
+        regionStartFrames: [Int],
+        grid: Int,
+        length: Int
+    ) -> [Int] {
+        var candidates: [Int] = []
+        for (region, start) in zip(regionRanges, regionStartFrames) {
+            let first = region.lowerBound + (grid - start % grid) % grid
+            candidates += stride(from: first, through: region.upperBound - length, by: grid)
+        }
+        let wanted = traceFrameCount * 6
+        if candidates.count > wanted {
+            candidates = (0..<wanted).map { candidates[$0 * (candidates.count - 1) / (wanted - 1)] }
+        }
+        // Second differences favour the high band the search reads.
+        let ranked = candidates.map { position -> (position: Int, level: Float) in
+            var level: Float = 0
+            for index in stride(from: position, to: position + 2_046, by: 1) {
+                let difference = signal[index] - 2 * signal[index + 1] + signal[index + 2]
+                level += difference * difference
+            }
+            return (position, level)
+        }
+        .filter { $0.level > 0 }
+        .sorted { $0.level > $1.level }
+        let loud = ranked.prefix(traceFrameCount * 3)
+        return stride(from: 0, to: loud.count, by: 3).map { loud[$0].position }
+    }
+
+    /// Turns mean log energies (one row per block, one column per offset) into
+    /// the two strongest separate offsets. Each block is compared with its own
+    /// median over all offsets, and the result with the spread between offsets.
+    private static func gridTrace(_ rows: [[Float]], grid: Int) -> EncodeGridTrace {
+        guard rows.count >= 12 else { return .none }
+        var total = [Float](repeating: 0, count: grid)
+        for row in rows {
+            let middle = percentileDb(row, fraction: 0.5)
+            vDSP.add(total, vDSP.add(-middle, row), result: &total)
+        }
+        let depth = vDSP.multiply(-1 / Float(rows.count), total)
+        let middle = percentileDb(depth, fraction: 0.5)
+        let deviation = percentileDb(depth.map { abs($0 - middle) }, fraction: 0.5) * 1.4826 + 1.0e-9
+        let scores = depth.map { Double(($0 - middle) / deviation) }
+
+        func strongest(excluding taken: [Int]) -> (offset: Int, score: Double) {
+            var best = (offset: 0, score: -Double.infinity)
+            for (offset, score) in scores.enumerated() where score > best.score {
+                let isSeparate = taken.allSatisfy {
+                    let distance = abs(offset - $0)
+                    return min(distance, grid - distance) > 2
+                }
+                if isSeparate { best = (offset, score) }
+            }
+            return best
+        }
+        let first = strongest(excluding: [])
+        let second = strongest(excluding: [first.offset])
+        let third = strongest(excluding: [first.offset, second.offset])
+        return EncodeGridTrace(
+            offset: first.offset, score: first.score,
+            secondOffset: second.offset, secondScore: second.score, backgroundScore: third.score
+        )
+    }
+
+    /// AAC-LC long blocks: a 2048-sample sine-windowed MDCT with 1024 offsets.
+    private static func aacTrace(_ signal: [Float], positions: [Int], sampleRate: Int) -> EncodeGridTrace {
+        let half = 1_024
+        guard let transform = vDSP.DCT(count: half, transformType: .IV) else { return .none }
+        let window = (0..<(2 * half)).map { Float(sin(Double.pi * (Double($0) + 0.5) / Double(2 * half))) }
+        let low = 5_000 * 2 * half / sampleRate
+        let count = 14_500 * 2 * half / sampleRate - low
+        var windowed = [Float](repeating: 0, count: 2 * half)
+        var folded = [Float](repeating: 0, count: half)
+        var coefficients = [Float](repeating: 0, count: half)
+        var energy = [Float](repeating: 0, count: count)
+        var logs = [Float](repeating: 0, count: count)
+        let quarter = half / 2
+
+        let rows = positions.map { position in
+            (0..<half).map { offset -> Float in
+                signal.withUnsafeBufferPointer {
+                    vDSP_vmul($0.baseAddress! + position + offset, 1, window, 1, &windowed, 1, vDSP_Length(2 * half))
+                }
+                // Time-domain aliasing folds the block onto a type IV DCT.
+                windowed.withUnsafeBufferPointer { input in
+                    folded.withUnsafeMutableBufferPointer { output in
+                        let source = input.baseAddress!
+                        let target = output.baseAddress!
+                        let length = vDSP_Length(quarter)
+                        vDSP_vadd(source + 3 * quarter - 1, -1, source + 3 * quarter, 1, target, 1, length)
+                        vDSP_vneg(target, 1, target, 1, length)
+                        vDSP_vsub(source + 2 * quarter - 1, -1, source, 1, target + quarter, 1, length)
+                    }
+                }
+                transform.transform(folded, result: &coefficients)
+                coefficients.withUnsafeBufferPointer {
+                    vDSP_vsq($0.baseAddress! + low, 1, &energy, 1, vDSP_Length(count))
+                }
+                return meanLog(&energy, &logs)
+            }
+        }
+        return gridTrace(rows, grid: half)
+    }
+
+    private static func meanLog(_ energy: inout [Float], _ logs: inout [Float]) -> Float {
+        vDSP.add(traceFloor, energy, result: &energy)
+        vForce.log10(energy, result: &logs)
+        return vDSP.mean(logs)
+    }
+
+    /// Samples one MP3 block position reads for all 576 offsets.
+    private static let mp3TraceSpan = 31 + (17 + 35) * 32 + 512
+
+    /// MP3 long blocks: the 32-band polyphase filterbank, a 36-point MDCT in
+    /// each band and the alias reduction between bands, with 576 offsets.
+    private static func mp3Trace(_ signal: [Float], positions: [Int], sampleRate: Int) -> EncodeGridTrace {
+        let bandHz = Double(sampleRate) / 64
+        let firstBand = Int(5_000 / bandHz)
+        let endBand = Int(15_000 / bandHz)
+        // One band either side feeds the alias reduction.
+        let lowBand = firstBand - 1
+        let bandCount = endBand - firstBand + 2
+        let rowCount = mp3TraceSpan - 511
+        let columns = 18 * bandCount
+        guard firstBand > 0, endBand < 32 else { return .none }
+
+        let window = MPEGFilterbank.reversedAnalysisWindow
+        let modulation = (0..<64).flatMap { index in
+            (0..<bandCount).map { band -> Float in
+                let phase = (2 * (band + lowBand) + 1) * (47 - index)
+                return Float(cos(Double(phase) * Double.pi / 64))
+            }
+        }
+        let mdct = (0..<18).flatMap { line in
+            (0..<36).map { time -> Float in
+                let phase = Double((2 * time + 19) * (2 * line + 1))
+                let taper = sin(Double.pi / 36 * (Double(time) + 0.5))
+                return Float(cos(Double.pi / 72 * phase) * taper)
+            }
+        }
+        var product = [Float](repeating: 0, count: 512)
+        var folded = [Float](repeating: 0, count: rowCount * 64)
+        var bands = [Float](repeating: 0, count: rowCount * bandCount)
+        var blocks = [Float](repeating: 0, count: 36 * columns)
+        var lines = [Float](repeating: 0, count: 18 * columns)
+        var upper = [Float](repeating: 0, count: columns - 1)
+        var lower = [Float](repeating: 0, count: columns - 1)
+        var logs = [Float](repeating: 0, count: 18 * columns)
+
+        let rows = positions.map { position -> [Float] in
+            vDSP.fill(&folded, with: 0)
+            signal.withUnsafeBufferPointer { source in
+                folded.withUnsafeMutableBufferPointer { target in
+                    for row in 0..<rowCount {
+                        vDSP_vmul(source.baseAddress! + position + row, 1, window, 1, &product, 1, 512)
+                        let out = target.baseAddress! + row * 64
+                        for part in 0..<8 {
+                            product.withUnsafeBufferPointer {
+                                vDSP_vadd($0.baseAddress! + part * 64, 1, out, 1, out, 1, 64)
+                            }
+                        }
+                    }
+                }
+            }
+            vDSP_mmul(folded, 1, modulation, 1, &bands, 1, vDSP_Length(rowCount), vDSP_Length(bandCount), 64)
+
+            var means = [Float](repeating: 0, count: 576)
+            for phase in 0..<32 {
+                for slot in 0..<18 {
+                    for time in 0..<36 {
+                        let from = (phase + 32 * (slot + time)) * bandCount
+                        let to = time * columns + slot * bandCount
+                        for band in 0..<bandCount {
+                            // Odd bands are frequency inverted.
+                            let isNegated = time & 1 == 1 && (band + lowBand) & 1 == 1
+                            blocks[to + band] = isNegated ? -bands[from + band] : bands[from + band]
+                        }
+                    }
+                }
+                vDSP_mmul(mdct, 1, blocks, 1, &lines, 1, 18, vDSP_Length(columns), 36)
+                // The butterflies also touch the outer guard bands of
+                // neighbouring slots, which are never read.
+                lines.withUnsafeMutableBufferPointer { buffer in
+                    let length = vDSP_Length(columns - 1)
+                    for (index, coefficient) in MPEGFilterbank.aliasCoefficients.enumerated() {
+                        let below = buffer.baseAddress! + (17 - index) * columns
+                        let above = buffer.baseAddress! + index * columns + 1
+                        var (cs, ca) = coefficient
+                        var negated = -ca
+                        vDSP_vsmsma(below, 1, &cs, above, 1, &ca, &upper, 1, length)
+                        vDSP_vsmsma(above, 1, &cs, below, 1, &negated, &lower, 1, length)
+                        vDSP_mmov(upper, below, length, 1, length, length)
+                        vDSP_mmov(lower, above, length, 1, length, length)
+                    }
+                }
+                vDSP.square(lines, result: &lines)
+                vDSP.add(traceFloor, lines, result: &lines)
+                vForce.log10(lines, result: &logs)
+                logs.withUnsafeBufferPointer { values in
+                    for slot in 0..<18 {
+                        var sum: Float = 0
+                        for line in 0..<18 {
+                            var part: Float = 0
+                            vDSP_sve(
+                                values.baseAddress! + line * columns + slot * bandCount + 1, 1,
+                                &part, vDSP_Length(bandCount - 2)
+                            )
+                            sum += part
+                        }
+                        means[slot * 32 + phase] = sum / Float(18 * (bandCount - 2))
+                    }
+                }
+            }
+            return means
+        }
+        return gridTrace(rows, grid: 576)
+    }
+
     // MARK: - Utility Functions
 
     private static func stabilityScore(_ values: [Double]) -> Double {
@@ -5409,12 +5805,160 @@ nonisolated struct AudioSamples {
     let sampleRate: Int
     let channels: [[Float]]
     let regionRanges: [Range<Int>]
+    /// Position in the file of each region's first frame.
+    var regionStartFrames: [Int] = []
     let reportedBitrate: String
     let bitrateMode: String
     let codecProfile: CodecProfile
     /// Stream-level AAC object type when the file is AAC; nil otherwise.
     var aacProfile: AACProfile? = nil
     var stream: StreamProperties = .unknown
+}
+
+/// A steep drop in the loudest-window spectrum.
+nonisolated struct CodecWall: Equatable, Sendable {
+    let hz: Double
+    let dropDb: Double
+}
+
+/// One codec's strongest grid offsets, scored in robust standard deviations
+/// from the typical offset.
+nonisolated struct EncodeGridTrace: Equatable, Sendable {
+    let offset: Int
+    let score: Double
+    /// The strongest offset more than two samples away from the first.
+    let secondOffset: Int
+    let secondScore: Double
+    /// The next strongest after those two: the level chance reaches here.
+    let backgroundScore: Double
+
+    static let none = EncodeGridTrace(offset: 0, score: 0, secondOffset: 0, secondScore: 0, backgroundScore: 0)
+
+    func stronger(_ other: EncodeGridTrace) -> EncodeGridTrace { other.score > score ? other : self }
+}
+
+/// Frame grids of lossy encodes found in the decoded audio.
+nonisolated struct EncodeTraceEvidence: Equatable, Sendable {
+    var aac: EncodeGridTrace
+    var mp3: EncodeGridTrace
+
+    static let none = EncodeTraceEvidence(aac: .none, mp3: .none)
+
+    /// Audio that was never encoded scored at most 7.2 in the controlled
+    /// corpus, and audio from another codec at most 8.8.
+    static let detectionScore = 10.0
+    /// Holes left by a low-bitrate AAC encode raise its MP3 score to 11.8.
+    static let mp3InAACScore = 15.0
+    /// How far a second MP3 grid must stand above chance; native MP3s reach 1.9.
+    static let secondGridMargin = 3.0
+
+    /// The codec of an encode made before the one the file now uses, or nil
+    /// when none was found. For a lossless file that is any lossy encode.
+    func earlierCodec(in stream: StreamCodec?) -> SourceCodec? {
+        let hasAAC = aac.score >= Self.detectionScore
+        let hasMP3 = mp3.score >= Self.detectionScore
+        switch stream {
+        case .mp3:
+            if hasAAC { return .aac }
+            return hasMP3 && mp3.secondScore - mp3.backgroundScore >= Self.secondGridMargin ? .mp3 : nil
+        case .aacLC:
+            return mp3.score >= Self.mp3InAACScore ? .mp3 : nil
+        case .some(let codec) where codec.isLossless:
+            if hasAAC, aac.score >= mp3.score { return .aac }
+            return hasMP3 ? .mp3 : nil
+        default:
+            return nil
+        }
+    }
+}
+
+/// How a lossy file's stated bitrate compares with what its audio shows.
+nonisolated enum BitrateComparison: String, Equatable, Sendable {
+    case consistent
+    /// The audio stops well short of what the stated bitrate keeps.
+    case belowStated = "below_stated"
+    case cannotTell = "cannot_tell"
+
+    /// Nil when there is nothing to compare: a lossless file, or one that
+    /// states no bitrate. Only a low-pass can disagree, so HE-AAC and Opus
+    /// files, whose own encoder shapes the top band, are never judged.
+    init?(stream: StreamProperties?, wallHz: Double?) {
+        guard let stream, let codec = stream.codec, !codec.isLossless,
+              let stated = stream.claimedBitrateBps.map(Double.init) ?? stream.averageBitrateBps else { return nil }
+        guard let wallHz, codec == .mp3 || codec == .aacLC,
+              CodecProfile.isReadableWall(wallHz, sampleRate: Int(stream.sampleRateHz ?? 0), isAAC: codec == .aacLC)
+        else {
+            self = .cannotTell
+            return
+        }
+        let expectedHz: Double
+        if let lowpassHz = stream.encoder?.lowpassHz {
+            // The encoder wrote down its low-pass, so the bitrate need not
+            // stand in for it.
+            expectedHz = lowpassHz - 600
+        } else {
+            // One tier apart is common between encoders.
+            let kbps = stated / 1_000 / (codec == .mp3 ? 1.2 : 1.4)
+            let tiers = CodecProfile.cutoffTiers(on: codec == .mp3 ? .mp3Reference : .aac)
+            let lowest = tiers.first { Double($0.upperKbps ?? $0.kbps) >= kbps } ?? tiers[tiers.count - 1]
+            expectedHz = lowest.hz - CodecProfile.tierToleranceHz
+        }
+        // Many masters stop near 20 kHz whatever they were encoded with.
+        self = wallHz < min(expectedHz, Self.ordinaryMasterEdgeHz) ? .belowStated : .consistent
+    }
+
+    static let ordinaryMasterEdgeHz = 19_800.0
+
+    var label: String {
+        switch self {
+        case .consistent: return "Consistent"
+        case .belowStated: return "Below stated bitrate"
+        case .cannotTell: return "Can't tell"
+        }
+    }
+}
+
+/// Constants of the MPEG-1 layer III hybrid filterbank (ISO/IEC 11172-3).
+nonisolated enum MPEGFilterbank {
+    /// First half of the 512-tap analysis window, in units of 1/65536. The
+    /// second half mirrors it, negated except at multiples of 64.
+    private static let halfWindow: [Int32] = [
+        0, -1, -1, -1, -1, -1, -1, -2, -2, -2, -2, -3,
+        -3, -4, -4, -5, -5, -6, -7, -7, -8, -9, -10, -11,
+        -13, -14, -16, -17, -19, -21, -24, -26, -29, -31, -35, -38,
+        -41, -45, -49, -53, -58, -63, -68, -73, -79, -85, -91, -97,
+        -104, -111, -117, -125, -132, -139, -147, -154, -161, -169, -176, -183,
+        -190, -196, -202, -208, 213, 218, 222, 225, 227, 228, 228, 227,
+        224, 221, 215, 208, 200, 189, 177, 163, 146, 127, 106, 83,
+        57, 29, -2, -36, -72, -111, -153, -197, -244, -294, -347, -401,
+        -459, -519, -581, -645, -711, -779, -848, -919, -991, -1064, -1137, -1210,
+        -1283, -1356, -1428, -1498, -1567, -1634, -1698, -1759, -1817, -1870, -1919, -1962,
+        -2001, -2032, -2057, -2075, -2085, -2087, -2080, -2063, 2037, 2000, 1952, 1893,
+        1822, 1739, 1644, 1535, 1414, 1280, 1131, 970, 794, 605, 402, 185,
+        -45, -288, -545, -814, -1095, -1388, -1692, -2006, -2330, -2663, -3004, -3351,
+        -3705, -4063, -4425, -4788, -5153, -5517, -5879, -6237, -6589, -6935, -7271, -7597,
+        -7910, -8209, -8491, -8755, -8998, -9219, -9416, -9585, -9727, -9838, -9916, -9959,
+        -9966, -9935, -9863, -9750, -9592, -9389, -9139, -8840, -8492, -8092, -7640, -7134,
+        6574, 5959, 5288, 4561, 3776, 2935, 2037, 1082, 70, -998, -2122, -3300,
+        -4533, -5818, -7154, -8540, -9975, -11455, -12980, -14548, -16155, -17799, -19478, -21189,
+        -22929, -24694, -26482, -28289, -30112, -31947, -33791, -35640, -37489, -39336, -41176, -43006,
+        -44821, -46617, -48390, -50137, -51853, -53534, -55178, -56778, -58333, -59838, -61289, -62684,
+        -64019, -65290, -66494, -67629, -68692, -69679, -70590, -71420, -72169, -72835, -73415, -73908,
+        -74313, -74630, -74856, -74992, 75038,
+    ]
+
+    static let reversedAnalysisWindow: [Float] = (0..<512).map { reversed in
+        let index = 511 - reversed
+        if index <= 256 { return Float(halfWindow[index]) / 65_536 }
+        let mirrored = Float(halfWindow[512 - index]) / 65_536
+        return index % 64 == 0 ? mirrored : -mirrored
+    }
+
+    static let aliasCoefficients: [(cs: Float, ca: Float)] =
+        [-0.6, -0.535, -0.33, -0.185, -0.095, -0.041, -0.0142, -0.0037].map { c in
+            let scale = 1 / (1 + c * c).squareRoot()
+            return (Float(scale), Float(c * scale))
+        }
 }
 
 /// AAC object type as declared by the stream. HE-AAC v1 adds Spectral Band
@@ -6139,6 +6683,15 @@ nonisolated enum RateControl: String, Equatable, Sendable {
     case unknown
 }
 
+/// The encoder extension of a Xing or Info header frame. It describes the last
+/// encode only: an earlier, lower-bitrate encode leaves no mark in it.
+nonisolated struct MPEGEncoderTag: Equatable, Sendable {
+    /// The nine-character encoder text, such as "LAME3.99r".
+    let name: String
+    /// The low-pass the encoder says it applied; nil when it states none.
+    let lowpassHz: Double?
+}
+
 /// What the file declares about itself, read from Core Audio properties
 /// without decoding. A value that cannot be read is nil; nothing is guessed
 /// from the decoded audio.
@@ -6163,6 +6716,8 @@ nonisolated struct StreamProperties: Equatable, Sendable {
     var claimedBitrateBps: Int? = nil
     var claimedBitrateSource: ClaimedBitrateSource? = nil
     var rateControl: RateControl = .unknown
+    /// What an MP3's header frame says about the encoder that wrote it.
+    var encoder: MPEGEncoderTag? = nil
 
     static let unknown = StreamProperties()
 
@@ -6225,7 +6780,6 @@ nonisolated enum CutoffLadder: String, Equatable, Sendable {
     /// The MP3 reference ladder, also used when the earlier codec is unknown.
     case mp3Reference = "mp3_reference"
     case aac
-    case opus
 }
 
 /// The measurement a bitrate tier was read from.
@@ -6253,6 +6807,12 @@ nonisolated struct LossySource: Equatable, Sendable {
     /// The frequency the tier was read from: the cutoff, SBR crossover, or
     /// median Opus intensity start.
     let evidenceHz: Double?
+    /// Upper end of the tier when encoders use one low-pass for several
+    /// bitrates, so the evidence cannot separate them; nil for a single tier.
+    var upperKbps: Int? = nil
+
+    /// Every bitrate the evidence is consistent with.
+    var kbpsRange: ClosedRange<Int> { kbps...max(kbps, upperKbps ?? kbps) }
 
     /// Codec suffix of the display label. A codec is named only when the
     /// stream does not already say it: HE-AAC always, Opus when inferred.
@@ -6262,11 +6822,17 @@ nonisolated struct LossySource: Equatable, Sendable {
         case .heAACv1: return " HE-AAC v1"
         case .heAACv2: return " HE-AAC v2"
         case .opus: return codecBasis == .signal ? " Opus" : ""
-        case .unknown, .mp3, .aac: return ""
+        case .mp3: return codecBasis == .signal ? " MP3" : ""
+        case .aac: return codecBasis == .signal ? " AAC" : ""
+        case .unknown: return ""
         }
     }
 
-    var label: String { "\(kbps) kbps\(labelSuffix)" }
+    var label: String {
+        let range = kbpsRange
+        let rate = range.count == 1 ? "\(kbps)" : "\(range.lowerBound)–\(range.upperBound)"
+        return "\(rate) kbps\(labelSuffix)"
+    }
 }
 
 /// The estimated source of the decoded audio.
@@ -6275,6 +6841,8 @@ nonisolated enum SourceEstimate: Equatable, Sendable {
     case lossless
     /// No estimate could be made.
     case unknown
+    /// A lossy encode was found, but nothing shows its bitrate.
+    case codecOnly(SourceCodec)
     case lossy(LossySource)
 
     /// The label shown and exported for the estimate.
@@ -6282,6 +6850,7 @@ nonisolated enum SourceEstimate: Equatable, Sendable {
         switch self {
         case .lossless: return "lossless"
         case .unknown: return "unknown"
+        case .codecOnly(let codec): return codec == .aac ? "AAC" : "MP3"
         case .lossy(let source): return source.label
         }
     }
@@ -6295,6 +6864,7 @@ nonisolated enum SourceEstimate: Equatable, Sendable {
         switch self {
         case .lossless: return "lossless"
         case .unknown: return "unknown"
+        case .codecOnly: return "codec_only"
         case .lossy: return "lossy"
         }
     }
@@ -6349,14 +6919,21 @@ nonisolated enum ExplicitResultCSV {
         "source_codec_basis",
         "source_tier_basis",
         "source_evidence_khz",
-    ]
+        "source_upper_kbps",
+        "encoder",
+        "encoder_lowpass_khz",
+    ] + ["aac", "mp3"].flatMap { codec in
+        ["offset", "score", "second_offset", "second_score", "background_score"].map { "\(codec)_grid_\($0)" }
+    } + ["earlier_codec", "bitrate_comparison", "codec_wall_khz", "codec_wall_drop_db"]
 
-    static func fields(stream: StreamProperties?, source: SourceEstimate?) -> [String] {
+    static func fields(
+        stream: StreamProperties?, source: SourceEstimate?, trace: EncodeTraceEvidence? = nil, wall: CodecWall? = nil
+    ) -> [String] {
         func number(_ value: Double?, _ format: String) -> String {
             value.map { String(format: format, $0) } ?? ""
         }
         let lossy = source?.lossySource
-        return [
+        var fields: [String] = [
             stream?.containerKey ?? "",
             stream?.codec?.key ?? "",
             number(stream?.sampleRateHz, "%.0f"),
@@ -6374,7 +6951,26 @@ nonisolated enum ExplicitResultCSV {
             lossy?.codecBasis.rawValue ?? "",
             lossy?.tierBasis.key ?? "",
             number(lossy?.evidenceHz.map { $0 / 1_000 }, "%.6f"),
+            lossy?.upperKbps.map(String.init) ?? "",
+            stream?.encoder?.name ?? "",
+            number(stream?.encoder?.lowpassHz.map { $0 / 1_000 }, "%.1f"),
         ]
+        for grid in [trace?.aac, trace?.mp3] {
+            fields += [
+                grid.map { String($0.offset) } ?? "",
+                number(grid?.score, "%.2f"),
+                grid.map { String($0.secondOffset) } ?? "",
+                number(grid?.secondScore, "%.2f"),
+                number(grid?.backgroundScore, "%.2f"),
+            ]
+        }
+        fields += [
+            trace?.earlierCodec(in: stream?.codec)?.rawValue ?? "",
+            BitrateComparison(stream: stream, wallHz: wall?.hz)?.rawValue ?? "",
+            number(wall.map { $0.hz / 1_000 }, "%.3f"),
+            number(wall?.dropDb, "%.1f"),
+        ]
+        return fields
     }
 }
 
@@ -6391,6 +6987,7 @@ nonisolated enum ResultsCSV {
         "Duration (seconds)",
         "Verdict",
         "Estimated Source",
+        "Against Stated Bitrate",
         "Confidence Score (out of 100, not a probability)",
         "Integrity",
         "Integrity Detail",
@@ -6422,6 +7019,7 @@ nonisolated enum ResultsCSV {
             number(stream?.durationSeconds, "%.1f"),
             row.outcome.label,
             row.analysis?.source == nil ? "" : row.sourceText,
+            row.analysis?.bitrateComparison?.label ?? "",
             row.sortConfidencePercent < 0 ? "" : String(row.sortConfidencePercent),
             integrity.label,
             integrityDetail,
@@ -6551,17 +7149,18 @@ nonisolated enum CodecProfile: Equatable, Sendable {
         }
     }
 
-    /// Hz-precision bitrate buckets expressed as absolute decoded bandwidths.
-    /// Each tuple: (lowHz, highHz, centerHz, kbps)
+    /// SBR crossover buckets: (lowHz, highHz, centerHz, kbps)
     private typealias Bucket = (lo: Double, hi: Double, center: Double, kbps: Int)
+
+    /// One low-pass position and the bitrates encoders use it for.
+    typealias CutoffTier = (hz: Double, kbps: Int, upperKbps: Int?)
 
     /// The ladder this profile's cutoff is read against. Lossless and unknown
     /// containers have no codec of their own, so they borrow the MP3 ladder.
     var cutoffLadder: CutoffLadder {
         switch self {
-        case .mp3, .lossless, .generic: return .mp3Reference
+        case .mp3, .lossless, .generic, .opus: return .mp3Reference
         case .aac: return .aac
-        case .opus: return .opus
         }
     }
 
@@ -6576,38 +7175,113 @@ nonisolated enum CodecProfile: Equatable, Sendable {
         }
     }
 
-    private var referenceBuckets: [Bucket] {
-        switch self {
-        case .mp3, .lossless, .generic:
+    /// Low-pass positions measured from each codec's encoders (METHODOLOGY.md).
+    /// The MP3 ladder is LAME's, whose low-pass depends on the bitrate alone;
+    /// it is the same for 224 and 256 kbps. The AAC ladder joins Apple's and
+    /// FFmpeg's encoders, which place their low-passes differently, so a
+    /// position they use for neighbouring rates is a range. Opus has none: it
+    /// keeps the same bandwidth from moderate bitrates upward.
+    static func cutoffTiers(on ladder: CutoffLadder) -> [CutoffTier] {
+        switch ladder {
+        case .mp3Reference:
             return [
-                (3500,  4500,  4000,  32),
-                (10500, 11500, 11000, 64),
-                (13500, 14500, 14000, 96),
-                (15500, 16500, 16000, 128),
-                (17000, 18000, 17500, 160),
-                (18500, 19500, 19000, 192),
-                (19200, 19800, 19500, 224),
-                (19800, 20200, 20000, 256),
-                (20000, 20500, 20250, 320),
+                (7_690, 48, nil),
+                (9_860, 56, nil),
+                (10_980, 64, nil),
+                (13_660, 80, nil),
+                (15_120, 96, 112),
+                (16_730, 128, nil),
+                (17_410, 160, nil),
+                (18_780, 192, nil),
+                (19_470, 224, 256),
+                (20_160, 320, nil),
             ]
         case .aac:
             return [
-                (12500, 13500, 13000, 64),
-                (14500, 15500, 15000, 96),
-                (15500, 17000, 16000, 128),
-                (17000, 18000, 17500, 160),
-                (18500, 19500, 19000, 192),
-                (19800, 20500, 20000, 256),
-            ]
-        case .opus:
-            return [
-                (10000, 12000, 11000, 64),
-                (12000, 14000, 13000, 96),
-                (14000, 17000, 15500, 128),
-                (17000, 19000, 18000, 160),
-                (19000, 20500, 19500, 192),
+                (12_000, 64, nil),
+                (13_850, 80, nil),
+                (15_190, 96, nil),
+                (15_640, 96, nil),
+                (16_270, 112, nil),
+                (16_640, 96, 128),
+                (17_450, 128, nil),
+                (18_250, 128, 160),
+                (18_700, 128, 160),
+                (19_450, 160, 192),
+                (20_000, 192, nil),
+                (20_580, 224, 256),
             ]
         }
+    }
+
+    /// How far a wall may sit from a tier and still be read as it. Low-passes
+    /// land within about 150 Hz of their position; music has edges anywhere.
+    static let tierToleranceHz = 250.0
+
+    /// LAME resamples below about 80 kbps, so its lowest tiers only occur at
+    /// low sample rates. At higher ones, a wall there is in the music.
+    private static let lowestFullRateTierHz = 10_500.0
+
+    /// An MP3 encoder can empty everything above its last scale-factor band
+    /// at any bitrate, which leaves a wall at exactly this frequency.
+    private static let mp3BandLimitHz = 16_030.0
+
+    /// Whether a wall can be an encoder's low-pass at all.
+    static func isReadableWall(_ hz: Double, sampleRate: Int, isAAC: Bool) -> Bool {
+        (isAAC || abs(hz - mp3BandLimitHz) >= 120) && (sampleRate < 32_000 || hz >= lowestFullRateTierHz)
+    }
+
+    /// Reads the bitrate tier from the highest wall. A file without one, or
+    /// with one where no encoder puts its low-pass, gets no estimate.
+    /// A codec found in the audio says which ladder applies and is named.
+    func classify(
+        walls: [CodecWall], sampleRate: Int, tracedCodec: SourceCodec? = nil, statedLowpassHz: Double? = nil
+    ) -> SourceClassification {
+        let ladder: CutoffLadder = tracedCodec == .aac ? .aac : tracedCodec == .mp3 ? .mp3Reference : cutoffLadder
+        let untiered = SourceClassification(source: tracedCodec.map(SourceEstimate.codecOnly) ?? .unknown, score: 0)
+        guard self != .opus, let wall = walls.first,
+              Self.isReadableWall(wall.hz, sampleRate: sampleRate, isAAC: ladder == .aac) else { return untiered }
+        if wall.hz >= BitrateComparison.ordinaryMasterEdgeHz {
+            // An edge near 20 kHz may be the master's own. It counts only if
+            // the codec is known and does not state a higher low-pass.
+            if cutoffSourceCodec.codec == .unknown, tracedCodec == nil { return untiered }
+            if let statedLowpassHz, statedLowpassHz > wall.hz + 600 { return untiered }
+        }
+        let attribution = tracedCodec.map { (codec: $0, basis: SourceCodecBasis.signal) } ?? cutoffSourceCodec
+        guard let tier = Self.tier(at: wall.hz, on: ladder, attribution: attribution) else { return untiered }
+        return tier
+    }
+
+    /// Measured on the training split. By distance, 98% were right within
+    /// 70 Hz of the tier and 77% at the edge of the tolerance; by depth, 99%
+    /// for walls over 30 dB and 72% under 20 dB. The weaker of the two counts.
+    /// Capped, because encoders outside the corpus place their low-passes
+    /// elsewhere.
+    static func tierConfidence(for source: LossySource, wallDropDb: Double) -> Double {
+        guard case .cutoff(let ladder) = source.tierBasis, let hz = source.evidenceHz,
+              let distance = cutoffTiers(on: ladder).map({ abs($0.hz - hz) }).min() else { return 0 }
+        let byDistance = 0.985 - 0.25 * pow(min(1, distance / tierToleranceHz), 3)
+        let byDepth = 0.72 + 0.27 * max(0, min(1, (wallDropDb - 16) / 16))
+        return min(0.95, byDistance, byDepth)
+    }
+
+    private static func tier(
+        at cutoffHz: Double, on ladder: CutoffLadder, attribution: (codec: SourceCodec, basis: SourceCodecBasis)
+    ) -> SourceClassification? {
+        guard cutoffHz.isFinite, cutoffHz > 0,
+              let nearest = cutoffTiers(on: ladder).min(by: { abs(cutoffHz - $0.hz) < abs(cutoffHz - $1.hz) }),
+              abs(cutoffHz - nearest.hz) <= tierToleranceHz else { return nil }
+        let source = LossySource(
+            kbps: nearest.kbps,
+            codec: attribution.codec,
+            codecBasis: attribution.basis,
+            tierBasis: .cutoff(ladder: ladder),
+            evidenceHz: cutoffHz,
+            upperKbps: nearest.upperKbps
+        )
+        return SourceClassification(
+            source: .lossy(source), score: distanceScore(cutoffHz, center: nearest.hz, spread: 550)
+        )
     }
 
     /// Classify a cutoff frequency (in Hz) to a bitrate label using Hz-precision thresholds.
@@ -6650,29 +7324,11 @@ nonisolated enum CodecProfile: Equatable, Sendable {
             // SBR stop frequency, so no tier is claimed.
             return SourceClassification(source: .unknown, score: 0)
         }
-        let buckets = referenceBuckets
-        guard cutoffHz.isFinite, cutoffHz > 0,
-              let nearest = buckets.min(by: {
-                  abs(cutoffHz - $0.center) < abs(cutoffHz - $1.center)
-              }) else {
+        guard self != .opus,
+              let tier = Self.tier(at: cutoffHz, on: cutoffLadder, attribution: cutoffSourceCodec) else {
             return SourceClassification(source: .unknown, score: 0)
         }
-
-        // The named tiers are a product vocabulary, while the confidence
-        // remains continuous. Always return the nearest tier for a valid
-        // cutoff; gaps between provisional reference ranges should reduce the
-        // score rather than erase the estimate altogether.
-        let spread = max(100, (nearest.hi - nearest.lo) * 0.55)
-        let score = distanceScore(cutoffHz, center: nearest.center, spread: spread)
-        let attribution = cutoffSourceCodec
-        let source = LossySource(
-            kbps: nearest.kbps,
-            codec: attribution.codec,
-            codecBasis: attribution.basis,
-            tierBasis: .cutoff(ladder: cutoffLadder),
-            evidenceHz: cutoffHz
-        )
-        return SourceClassification(source: .lossy(source), score: score)
+        return tier
     }
 
     /// SBR crossover (start frequency) tiers measured from Apple's HE-AAC
@@ -6765,7 +7421,7 @@ nonisolated enum CodecProfile: Equatable, Sendable {
         return (tier, max(0.30, min(0.99, score)))
     }
 
-    private func distanceScore(_ value: Double, center: Double, spread: Double) -> Double {
+    private static func distanceScore(_ value: Double, center: Double, spread: Double) -> Double {
         guard spread > 0 else { return 0 }
         let distance = abs(value - center)
         let score = exp(-distance / spread)
@@ -7319,6 +7975,8 @@ nonisolated struct BitrateEstimate {
     var opusIntensityStereo: OpusIntensityStereoEvidence = .none
     /// Present when a lossless container's long-term edge was undecidable.
     var transientBandwidth: TransientBandwidthEvidence? = nil
+    var encodeTrace: EncodeTraceEvidence = .none
+    var codecWall: CodecWall? = nil
     /// Typed source estimate; `inferredBitrate` is its label.
     var source: SourceEstimate? = nil
 
@@ -7467,6 +8125,11 @@ nonisolated enum AnalysisVerdict: Equatable, Sendable {
             // therefore claims only what the evidence shows.
             return "Lossless or high-bitrate lossy"
         case .likelyTranscoded(let estimatedSource):
+            // Only a bitrate is approximate; a codec alone or nothing is not.
+            guard estimatedSource.first?.isNumber == true else {
+                let source = estimatedSource == "unknown" ? "a lossy source" : estimatedSource
+                return "Fake lossless — upconverted from \(source)"
+            }
             return "Fake lossless — upconverted from ~\(estimatedSource)"
         case .lossyAsExpected(let estimatedSource):
             return estimatedSource.map { "Likely lossy (\($0))" } ?? "Likely lossy"
@@ -7499,6 +8162,10 @@ nonisolated enum ResultTone: Equatable {
 nonisolated enum ResultOutcome: Int, CaseIterable, Comparable, Sendable {
     case defective
     case transcoded
+    /// A lossy file with the trace of an earlier lossy encode.
+    case reencoded
+    /// A lossy file whose bandwidth belongs to a much lower bitrate.
+    case belowStatedBitrate
     case inconclusive
     /// The system decoder could not read the file, which may still be valid.
     case undecodable
@@ -7523,7 +8190,9 @@ nonisolated enum ResultOutcome: Int, CaseIterable, Comparable, Sendable {
             switch analysis?.verdict {
             case .likelyAuthentic: self = .noLossyTrace
             case .likelyTranscoded: self = .transcoded
-            case .lossyAsExpected: self = .lossyAsExpected
+            case .lossyAsExpected:
+                self = analysis?.earlierEncode != nil ? .reencoded
+                    : analysis?.bitrateComparison == .belowStated ? .belowStatedBitrate : .lossyAsExpected
             case .technicallyDefective: self = .defective
             case .inconclusive: self = .inconclusive
             case nil:
@@ -7542,11 +8211,13 @@ nonisolated enum ResultOutcome: Int, CaseIterable, Comparable, Sendable {
         switch self {
         case .defective: return "Defective"
         case .transcoded: return "Likely transcoded"
+        case .reencoded: return "Likely re-encoded"
+        case .belowStatedBitrate: return BitrateComparison.belowStated.label
         case .inconclusive: return "Inconclusive"
         // Near-transparent lossy encodes also land here, so the label claims
         // only that nothing was found.
         case .noLossyTrace: return "No lossy trace"
-        // A lossy file is not judged for an earlier, lower-bitrate encode.
+        // An earlier encode can leave nothing to find, so this is no all-clear.
         case .lossyAsExpected: return "Lossy format"
         case .undecodable: return "Could not decode"
         case .notEstimated: return "No estimate"
@@ -7561,6 +8232,7 @@ nonisolated enum ResultOutcome: Int, CaseIterable, Comparable, Sendable {
         switch self {
         case .defective: return "xmark.octagon.fill"
         case .transcoded: return "exclamationmark.triangle.fill"
+        case .reencoded, .belowStatedBitrate: return "exclamationmark.triangle"
         case .inconclusive: return "questionmark.circle"
         case .noLossyTrace: return "checkmark.circle"
         case .lossyAsExpected: return "waveform"
@@ -7574,7 +8246,7 @@ nonisolated enum ResultOutcome: Int, CaseIterable, Comparable, Sendable {
     var tone: ResultTone {
         switch self {
         case .defective, .transcoded: return .negative
-        case .inconclusive, .undecodable, .notEstimated: return .caution
+        case .reencoded, .belowStatedBitrate, .inconclusive, .undecodable, .notEstimated: return .caution
         case .noLossyTrace: return .positive
         case .lossyAsExpected, .analysing, .waiting, .cancelled, .notAnalysed: return .neutral
         }
@@ -7583,7 +8255,8 @@ nonisolated enum ResultOutcome: Int, CaseIterable, Comparable, Sendable {
     /// Whether the outcome alone gives a reason to look at the file.
     var needsReview: Bool {
         switch self {
-        case .defective, .transcoded, .inconclusive, .undecodable, .notEstimated: return true
+        case .defective, .transcoded, .reencoded, .belowStatedBitrate, .inconclusive, .undecodable, .notEstimated:
+            return true
         case .noLossyTrace, .lossyAsExpected, .analysing, .waiting, .cancelled, .notAnalysed: return false
         }
     }
@@ -7595,7 +8268,11 @@ nonisolated enum ResultOutcome: Int, CaseIterable, Comparable, Sendable {
         case .transcoded:
             return "The file is stored losslessly, but its audio carries the bandwidth or codec signature of an earlier lossy encode. Some genuine recordings are band-limited and can look the same, so compare another copy before replacing it."
         case .lossyAsExpected:
-            return "The file uses a lossy codec, so reduced bandwidth is normal. Bit Check does not judge whether it was re-encoded from a lower bitrate, and the estimated source can differ from the stated bitrate."
+            return "The file uses a lossy codec, so reduced bandwidth is normal. No sign of an earlier encode was found, which does not rule one out."
+        case .reencoded:
+            return "The audio carries the block pattern of a lossy encode made before this file's own, so it was compressed at least twice."
+        case .belowStatedBitrate:
+            return "The audio stops well below where an encode at the stated bitrate normally does. It may have been re-encoded from a lower bitrate, or the encoder or the master may have used a lower cutoff."
         case .defective:
             return "The full-stream check found a defect, so no spectral verdict is given. See Integrity."
         case .inconclusive:
@@ -7689,13 +8366,15 @@ nonisolated enum IntegritySummary: Equatable, Comparable {
 
 /// Which verdicts the table shows.
 nonisolated enum VerdictFilter: CaseIterable, Sendable {
-    case all, transcoded, defective, inconclusive, noLossyTrace, lossyAsExpected, notAnalysable, unfinished
+    case all, transcoded, reencoded, belowStatedBitrate, defective, inconclusive, noLossyTrace, lossyAsExpected, notAnalysable, unfinished
 
     /// Nil for the filters that cover more than one outcome.
     private var outcome: ResultOutcome? {
         switch self {
         case .all, .notAnalysable, .unfinished: return nil
         case .transcoded: return .transcoded
+        case .reencoded: return .reencoded
+        case .belowStatedBitrate: return .belowStatedBitrate
         case .defective: return .defective
         case .inconclusive: return .inconclusive
         case .noLossyTrace: return .noLossyTrace
@@ -7873,6 +8552,10 @@ nonisolated struct RunResult: Sendable {
     let source: SourceEstimate?
     /// Frequencies measured from the audio; nil without analysis.
     let bandwidth: DetectedBandwidth?
+    /// Frame grids of lossy encodes; nil without analysis.
+    let encodeTrace: EncodeTraceEvidence?
+    /// The highest steep drop, whether or not it matches a bitrate tier.
+    let codecWall: CodecWall?
 
     init(
         success: Bool,
@@ -7888,7 +8571,9 @@ nonisolated struct RunResult: Sendable {
         technicalEvidence: StreamIntegrityEvidence? = nil,
         stream: StreamProperties? = nil,
         source: SourceEstimate? = nil,
-        bandwidth: DetectedBandwidth? = nil
+        bandwidth: DetectedBandwidth? = nil,
+        encodeTrace: EncodeTraceEvidence? = nil,
+        codecWall: CodecWall? = nil
     ) {
         self.success = success
         self.actualBitrate = actualBitrate
@@ -7904,6 +8589,8 @@ nonisolated struct RunResult: Sendable {
         self.stream = stream
         self.source = source
         self.bandwidth = bandwidth
+        self.encodeTrace = encodeTrace
+        self.codecWall = codecWall
     }
 
     /// The estimate, only where the verdict stands behind it. An inconclusive
@@ -7914,6 +8601,14 @@ nonisolated struct RunResult: Sendable {
         case .likelyAuthentic, .likelyTranscoded, .lossyAsExpected(estimatedSource: .some): return source
         default: return nil
         }
+    }
+
+    var bitrateComparison: BitrateComparison? { BitrateComparison(stream: stream, wallHz: codecWall?.hz) }
+
+    /// The codec of an encode made before a lossy file's own.
+    var earlierEncode: SourceCodec? {
+        guard let codec = stream?.codec, !codec.isLossless else { return nil }
+        return encodeTrace?.earlierCodec(in: codec)
     }
 
     /// Integrity findings from the full-stream pass, most severe first. Empty
@@ -8015,6 +8710,7 @@ nonisolated struct ResultInspection {
 
     // MARK: Sections
 
+    static let tierScoreNote = "How often such estimates were right on test encodes"
     static let scoreNote = "Strength of the estimate, not the chance it is right"
 
     static func score(_ percent: Int) -> String { "\(percent) / 100" }
@@ -8025,6 +8721,7 @@ nonisolated struct ResultInspection {
         switch source {
         case nil, .unknown: return "Unclear"
         case .lossless: return "None found"
+        case .codecOnly: return "\(source?.label ?? "") (bitrate unclear)"
         case .lossy(let source): return source.label
         }
     }
@@ -8054,8 +8751,17 @@ nonisolated struct ResultInspection {
                 rows.append(Row(label: "At frequency", value: kHz(hz)))
             }
         }
+        if case .codecOnly(let codec) = source {
+            rows.append(Row(label: "Codec", value: name(codec), note: basisNote(.signal)))
+        }
+        if let earlier = analysis.earlierEncode {
+            rows.append(Row(label: "Earlier encode", value: name(earlier), note: basisNote(.signal)))
+        }
+        if let comparison = analysis.bitrateComparison {
+            rows.append(Row(label: "Against stated bitrate", value: comparison.label))
+        }
         if isSupported, let percent = Int(analysis.confidence.prefix { $0.isNumber }) {
-            rows.append(Row(label: "Confidence score", value: score(percent), note: scoreNote))
+            rows.append(Row(label: "Confidence score", value: score(percent), note: source.lossySource == nil ? scoreNote : tierScoreNote))
         }
         return rows
     }
@@ -8111,6 +8817,12 @@ nonisolated struct ResultInspection {
                 label: "Stated bitrate",
                 value: kbps(Double(claimed)),
                 note: stream.claimedBitrateSource.map(claimNote)
+            ))
+        }
+        if let encoder = stream.encoder {
+            rows.append(Row(
+                label: "Encoder", value: encoder.name,
+                note: encoder.lowpassHz.map { "States a \(kHz($0)) low-pass" }
             ))
         }
         if let mode = name(stream.rateControl) {
@@ -8228,7 +8940,6 @@ nonisolated struct ResultInspection {
         switch basis {
         case .cutoff(.mp3Reference): return "Cutoff, MP3 scale"
         case .cutoff(.aac): return "Cutoff, AAC scale"
-        case .cutoff(.opus): return "Cutoff, Opus scale"
         case .sbrCrossover: return "SBR crossover"
         case .opusIntensityStereo: return "Opus stereo layout"
         }
@@ -8345,6 +9056,8 @@ struct TrainingSample {
     let technicalEvidence: StreamIntegrityEvidence?
     var stream: StreamProperties? = nil
     var source: SourceEstimate? = nil
+    var encodeTrace: EncodeTraceEvidence? = nil
+    var codecWall: CodecWall? = nil
 }
 
 nonisolated enum TrainingLabelParser {
@@ -8374,11 +9087,24 @@ nonisolated enum TrainingLabelParser {
         if trimmed == "lossless" {
             return "lossless"
         }
-        let digits = trimmed.filter { $0.isNumber }
-        guard let bitrate = Int(digits), bitrate > 0 else {
+        // The leading number, or both ends of a range; any codec name follows.
+        let rates = trimmed.prefix { $0.isNumber || $0 == "–" }.split(separator: "–").compactMap { Int($0) }
+        guard (1...2).contains(rates.count), rates.allSatisfy({ $0 > 0 }) else {
             return ""
         }
-        return "\(bitrate) kbps"
+        return rates.map(String.init).joined(separator: "–") + " kbps"
+    }
+
+    /// Whether a normalised prediction names the expected bitrate, alone or
+    /// within a range.
+    static func matches(_ prediction: String, expected: String) -> Bool {
+        if prediction == expected { return true }
+        func rates(_ label: String) -> [Int] {
+            label.prefix { $0.isNumber || $0 == "–" }.split(separator: "–").compactMap { Int($0) }
+        }
+        let range = rates(prediction)
+        guard range.count == 2, let rate = rates(expected).first else { return false }
+        return range[0] <= rate && rate <= range[1]
     }
 
     private static func realBitrateTag(from uppercasedName: String) -> String? {
@@ -8513,6 +9239,7 @@ nonisolated struct ValidationResult: Identifiable, Sendable {
         guard let analysis, analysis.source != nil else { return -1 }
         switch analysis.supportedSource {
         case nil, .unknown: return 0
+        case .codecOnly: return 1
         case .lossy(let source): return source.kbps
         case .lossless: return .max
         }

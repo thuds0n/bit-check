@@ -27,9 +27,15 @@ def source_set(row: dict) -> str:
     return row.get("source_set") or row["source_id"].split("-", 1)[0]
 
 
-def kbps(text: str) -> int | None:
-    match = re.match(r"\s*(\d+)\s*kbps", text or "")
-    return int(match.group(1)) if match else None
+def kbps_range(text: str) -> tuple[int, int] | None:
+    """Bitrates a label such as "128 kbps" or "224–256 kbps" names, or None."""
+    match = re.match(r"\s*(\d+)(?:–(\d+))?\s*kbps", text or "")
+    return (int(match.group(1)), int(match.group(2) or match.group(1))) if match else None
+
+
+def names_rate(predicted: tuple[int, int] | None, truth: int, tolerance: float) -> bool:
+    """Whether the truth lies in the predicted range, give or take a tolerance."""
+    return predicted is not None and predicted[0] * (1 - tolerance) <= truth <= predicted[1] * (1 + tolerance)
 
 
 def pct(numerator: int, denominator: int) -> str:
@@ -147,17 +153,19 @@ def bitrate_accuracy(rows: list[dict]) -> str:
     for name in sorted(groups):
         members = groups[name]
         truth = int(members[0]["lossy_origin_kbps"])
-        predicted = [kbps(row["predicted_source"]) for row in members]
-        exact = sum(value == truth for value in predicted)
-        within = sum(value is not None and abs(value - truth) / truth <= 0.25 for value in predicted)
+        predicted = [kbps_range(row["predicted_source"]) for row in members]
+        # Nominal averages of VBR modes (190, 130) sit just off a tier.
+        exact = sum(names_rate(value, truth, 0.02) for value in predicted)
+        within = sum(names_rate(value, truth, 0.25) for value in predicted)
+        unknown = sum(value is None for value in predicted)
         labels = Counter(row["predicted_source"] for row in members).most_common(3)
         cutoffs = sorted(float(row["cutoff_khz"]) for row in members if row["cutoff_khz"])
         median_cutoff = f"{cutoffs[len(cutoffs) // 2]:.2f}" if cutoffs else ""
         body.append([
             name, str(truth), str(len(members)), pct(exact, len(members)), pct(within, len(members)),
-            median_cutoff, ", ".join(f"{label} {count}" for label, count in labels),
+            pct(unknown, len(members)), median_cutoff, ", ".join(f"{label} {count}" for label, count in labels),
         ])
-    return table(["variant", "truth kbps", "n", "exact", "within ±25%", "median cutoff kHz", "top predictions"], body)
+    return table(["variant", "truth kbps", "n", "exact", "within ±25%", "no estimate", "median cutoff kHz", "top predictions"], body)
 
 
 def report(rows: list[dict], description: str) -> str:
