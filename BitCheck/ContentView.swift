@@ -55,7 +55,9 @@ struct ContentView: View {
             ResultInspectorView(
                 results: viewModel.selectedResults,
                 showSpectrogram: { url in viewModel.showSpectrogram(for: url) },
-                showInFinder: { url in viewModel.showInFinder([url]) }
+                showInFinder: { urls in viewModel.showInFinder(urls) },
+                analyse: { urls in viewModel.startValidation(of: urls) },
+                canAnalyse: viewModel.canChangeQueue
             )
             // With the window's minimum width, leaves room for every toolbar item.
             .inspectorColumnWidth(min: 270, ideal: 320, max: 380)
@@ -187,15 +189,16 @@ struct ContentView: View {
                     .monospacedDigit()
                     .lineLimit(1)
             }
-            .width(min: 105, ideal: 140)
+            .width(min: 112, ideal: 140)
             .customizationID("format")
 
             TableColumn("Estimated Source", value: \.sourceSortKey) { item in
-                Text(item.sourceText)
+                Text(item.shortSourceText)
                     .monospacedDigit()
                     .lineLimit(1)
+                    .help(item.sourceText)
             }
-            .width(min: 105, ideal: 130)
+            .width(min: 125, ideal: 130)
             .customizationID("source")
 
             TableColumn("Verdict", value: \.outcome) { item in
@@ -206,18 +209,18 @@ struct ContentView: View {
                 )
                 .help(item.outcomeDetail)
             }
-            .width(min: 155, ideal: 165)
+            .width(min: 168, ideal: 175)
             .customizationID("verdict")
 
             TableColumn("Integrity", value: \.integrity) { item in
                 StatusLabel(
-                    text: item.integrity.label,
+                    text: item.integrity.shortLabel,
                     symbolName: item.integrity.symbolName,
                     tone: item.integrity.tone
                 )
-                .help(item.integrity.detail)
+                .help(item.integrity.tooltip)
             }
-            .width(min: 110, ideal: 150)
+            .width(min: 145, ideal: 150)
             .customizationID("integrity")
 
             TableColumn("Cutoff", value: \.sortCutoffHz) { item in
@@ -520,7 +523,15 @@ private struct StatusBar: View {
 private struct ResultInspectorView: View {
     let results: [ValidationResult]
     let showSpectrogram: (URL) -> Void
-    let showInFinder: (URL) -> Void
+    let showInFinder: ([URL]) -> Void
+    let analyse: ([URL]) -> Void
+    let canAnalyse: Bool
+
+    // Kept outside the form, which is rebuilt for each file.
+    @AppStorage("inspectorShowsTags") private var showsTags = false
+    @AppStorage("inspectorShowsFile") private var showsFile = false
+    @AppStorage("inspectorShowsBandwidth") private var showsBandwidth = false
+    @AppStorage("inspectorShowsEvidence") private var showsEvidence = false
 
     var body: some View {
         if results.count == 1, let result = results.first {
@@ -532,20 +543,79 @@ private struct ResultInspectorView: View {
                 description: Text("Select a file to see its details.")
             )
         } else {
-            ContentUnavailableView(
-                "\(results.count) Files Selected",
-                systemImage: "doc.on.doc",
-                description: Text("Select a single file to see its details.")
-            )
+            overview(SelectionSummary(results: results))
+        }
+    }
+
+    /// Totals for several selected files.
+    private func overview(_ summary: SelectionSummary) -> some View {
+        Form {
+            Section {
+                Text("\(BatchSummary.files(results.count)) selected")
+                    .font(.headline)
+                HStack {
+                    Button("Analyse Selected") { analyse(results.map(\.fileURL)) }
+                        .disabled(!canAnalyse)
+                    Button("Show in Finder") { showInFinder(results.map(\.fileURL)) }
+                }
+                .controlSize(.small)
+            }
+            counts("Verdict", summary.verdicts)
+            counts("Integrity", summary.integrity, note: "Each file counts once, under its most serious finding.")
+        }
+        .formStyle(.grouped)
+    }
+
+    private func counts(_ title: String, _ counts: [SelectionSummary.Count], note: String? = nil) -> some View {
+        Section {
+            ForEach(counts) { count in
+                LabeledContent {
+                    Text(count.files, format: .number)
+                        .monospacedDigit()
+                } label: {
+                    StatusLabel(text: count.label, symbolName: count.symbolName, tone: count.tone)
+                }
+            }
+        } header: {
+            Text(title)
+        } footer: {
+            if let note { Text(note) }
+        }
+    }
+
+    /// The artwork beside the names that identify the file. The file name leads,
+    /// because the verdict is about the file and tags can be wrong. Long names
+    /// are cut off so that the verdict stays in view.
+    private func identity(of result: ValidationResult) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            if result.tags.hasArtwork {
+                ArtworkView(file: result.fileURL, container: result.knownStream?.containerTypeID)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(result.fileURL.lastPathComponent)
+                    .font(.headline)
+                    .lineLimit(3)
+                    .truncationMode(.middle)
+                    .help(result.fileURL.lastPathComponent)
+                Group {
+                    if let title = result.tags.title { Text(title).help(title) }
+                    if let artist = result.tags.artist { Text(artist).help(artist) }
+                }
+                .font(.callout)
+                .lineLimit(1)
+                Text(result.formatDetailText)
+                    .font(.callout)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            .textSelection(.enabled)
         }
     }
 
     private func details(for result: ValidationResult, inspection: ResultInspection) -> some View {
         Form {
             Section {
-                Text(result.fileURL.lastPathComponent)
-                    .font(.headline)
-                    .textSelection(.enabled)
+                identity(of: result)
                 Label {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(inspection.headline)
@@ -564,12 +634,16 @@ private struct ResultInspectorView: View {
                 }
                 HStack {
                     Button("View Spectrogram") { showSpectrogram(result.fileURL) }
-                    Button("Show in Finder") { showInFinder(result.fileURL) }
+                    Button("Show in Finder") { showInFinder([result.fileURL]) }
                 }
                 .controlSize(.small)
             }
 
-            rows("Estimated Source", inspection.source)
+            if !inspection.source.isEmpty {
+                Section("Estimated Source") {
+                    ForEach(inspection.source, content: InspectionRowView.init)
+                }
+            }
 
             Section("Integrity") {
                 if let integrityStatus = inspection.integrityStatus {
@@ -582,26 +656,11 @@ private struct ResultInspectorView: View {
                 ForEach(inspection.levels, content: InspectionRowView.init)
             }
 
-            Section("Tags") {
-                if result.tags.hasArtwork {
-                    ArtworkView(file: result.fileURL, container: result.knownStream?.containerTypeID)
-                }
-                if inspection.tags.isEmpty {
-                    Text(result.tags.hasArtwork ? "No text tags." : "No tags found.")
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(inspection.tags, content: InspectionRowView.init)
-            }
-
-            rows("File", inspection.stream)
-            rows("Measured Bandwidth", inspection.bandwidth)
-
-            if !inspection.evidence.isEmpty {
-                Section {
-                    DisclosureGroup("Detailed Evidence") {
-                        ForEach(inspection.evidence, content: InspectionRowView.init)
-                    }
-                }
+            Section {
+                rows("Tags", inspection.tags, isExpanded: $showsTags)
+                rows("File", inspection.stream, isExpanded: $showsFile)
+                rows("Measured Bandwidth", inspection.bandwidth, isExpanded: $showsBandwidth)
+                rows("Detailed Evidence", inspection.evidence, isExpanded: $showsEvidence)
             }
         }
         .formStyle(.grouped)
@@ -609,17 +668,25 @@ private struct ResultInspectorView: View {
     }
 
     @ViewBuilder
-    private func rows(_ title: String, _ rows: [ResultInspection.Row]) -> some View {
+    private func rows(
+        _ title: String, _ rows: [ResultInspection.Row], isExpanded: Binding<Bool>
+    ) -> some View {
         if !rows.isEmpty {
-            Section(title) {
+            DisclosureGroup(isExpanded: isExpanded) {
                 ForEach(rows, content: InspectionRowView.init)
+            } label: {
+                // On its own, only the small arrow responds to a click.
+                Text(title)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture { withAnimation { isExpanded.wrappedValue.toggle() } }
             }
         }
     }
 }
 
 /// A file's cover, read when the file is selected. Its space is taken from the
-/// start, so the rows below do not move when it arrives.
+/// start, so nothing around it moves when it arrives.
 private struct ArtworkView: View {
     let file: URL
     let container: AudioFileTypeID?
@@ -627,7 +694,7 @@ private struct ArtworkView: View {
     @State private var hasFailed = false
     @Environment(\.displayScale) private var displayScale
 
-    private static let side = 120.0
+    private static let side = 64.0
 
     var body: some View {
         Group {
@@ -644,18 +711,16 @@ private struct ArtworkView: View {
                             Image(systemName: "photo").foregroundStyle(.secondary)
                         }
                     }
-                    .frame(width: Self.side)
             }
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: Self.side)
+        .frame(width: Self.side, height: Self.side)
         .accessibilityElement()
         .accessibilityAddTraits(.isImage)
         .accessibilityLabel(hasFailed ? "Album artwork, unreadable" : "Album artwork")
         .help(hasFailed ? "The artwork could not be read" : "")
         .task {
             let artwork = await TagReader.artwork(
-                of: file, container: container, maxPixels: Int(Self.side * 2 * displayScale)
+                of: file, container: container, maxPixels: Int(Self.side * displayScale)
             )
             guard !Task.isCancelled else { return }
             image = artwork
@@ -7969,6 +8034,8 @@ nonisolated struct IntegrityFinding: Equatable, Sendable, Identifiable {
     let detail: String
 
     var id: Kind { kind }
+
+    static let sustainedPeaksTitle = "Sustained inter-sample peaks"
 }
 
 nonisolated struct StreamIntegrityEvidence: Equatable, Sendable {
@@ -8228,7 +8295,7 @@ nonisolated struct StreamIntegrityEvidence: Equatable, Sendable {
             findings.append(IntegrityFinding(
                 kind: .interSamplePeaks,
                 severity: .info,
-                title: sustained ? "Sustained inter-sample peaks" : "Inter-sample peaks",
+                title: sustained ? IntegrityFinding.sustainedPeaksTitle : "Inter-sample peaks",
                 summary: String(format: "true peak %+.1f dBTP", truePeakDBTP),
                 detail: String(
                     format: "The 4× oversampled true peak is %+.2f dBTP against a %.2f dBFS sample peak; "
@@ -8718,7 +8785,7 @@ nonisolated enum ResultOutcome: Int, CaseIterable, Comparable, Sendable {
         case .lossyAsExpected:
             return "The file uses a lossy codec, so reduced bandwidth is normal. No sign of an earlier encode was found, which does not rule one out."
         case .reencoded:
-            return "The audio carries the block pattern of a lossy encode made before this file's own, so it was compressed at least twice."
+            return "The audio carries the block pattern of a lossy encode made before this file's own, so it was very likely compressed at least twice."
         case .belowStatedBitrate:
             return "The audio stops well below where an encode at the stated bitrate normally does. It may have been re-encoded from a lower bitrate, or the encoder or the master may have used a lower cutoff."
         case .defective:
@@ -8784,6 +8851,20 @@ nonisolated enum IntegritySummary: Equatable, Comparable {
         case .clear: return "Clear"
         case .finding(let finding): return finding.title
         }
+    }
+
+    /// The label for the table, where a narrow column would cut off the longest.
+    var shortLabel: String {
+        label == IntegrityFinding.sustainedPeaksTitle ? "Sustained peaks" : label
+    }
+
+    /// The detail, after the full label where the table shortens it.
+    var tooltip: String { shortLabel == label ? detail : "\(label). \(detail)" }
+
+    /// The label with the severity of a finding, as the inspector words it.
+    var heading: String {
+        if case .finding(let finding) = self { return finding.heading }
+        return label
     }
 
     var detail: String {
@@ -8905,6 +8986,39 @@ nonisolated struct ResultFilter: Equatable, Sendable {
     }
 }
 
+/// How many of the selected files have each verdict and integrity result.
+nonisolated struct SelectionSummary {
+    nonisolated struct Count: Equatable, Identifiable {
+        let label: String
+        let symbolName: String
+        let tone: ResultTone
+        let files: Int
+
+        var id: String { label }
+    }
+
+    /// Both in the order the table sorts them, files needing attention first.
+    let verdicts: [Count]
+    let integrity: [Count]
+
+    @MainActor
+    init(results: [ValidationResult]) {
+        self.init(outcomes: results.map(\.outcome), integrity: results.map(\.integrity))
+    }
+
+    init(outcomes: [ResultOutcome], integrity summaries: [IntegritySummary]) {
+        verdicts = BatchSummary(outcomes: outcomes, visibleCount: outcomes.count).counts.map {
+            Count(label: $0.outcome.label, symbolName: $0.outcome.symbolName, tone: $0.outcome.tone, files: $0.count)
+        }
+        // The same finding can be a warning in one file and a note in another,
+        // so the heading, which names the severity, tells them apart.
+        integrity = Dictionary(grouping: summaries, by: \.heading)
+            .compactMap { heading, group in group.first.map { (heading, $0, group.count) } }
+            .sorted { $0.1 < $1.1 }
+            .map { Count(label: $0, symbolName: $1.symbolName, tone: $1.tone, files: $2) }
+    }
+}
+
 /// Totals for the whole list, with how many files the filter shows.
 nonisolated struct BatchSummary {
     let total: Int
@@ -8923,16 +9037,17 @@ nonisolated struct BatchSummary {
     static func files(_ count: Int) -> String { count == 1 ? "1 file" : "\(count) files" }
 
     var countText: String {
-        (visible == total ? "" : "Showing \(visible) · ") + Self.files(total)
+        visible == total ? Self.files(total) : "Showing \(visible) of \(Self.files(total))"
     }
 
     /// The count, then up to `limit` outcomes: "12 files: 1 defective, 2 inconclusive".
-    /// The outcomes always cover the whole list, not only the files shown.
+    /// The outcomes always cover the whole list, which the text says while a
+    /// filter hides part of it.
     func text(limit: Int? = nil) -> String {
         let shown = counts.prefix(limit ?? counts.count)
         guard !shown.isEmpty else { return countText }
         let parts = shown.map { "\($0.count) \($0.outcome.label.lowercased())" }
-        return countText + ": " + parts.joined(separator: ", ") + (shown.count < counts.count ? "…" : "")
+        return countText + (visible == total ? ": " : " · Whole list: ") + parts.joined(separator: ", ") + (shown.count < counts.count ? "…" : "")
     }
 }
 
@@ -9160,7 +9275,6 @@ nonisolated struct ResultInspection {
 
     // MARK: Sections
 
-    static let tierScoreNote = "How often such estimates were right on test encodes"
     static let scoreNote = "Strength of the estimate, not the chance it is right"
 
     static func score(_ percent: Int) -> String { "\(percent) / 100" }
@@ -9174,6 +9288,13 @@ nonisolated struct ResultInspection {
         case .codecOnly: return "\(source?.label ?? "") (bitrate unclear)"
         case .lossy(let source): return source.label
         }
+    }
+
+    /// The same for the table, where a narrow column would cut off the longer
+    /// wording.
+    static func shortText(_ source: SourceEstimate?) -> String {
+        if case .codecOnly = source { return "\(source?.label ?? "") · unclear" }
+        return text(source)
     }
 
     private static func tagRows(_ tags: MusicTags) -> [Row] {
@@ -9192,13 +9313,16 @@ nonisolated struct ResultInspection {
         var rows = [
             !isSupported && source.lossySource != nil
                 ? Row(label: "Closest match", value: text(source), note: "Not conclusive")
-                : Row(label: "Source", value: text(analysis.supportedSource))
+                : Row(
+                    label: "Source",
+                    value: analysis.supportedSource == .lossless ? "No lossy source found" : text(analysis.supportedSource)
+                )
         ]
         if let lossy = source.lossySource {
             rows.append(Row(label: "Codec", value: name(lossy.codec), note: basisNote(lossy.codecBasis)))
-            rows.append(Row(label: "Bitrate read from", value: name(lossy.tierBasis)))
+            rows.append(Row(label: "Estimate based on", value: name(lossy.tierBasis)))
             if let hz = lossy.evidenceHz, hz > 0 {
-                rows.append(Row(label: "At frequency", value: kHz(hz)))
+                rows.append(Row(label: "Measured at", value: kHz(hz)))
             }
         }
         if case .codecOnly(let codec) = source {
@@ -9211,7 +9335,7 @@ nonisolated struct ResultInspection {
             rows.append(Row(label: "Against stated bitrate", value: comparison.label))
         }
         if isSupported, let percent = Int(analysis.confidence.prefix { $0.isNumber }) {
-            rows.append(Row(label: "Confidence score", value: score(percent), note: source.lossySource == nil ? scoreNote : tierScoreNote))
+            rows.append(Row(label: "Confidence score", value: score(percent), note: scoreNote))
         }
         return rows
     }
@@ -9230,7 +9354,11 @@ nonisolated struct ResultInspection {
         if let truePeak = evidence.truePeakText {
             rows.append(Row(label: "True peak", value: truePeak))
         }
-        rows.append(Row(label: "Clipped time", value: String(format: "%.2f%%", evidence.clippedTimeFraction * 100)))
+        rows.append(Row(
+            label: "Clipped time",
+            value: String(format: "%.2f%%", evidence.clippedTimeFraction * 100),
+            note: "Share of 50 ms blocks with clipping"
+        ))
         rows.append(Row(label: "Longest silence", value: String(format: "%.1f s", evidence.longestSilenceSeconds)))
         return rows
     }
@@ -9245,13 +9373,13 @@ nonisolated struct ResultInspection {
             rows.append(Row(label: "Codec", value: name(codec)))
         }
         if let rate = stream.sampleRateHz, rate > 0 {
-            rows.append(Row(label: "Sample rate", value: String(format: "%g kHz", rate / 1_000)))
+            rows.append(Row(label: "Sample rate", value: sampleRate(rate)))
         }
         if let channels = stream.channelCount, channels > 0 {
             rows.append(Row(label: "Channels", value: channels == 1 ? "Mono" : channels == 2 ? "Stereo" : "\(channels)"))
         }
         if let depth = stream.bitDepth {
-            rows.append(Row(label: "Bit depth", value: "\(depth.bits)-bit\(depth.isFloat ? " float" : "")"))
+            rows.append(Row(label: "Bit depth", value: bitDepth(depth)))
         }
         if let seconds = stream.durationSeconds {
             rows.append(Row(label: "Duration", value: duration(seconds)))
@@ -9325,6 +9453,8 @@ nonisolated struct ResultInspection {
 
     // MARK: Names and formatting
 
+    static func sampleRate(_ hz: Double) -> String { String(format: "%g kHz", hz / 1_000) }
+    static func bitDepth(_ depth: DeclaredBitDepth) -> String { "\(depth.bits)-bit\(depth.isFloat ? " float" : "")" }
     private static func kHz(_ hz: Double) -> String { String(format: "%.1f kHz", hz / 1_000) }
     private static func kbps(_ bps: Double) -> String { String(format: "%.0f kbps", bps / 1_000) }
 
@@ -9684,6 +9814,20 @@ nonisolated struct ValidationResult: Identifiable, Sendable {
         return ResultInspection.text(analysis.supportedSource)
     }
 
+    /// `sourceText` as the table shows it.
+    var shortSourceText: String {
+        guard let analysis, analysis.source != nil else { return "—" }
+        return ResultInspection.shortText(analysis.supportedSource)
+    }
+
+    /// Format, bitrate, sample rate and bit depth, for the inspector's header.
+    var formatDetailText: String {
+        var parts = [formatText]
+        if let rate = knownStream?.sampleRateHz, rate > 0 { parts.append(ResultInspection.sampleRate(rate)) }
+        if let depth = knownStream?.bitDepth { parts.append(ResultInspection.bitDepth(depth)) }
+        return parts.joined(separator: " · ")
+    }
+
     /// Orders the column as it reads: no estimate, unclear, lossy by bitrate,
     /// then none found.
     var sourceSortKey: Int {
@@ -9818,7 +9962,9 @@ nonisolated enum ValidationState: Sendable {
             )
         ],
         showSpectrogram: { _ in },
-        showInFinder: { _ in }
+        showInFinder: { _ in },
+        analyse: { _ in },
+        canAnalyse: true
     )
     .frame(width: 320, height: 1_150)
 }

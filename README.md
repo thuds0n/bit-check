@@ -22,7 +22,7 @@ Once running:
 - Select **Analyse** to check every file that has no result yet, so adding to a finished list checks only the new files. To repeat a check, use **Analyse Selected** or **Analyse All Again**, under the arrow beside the button or in the **Analysis** menu. Bit Check processes a bounded number of files concurrently and shows progress; **Cancel** stops the batch and keeps every finished result, and also stops an import.
 - Review the format, estimated source, verdict, and integrity of each file. Control-click the column headers to show the optional **Folder**, **Artist**, **Album**, **Cutoff** and **Confidence Score** columns.
 - Full-stream technical checks are enabled by default and can be disabled in the same menu for a quicker spectral-only pass.
-- Select a result to see its details in the inspector: what the verdict means, the estimated source, integrity findings, music tags and artwork, file properties, and the measurements behind them. Show or hide it with the info button in the toolbar or with ⌥⌘I.
+- Select a result to see its details in the inspector: the artwork and names that identify the file, what the verdict means, the estimated source and integrity findings. Music tags, file properties and the measurements behind the result open below, and stay open from file to file. Select several files to see how many have each verdict and integrity result; each counts once, under its most serious finding. Show or hide it with the info button in the toolbar or with ⌥⌘I.
 - Double-click a result, or select it and press Space or click **Spectrogram** in the toolbar, to open its spectrogram. **Show in Finder** reveals every selected file.
 - Search file names, folders, titles, artists and albums with ⌘F, or use the **Filter** menu. **Needs Review** shows every file with a likely transcode or re-encode, a bandwidth that looks lossy, a bitrate its audio does not support, a defect, a warning, or no clear answer. The status bar totals always cover the whole list.
 - Press Delete to remove the selected files from the list. Removing files and **Clear List** can be undone until the next analysis starts, and never touch the files themselves.
@@ -51,7 +51,7 @@ Supported formats: MP3, FLAC, WAV, AAC (M4A), AIFF, ALAC, OGG, Opus
 - **No lossy trace**: nothing points to an earlier lossy encode. High-bitrate lossy encodes can look identical, so this is not proof of a lossless origin.
 - **Likely transcoded**: a lossless file whose audio carries a trace that only a lossy codec leaves.
 - **Bandwidth looks lossy**: a lossless file whose audio stops abruptly, as it does after a lossy encode, but where no trace of a codec was found. Some genuine recordings end the same way, so compare another copy before replacing the file.
-- **Likely re-encoded**: a lossy file that carries the block pattern of an earlier lossy encode, so it was compressed at least twice.
+- **Likely re-encoded**: a lossy file that carries the block pattern of an earlier lossy encode, so it was very likely compressed at least twice.
 - **Below stated bitrate**: a lossy file whose audio stops well below where its stated bitrate normally does. It may have been re-encoded from a lower bitrate, but an encoder or master with a low cutoff looks the same.
 - **Lossy format**: a lossy file with neither sign. Some re-encodes leave none, so this does not rule one out.
 - **Inconclusive**: the available signals did not agree strongly enough for the current model.
@@ -59,11 +59,11 @@ Supported formats: MP3, FLAC, WAV, AAC (M4A), AIFF, ALAC, OGG, Opus
 
 A file that is not finished shows its progress here instead, and one that could not be analysed says so.
 
-**Estimated Source** shows a bitrate only when the verdict supports one, and a range where encoders treat several bitrates alike. **None found** means no lossy source was detected; **Unclear** means the evidence does not settle it, which is normal for high-bitrate files whose encoder removed nothing, and the inspector lists the closest match if there is one.
+**Estimated Source** shows a bitrate only when the verdict supports one, and a range where encoders treat several bitrates alike. **None found** means no lossy source was detected; **Unclear** means the evidence does not settle it, which is normal for high-bitrate files whose encoder removed nothing, and the inspector lists the closest match if there is one. **AAC · unclear** means an earlier AAC encode was found but not its bitrate.
 
 **Integrity** shows the most serious finding from the full-stream check. **Clear** means every check ran and found nothing; **Not checked** means the checks were off or did not finish.
 
-The confidence score, out of 100, is shown only when the verdict supports an estimate. For a bitrate estimate it follows how often such estimates were right on test encodes; files from other encoders can do worse. For **None found** it is only a measure of strength.
+The confidence score, out of 100, is shown only when the verdict supports an estimate. It measures the strength of the estimate, not the chance that it is right, and is worked out differently for each kind of evidence.
 
 The detected cutoff is kept separate from the estimated source bitrate. A premature, stable cutoff in a lossless container suggests an earlier lossy source but does not prove one; a spectrum extending towards Nyquist without a clear shelf supports a lossless interpretation.
 

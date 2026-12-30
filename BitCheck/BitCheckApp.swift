@@ -5,7 +5,7 @@ struct BitCheckApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
-                .frame(minWidth: 1_000, minHeight: 480)
+                .frame(minWidth: 1_115, minHeight: 480)
         }
         // Wide enough for every default table column beside the inspector.
         .defaultSize(width: 1_240, height: 720)

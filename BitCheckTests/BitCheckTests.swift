@@ -2750,6 +2750,12 @@ struct BitCheckTests {
         }
         #expect(row(.lossyAsExpected(estimatedSource: "320 kbps"), tier).sourceText == "320 kbps")
         #expect(row(.likelyAuthentic, .lossless).sourceText == "None found")
+        #expect(inspected(row(.likelyAuthentic, .lossless)).first == "Source: No lossy source found")
+
+        // The table shortens a codec without a bitrate; everything else keeps the full wording.
+        let codecOnly = row(.likelyTranscoded(estimatedSource: "AAC"), .codecOnly(.aac))
+        #expect(codecOnly.shortSourceText == "AAC · unclear" && codecOnly.sourceText == "AAC (bitrate unclear)")
+        #expect(transcoded.shortSourceText == transcoded.sourceText)
 
         // The tooltip words the verdict as the inspector does, not as the CSV.
         #expect(transcoded.outcomeDetail == ResultInspection(result: transcoded).explanation)
@@ -2933,12 +2939,54 @@ struct BitCheckTests {
         }
     }
 
+    @Test func selectionSummaryCountsVerdictsAndSeparatesSeverities() {
+        let summary = SelectionSummary(
+            outcomes: [.noLossyTrace, .transcoded, .noLossyTrace, .notAnalysed],
+            integrity: [.clear, finding(.info), finding(.warning), .notChecked]
+        )
+        #expect(summary.verdicts.map(\.label) == ["Likely transcoded", "No lossy trace", "Not analysed"])
+        #expect(summary.verdicts.map(\.files) == [1, 2, 1])
+        // One finding at two severities stays two rows, worst first.
+        #expect(summary.integrity.map(\.tone) == [.caution, .neutral, .positive, .neutral])
+        #expect(Set(summary.integrity.map(\.id)).count == 4)
+        #expect(summary.integrity.allSatisfy { $0.files == 1 })
+    }
+
+    @Test func tableShortensOnlyTheLongestIntegrityLabel() {
+        func peaks(_ title: String) -> IntegritySummary {
+            .finding(IntegrityFinding(
+                kind: .interSamplePeaks, severity: .info, title: title, summary: "true peak +1.2 dBTP", detail: ""
+            ))
+        }
+        let sustained = peaks(IntegrityFinding.sustainedPeaksTitle)
+        #expect(sustained.shortLabel == "Sustained peaks" && sustained.label == "Sustained inter-sample peaks")
+        #expect(sustained.tooltip == "Sustained inter-sample peaks. Info: true peak +1.2 dBTP")
+        let ordinary = peaks("Inter-sample peaks")
+        #expect(ordinary.shortLabel == ordinary.label && ordinary.tooltip == ordinary.detail)
+    }
+
+    @MainActor
+    @Test func inspectorHeaderDescribesTheFormat() {
+        var row = result(for: URL(fileURLWithPath: "/tmp/format.wav"))
+        func detail(_ codec: StreamCodec, _ depth: DeclaredBitDepth?) -> String {
+            row.stream = StreamProperties(
+                containerTypeID: kAudioFileWAVEType, codec: codec, sampleRateHz: 44_100, channelCount: 2,
+                bitDepth: depth, declaredFrames: nil, audioDataByteCount: nil, rateControl: .unknown
+            )
+            return row.formatDetailText
+        }
+        #expect(detail(.flac, DeclaredBitDepth(bits: 16, isFloat: false)).hasSuffix("44.1 kHz · 16-bit"))
+        #expect(detail(.linearPCM, DeclaredBitDepth(bits: 32, isFloat: true)).hasSuffix("44.1 kHz · 32-bit float"))
+        // A lossy stream has no bit depth to show.
+        #expect(detail(.mp3, nil).hasSuffix("44.1 kHz"))
+    }
+
     @Test func batchSummaryListsProblemsFirstAndShortens() {
         let outcomes: [ResultOutcome] = [.lossyAsExpected, .noLossyTrace, .defective, .transcoded, .transcoded]
         let summary = BatchSummary(outcomes: outcomes, visibleCount: 5)
         #expect(summary.text() == "5 files: 1 defective, 2 likely transcoded, 1 no lossy trace, 1 lossy format")
         #expect(summary.text(limit: 2) == "5 files: 1 defective, 2 likely transcoded…")
-        #expect(BatchSummary(outcomes: outcomes, visibleCount: 2).text(limit: 1) == "Showing 2 · 5 files: 1 defective…")
+        #expect(BatchSummary(outcomes: outcomes, visibleCount: 2).text(limit: 1) == "Showing 2 of 5 files · Whole list: 1 defective…")
         #expect(BatchSummary(outcomes: [.waiting], visibleCount: 1).text() == "1 file: 1 waiting")
     }
 
