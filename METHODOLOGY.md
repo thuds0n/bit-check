@@ -537,10 +537,16 @@ A second encode at the same high bitrate is essentially invisible. These figures
 | | | … wrong / no estimate | 23 / 220 | 29 / 60 |
 | | | … detected / passed as authentic | 672 / 23 | 683 / 16 |
 | | | Lossy files, right / wrong / no estimate | 2041 / 85 / 530 | 2041 / 83 / 532 |
+| Unseen | 66 | Lossless copies, right bitrate | 46.5% (368/792) | 76.4% (605/792) |
+| | | … wrong / no estimate | 17 / 407 | 28 / 159 |
+| | | … detected / passed as authentic | 634 / 58 | 700 / 11 |
+| | | Lossy files, right / wrong / no estimate | 1011 / 354 / 879 | 1219 / 89 / 936 |
 
-No genuine file changed its verdict in any set: 9 of 444 are flagged in training, 3 of 144 held out, and none of 68 in development.
+No genuine file changed its verdict in any set: 9 of 444 are flagged in training, 3 of 144 held out, and none of 68 in development or 66 in the unseen set.
 
-Of the training gain, 143 right answers are direct MP3-to-FLAC files that could not be decoded before. The development set is classical, jazz, electronic and disc-transfer recordings encoded with a wider range of settings; it was used to tune these rules. The held-out set was not used for tuning, but it had been scored with earlier detectors, so it is a check and not a first look. Its few extra wrong answers are recordings with little content, whose coded values read low. A separate set of recordings has not been scored at all.
+Of the training gain, 143 right answers are direct MP3-to-FLAC files that could not be decoded before. The development set is classical, jazz, electronic and disc-transfer recordings encoded with a wider range of settings; it was used to tune these rules. The held-out set was not used for tuning, but it had been scored with earlier detectors, so it is a check and not a first look. Its few extra wrong answers are recordings with little content, whose coded values read low.
+
+The unseen set is the only first look. Its recordings were set aside before any were analysed, the detector was fixed first, and each version was scored on them once. It has the same encoder settings and the same kinds of music as the development set, so it tests new recordings, not new encoders. Of its 700 detected copies, 674 have a codec trace and 26 are flagged by bandwidth alone. Of its 66 genuine files, 45 are passed as authentic and 21 are inconclusive: solo piano, orchestral and old disc recordings, with one exception. Wrong bitrates rise from 17 to 28 on lossless copies, but stay at 4.4% of the estimates given; 18 of the 28 are from the piano and orchestral recordings. Opus 160 remains the main gap: only 15 of 66 lossless copies are flagged, and none gets the right bitrate. The set has now been used, so later changes need new recordings for another first look.
 
 ---
 
