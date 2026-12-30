@@ -1059,20 +1059,22 @@ struct BitCheckTests {
     }
 
     @Test func slowTagReadsAreAbandoned() async {
-        #expect(await TagReader.limited(to: .seconds(60)) { 1 } == 1)
-        // Neither the time limit nor cancelling waits for work that ignores both.
-        let clock = ContinuousClock()
-        let start = clock.now
+        #expect(await TagReader.limited(to: .seconds(600)) { 1 } == 1)
+        // Neither the time limit nor cancelling waits for work that ignores
+        // both. The work cannot end before the gate opens, so getting an answer
+        // while it is closed proves that, however busy the machine is.
+        let gate = TestGate()
+        defer { gate.open() }
         let stuck: @Sendable () async -> Int = {
-            await withCheckedContinuation { continuation in
-                DispatchQueue.global().asyncAfter(deadline: .now() + 20) { continuation.resume(returning: 1) }
-            }
+            await gate.wait()
+            return 1
         }
         #expect(await TagReader.limited(to: .milliseconds(50), stuck) == nil)
-        let task = Task { await TagReader.limited(to: .seconds(60), stuck) }
+        #expect(!gate.isOpen)
+        let task = Task { await TagReader.limited(to: .seconds(600), stuck) }
         task.cancel()
         #expect(await task.value == nil)
-        #expect(clock.now - start < .seconds(15))
+        #expect(!gate.isOpen)
     }
 
     @Test @MainActor func importedTagsReachTheInspectorTheTableAndSearch() async throws {
@@ -2861,11 +2863,10 @@ struct BitCheckTests {
     }
 
     @MainActor
-    @Test func cancellingABatchStopsSchedulingAndMarksUnfinishedRows() async throws {
-        // Each analysis outlasts the cancellation by a wide margin and returns
-        // early once cancelled, so the first batch cannot finish (and free a
-        // slot) before cancellation even when the test host is heavily loaded.
-        let recorder = AnalysisConcurrencyRecorder(delay: 5.0, observesCancellation: true)
+    @Test(.timeLimit(.minutes(5))) func cancellingABatchStopsSchedulingAndMarksUnfinishedRows() async throws {
+        // No analysis ends before the cancellation, so none can free a slot
+        // for a third file, however late the cancellation comes.
+        let recorder = AnalysisConcurrencyRecorder(runsUntilCancelled: true)
         let viewModel = ValidationViewModel(maxConcurrentAnalyses: 2) { file, _ in
             recorder.analyse(file)
         }
@@ -2874,8 +2875,7 @@ struct BitCheckTests {
         }
 
         viewModel.startValidation()
-        let startDeadline = Date().addingTimeInterval(5)
-        while recorder.startedCount == 0, Date() < startDeadline {
+        while recorder.startedCount == 0 {
             try await Task.sleep(for: .milliseconds(5))
         }
         viewModel.cancelWork()
@@ -3011,16 +3011,15 @@ struct BitCheckTests {
     }
 
     @MainActor
-    @Test func cancellingARepeatKeepsEarlierResults() async throws {
+    @Test(.timeLimit(.minutes(5))) func cancellingARepeatKeepsEarlierResults() async throws {
         let quick = batchModel(["A.mp3", "B.mp3"], recorder: AnalysisConcurrencyRecorder(delay: 0))
         await quick.validateQueuedFiles()
-        let recorder = AnalysisConcurrencyRecorder(delay: 5, observesCancellation: true)
+        let recorder = AnalysisConcurrencyRecorder(runsUntilCancelled: true)
         let viewModel = batchModel(["A.mp3", "B.mp3", "C.mp3"], recorder: recorder)
         viewModel.results = quick.results
 
         viewModel.analyseAllAgain()
-        let deadline = Date().addingTimeInterval(5)
-        while recorder.startedCount == 0, Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        while recorder.startedCount == 0 { try await Task.sleep(for: .milliseconds(5)) }
         viewModel.cancelWork()
         while viewModel.isRunning { try await Task.sleep(for: .milliseconds(10)) }
 
@@ -4196,17 +4195,52 @@ nonisolated private struct ControlledCorpusManifest: Decodable {
     }
 }
 
+/// Holds back work, whatever its task is told, until the test opens it. Opens by
+/// itself after five minutes so that a broken test cannot hang.
+private final class TestGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+    private var hasOpened = false
+
+    init() {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 300) { [weak self] in self?.open() }
+    }
+
+    var isOpen: Bool { lock.withLock { hasOpened } }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let passes = lock.withLock {
+                if !hasOpened { waiting.append(continuation) }
+                return hasOpened
+            }
+            if passes { continuation.resume() }
+        }
+    }
+
+    func open() {
+        let released = lock.withLock {
+            hasOpened = true
+            defer { waiting = [] }
+            return waiting
+        }
+        released.forEach { $0.resume() }
+    }
+}
+
 private final class AnalysisConcurrencyRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private let delay: TimeInterval
-    private let observesCancellation: Bool
+    private let runsUntilCancelled: Bool
     private var activeCount = 0
     private var recordedMaximum = 0
     private var recordedStartedCount = 0
 
-    init(delay: TimeInterval, observesCancellation: Bool = false) {
-        self.delay = delay
-        self.observesCancellation = observesCancellation
+    /// With `runsUntilCancelled`, an analysis ends only when its task is
+    /// cancelled, or after five minutes so that a broken test cannot hang.
+    init(delay: TimeInterval = 0, runsUntilCancelled: Bool = false) {
+        self.delay = runsUntilCancelled ? 300 : delay
+        self.runsUntilCancelled = runsUntilCancelled
     }
 
     var maximumConcurrent: Int {
@@ -4236,7 +4270,7 @@ private final class AnalysisConcurrencyRecorder: @unchecked Sendable {
 
         let deadline = Date().addingTimeInterval(delay)
         while Date() < deadline {
-            if observesCancellation, Task.isCancelled { break }
+            if runsUntilCancelled, Task.isCancelled { break }
             Thread.sleep(forTimeInterval: 0.005)
         }
 
